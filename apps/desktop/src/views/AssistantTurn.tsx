@@ -13,19 +13,23 @@
 // limitations under the License.
 
 import { memo, useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { Markdown } from "../Markdown.js";
 import { formatBytes } from "../app/format-bytes.js";
 import type { ApiClient } from "../api/client.js";
 import type { ToolDetail } from "../app/tool-io.js";
-import { isRetryableRunFailure } from "../run-failure.js";
+import { isRetryableRunFailure, type RunFailureSettings } from "../run-failure.js";
 import { RunFailureCard } from "./RunFailureCard.js";
 import { waitSeconds } from "../permission-summary.js";
 import { TEXT } from "../text.js";
 import { isTerminalRunStatus } from "../run-stream/model.js";
-import type { AssistantTurn as Turn, PermissionEntry, RunStreamState } from "../run-stream/model.js";
-import { permissionMatchingKey, visiblePermissions } from "../run-stream/permission.js";
+import type { AssistantTurn as Turn, AutoAuthorizedAction, PermissionEntry, RunStreamState } from "../run-stream/model.js";
+import { openFeedback } from "../feedback/open.js";
+import { permissionAskIndex, permissionMatchingKey, refusedPermissions, visiblePermissions } from "../run-stream/permission.js";
 import { subagentTask } from "../run-stream/subagent.js";
+import { LEAD_AGENT_ID } from "../run-stream/model.js";
+import { pendingPermissions } from "../run-stream/permission.js";
 import type {
   ComposerReference,
   PermissionDecision,
@@ -40,7 +44,7 @@ import type {
 import { CheckpointAnsweredProvider } from "./CheckpointCard.js";
 import { CopyButton } from "./CopyButton.js";
 import { collapseHint } from "./collapse-hint.js";
-import { PermissionCard } from "./PermissionCard.js";
+import { PermissionCard, RefusedPermissionRow } from "./PermissionCard.js";
 import { ThinkingBlock } from "./ThinkingBlock.js";
 import { TurnArtifactStrip } from "./TurnArtifactStrip.js";
 import { TurnFilesCard } from "./TurnFilesCard.js";
@@ -62,6 +66,64 @@ export function markOf(name: string): string {
  *  transparent PNG keeps its own soft edge instead of being redrawn in SVG. */
 export function AssistantAvatar() {
   return <div aria-hidden="true" className="avatar-mini is-brand" />;
+}
+
+/**
+ * The command on an Auto row is a label, not the payload. A shell command or
+ * tool-call argument block can be thousands of characters and contain
+ * newlines; one line here keeps the reason — the part that explains the
+ * decision — visible instead of pushing it below a wall of arguments.
+ */
+function autoCommandLabel(command: string | undefined): string | undefined {
+  if (!command) return undefined;
+  const oneLine = command.replace(/\r?\n/g, " ").trim();
+  if (!oneLine) return undefined;
+  return oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine;
+}
+
+/**
+ * What the approval mode let through without a card.
+ *
+ * Sandbox egress keeps its per-execution line, because the hosts are what the
+ * reader needs to see. Auto decisions are one collapsed line per turn: the
+ * count, then the action, command and reason once expanded.
+ */
+function AutoAuthorizedStrip({ entries }: { entries: AutoAuthorizedAction[] }) {
+  const network = entries.filter((entry) => (entry.hosts?.length ?? 0) > 0);
+  const auto = entries.filter((entry) => entry.action !== undefined && !(entry.hosts?.length));
+  if (!network.length && !auto.length) return null;
+  return (
+    <>
+      {network.map((entry) => (
+        <div className="status-strip" key={entry.authorizationId}>
+          {TEXT.conversation.sandboxNetworkAuthorized({
+            hosts: (entry.hosts ?? []).join(", "),
+            purpose: entry.purpose ?? "",
+            runner: entry.runnerId ?? "",
+          })}
+        </div>
+      ))}
+      {auto.length > 0 ? (
+        <details className="status-strip auto-approved-strip">
+          <summary>{TEXT.conversation.autoApprovedCount(auto.length)}</summary>
+          <ul>
+            {auto.map((entry) => {
+              const command = autoCommandLabel(entry.command);
+              return (
+                <li key={entry.authorizationId}>
+                  {TEXT.conversation.autoApprovedDetail({
+                    action: entry.action ? TEXT.permission.actions[entry.action] : (entry.resource ?? ""),
+                    ...(command ? { command } : {}),
+                    reason: entry.reason ?? "",
+                  })}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      ) : null}
+    </>
+  );
 }
 
 /** Actions belong to the completed reply they act on. */
@@ -313,14 +375,21 @@ function TurnBlock({
  * person reading, and a question folded shut behind a summary is a run that
  * appears to have stopped for no reason. It is drawn whether the run is over or
  * still going, which also keeps it in one place instead of two. */
-function PendingCards({ context, requests }: { context: ToolContext; requests: PermissionRequest[] }) {
+function PendingCards({ asked, context, requests, host }: {
+  /** Each request's 1-based place in the turn, for the repeated-ask count. */
+  asked: ReadonlyMap<string, number>;
+  context: ToolContext;
+  requests: PermissionRequest[];
+  host?: HTMLDivElement | null;
+}) {
   if (requests.length === 0) return null;
-  return (
+  const cards = (
     <>
       {requests.map((request) => (
         <PermissionCard
           busy={context.deciding.has(request.id)
             || context.deciding.has(`group:${permissionMatchingKey(request)}`)}
+          count={asked.get(request.id)}
           interactive={context.interactive}
           key={request.id}
           onDecision={context.onDecide}
@@ -329,6 +398,7 @@ function PendingCards({ context, requests }: { context: ToolContext; requests: P
       ))}
     </>
   );
+  return context.interactive && host ? createPortal(cards, host) : cards;
 }
 
 /** The server's own wording for a cancellation nobody needs to read twice: it
@@ -339,7 +409,7 @@ const GENERIC_CANCEL_REASONS = new Set(["Run cancelled", "Run cancelled before e
 /** How a stopped run ends its turn: a hairline across the column with the word
  *  in the middle. Nothing failed, so the line carries no mark and no box — a
  *  run the reader stopped themselves is not an event to be flagged. */
-function StopDivider({ reason, word, onRetry, retryBlockedReason }: {
+export function StopDivider({ reason, word, onRetry, retryBlockedReason }: {
   reason?: string;
   word: string;
   /** Re-send the message this run started from. Offered for an interruption,
@@ -484,6 +554,100 @@ function StoppedRunFiles({
   );
 }
 
+/** The settings panes a failure or an unknown-event notice can open. */
+type SettingsTarget = RunFailureSettings | "about";
+
+/** Events this desktop build could not interpret, said in a way the reader can
+ *  act on: update first, report if the update did not help, and keep the raw
+ *  event types behind the same evidence disclosure the failure card uses. */
+function UnknownEventsCard({
+  onAboutUpdateCheck,
+  onOpenSettings,
+  run,
+}: {
+  onAboutUpdateCheck?: () => void;
+  onOpenSettings?: (group: SettingsTarget) => void;
+  run: RunStreamState;
+}) {
+  if (run.unknownEvents <= 0) return null;
+  const kinds = run.unknownEventKinds ?? [];
+  const listed = kinds.reduce((sum, kind) => sum + kind.count, 0);
+  const otherCount = Math.max(0, run.unknownEvents - listed);
+  const kindCount = otherCount > 0 ? undefined : kinds.length;
+  const summary = TEXT.conversation.unknownEventsSummary(run.unknownEvents, kindCount);
+  const eventTypeLabel = (type: string) => type || TEXT.conversation.unknownEventsUnnamed;
+  const sequencesFor = (kind: (typeof kinds)[number]) => [
+    kind.firstSequence === undefined ? undefined : TEXT.conversation.unknownEventsFirstSeen(kind.firstSequence),
+    kind.lastSequence !== undefined && kind.lastSequence !== kind.firstSequence
+      ? TEXT.conversation.unknownEventsLastSeen(kind.lastSequence) : undefined,
+  ].filter((part): part is string => part !== undefined).join(" · ");
+  const report = () => {
+    const detail = [
+      `unknownEvents: ${run.unknownEvents}`,
+      ...(run.runId === undefined ? [] : [`runId: ${run.runId}`]),
+      ...kinds.map((kind) => {
+        const sequences = sequencesFor(kind);
+        return `- ${eventTypeLabel(kind.type)} × ${kind.count}${sequences ? ` (${sequences})` : ""}`;
+      }),
+      ...(otherCount > 0 ? [`- ${TEXT.conversation.unknownEventsOtherEvents(otherCount)}`] : []),
+    ].join("\n");
+    openFeedback({
+      kind: "bug",
+      title: TEXT.conversation.unknownEventsFeedbackTitle,
+      body: `${summary}\n\n${TEXT.conversation.unknownEventsFeedbackBody}`,
+      diagnostics: detail,
+    });
+  };
+  return (
+    <div className="message assistant run-failure-row unknown-events-row">
+      <section className="run-failure unknown-events-card">
+        <div className="run-failure-heading">
+          <svg aria-hidden="true" className="run-failure-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7.5v5m0 4h.01" />
+          </svg>
+          <h3><span role="status">{summary}</span></h3>
+        </div>
+        <p className="run-failure-summary">{TEXT.conversation.unknownEventsGuidance}</p>
+        {kinds.length === 0 && otherCount === 0 ? null : (
+          <details className="run-failure-details">
+            <summary>{TEXT.conversation.unknownEventsDetails}</summary>
+            <div className="run-failure-diagnostics">
+              <ul className="unknown-events-list">
+                {kinds.map((kind) => (
+                  <li key={kind.type || "(unnamed)"}>
+                    <code>{eventTypeLabel(kind.type)}</code>
+                    <span className="unknown-events-count">× {kind.count}</span>
+                    {sequencesFor(kind) ? <span className="unknown-events-sequence">{sequencesFor(kind)}</span> : null}
+                  </li>
+                ))}
+                {otherCount > 0 ? <li>{TEXT.conversation.unknownEventsOtherEvents(otherCount)}</li> : null}
+              </ul>
+            </div>
+          </details>
+        )}
+        <div className="run-failure-actions">
+          {onOpenSettings === undefined && onAboutUpdateCheck === undefined ? null : (
+            <button
+              className="unknown-events-action"
+              onClick={() => {
+                if (onAboutUpdateCheck !== undefined) onAboutUpdateCheck();
+                else onOpenSettings?.("about");
+              }}
+              type="button"
+            >
+              {TEXT.conversation.unknownEventsCheckUpdate}
+            </button>
+          )}
+          <button className="unknown-events-action" onClick={report} type="button">
+            {TEXT.conversation.unknownEventsFeedback}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 /** The status band under a finished turn. It only appears when it has
  *  something to say, so a clean run leaves no residue.
  *
@@ -497,22 +661,28 @@ function StoppedRunFiles({
  *  the fallback for a write no record attributes — follows. */
 function RunStatusLine({
   aboveFiles,
+  onAboutUpdateCheck,
   onPublishArtifact,
+  onOpenSettings,
   onRetry,
   retryBlockedReason,
   run,
 }: {
   aboveFiles?: ReactNode;
+  /** Open About and start its update check in one step for the unknown-event notice. */
+  onAboutUpdateCheck?: () => void;
   onPublishArtifact?: (path: string, runId: string) => Promise<unknown>;
   /** Re-send the message this run started from, when the failure is one a
    *  second send can clear (#1844). */
   onRetry?: () => void;
   retryBlockedReason?: string;
+  /** Open the settings pane the failure's own sentence names, or About's
+   *  update check for the unknown-event notice. */
+  onOpenSettings?: (group: SettingsTarget) => void;
   run: RunStreamState;
 }) {
   const lines: ReactNode[] = [];
   if (run.droppedEvents > 0) lines.push(<div className="status-strip" key="dropped">{TEXT.conversation.droppedEvents(run.droppedEvents)}</div>);
-  if (run.unknownEvents > 0) lines.push(<div className="status-strip" key="unknown">{TEXT.conversation.unknownEvents(run.unknownEvents)}</div>);
   let stop: { reason?: string; word: string } | undefined;
   if (!run.error && run.status === "cancelled") {
     const reason = run.cancelledReason !== undefined && !GENERIC_CANCEL_REASONS.has(run.cancelledReason)
@@ -530,11 +700,13 @@ function RunStatusLine({
         <RunFailureCard
           code={run.error.code}
           message={run.error.message}
+          onOpenSettings={onOpenSettings}
           onRetry={isRetryableRunFailure(run.error.code) ? onRetry : undefined}
           retryBlockedReason={retryBlockedReason}
           timeout={run.error.timeout}
         />
       )}
+      <UnknownEventsCard onAboutUpdateCheck={onAboutUpdateCheck} onOpenSettings={onOpenSettings} run={run} />
       {/* What ended this run, when an unanswered authorization did (#1765).
           Rendered only for a terminal run: the field is written at the terminal
           transition, and a live run that still carries one would be a record
@@ -584,10 +756,17 @@ function RunStatusLine({
  *  anything foldable — a failure before the model answered, a stop before the
  *  first turn — used to end with no time on it at all (#1304), even though
  *  `startedAt`/`finishedAt` are both in the run state. Drawn only where the
- *  fold is absent, so a folded run still prints the span exactly once. */
+ *  fold is absent, so a folded run still prints the span exactly once. Runs
+ *  with an answer place this above it; runs without one keep their status row. */
+function terminalSpan(status: SessionRunStatus | undefined, ms: number): string {
+  // A run that completed its answer names the outcome first, as the design
+  // does; the other outcomes keep the plain elapsed figure (#2391).
+  return status === "completed" ? TEXT.conversation.completedIn(ms) : TEXT.conversation.elapsed(ms);
+}
+
 function RunDuration({ run }: { run: RunStreamState }) {
   if (!run.terminal || run.startedAt === undefined || run.finishedAt === undefined) return null;
-  return <div className="run-duration">{TEXT.conversation.elapsed(run.finishedAt - run.startedAt)}</div>;
+  return <div className="run-duration">{terminalSpan(run.status, run.finishedAt - run.startedAt)}</div>;
 }
 
 /** The status words the folded line falls back on when a run has no measured
@@ -716,6 +895,38 @@ function runningActivity(run: RunStreamState): string | undefined {
   return undefined;
 }
 
+/** The newest plan step the model marked in progress, if any. It is real
+ *  backend state (`plan.updated`), not an inferred stage. */
+function planActivity(run: RunStreamState): string | undefined {
+  // Defensive as well as the reducer's filter: a cached or older state must
+  // never attribute a subagent's step to the lead run.
+  if (run.plan?.agentId !== LEAD_AGENT_ID) return undefined;
+  const step = run.plan.items.find((item) => item.status === "in_progress")?.step.trim();
+  return step ? TEXT.conversation.workingPlan(step) : undefined;
+}
+
+/** The server's newest model turn (`agent.phase`). This is the fallback that
+ *  keeps a long model-only stretch moving: without it the line repeats one
+ *  sentence for the entire run (#1630). */
+function turnActivity(run: RunStreamState): string | undefined {
+  return run.phaseTurn === undefined ? undefined : TEXT.conversation.turnStage(run.phaseTurn);
+}
+
+/** Whether any delegated child is still running. A child pauses the parent
+ *  idle deadline (`beginExternalWait`) and a reopen cannot see its substream
+ *  progress, so the parent budget is not a valid quiet/overdue bound then. An
+ *  ordinary tool does not pause that deadline and keeps the note. */
+function hasRunningSubagent(run: RunStreamState): boolean {
+  return run.turns.some((turn) =>
+    turn.subagents.some((entry) => entry.subagent.status === "running"));
+}
+
+/** Whether an ordinary tool is still marked running. */
+function hasRunningTool(run: RunStreamState): boolean {
+  return run.turns.some((turn) =>
+    turn.tools.some((tool) => tool.trace.status === "running"));
+}
+
 /** The one line that stands in for everything a run did. `working` marks the
  *  lines whose icon is a turning ring rather than a still glyph: a live run
  *  that is thinking, not one that is waiting. `elapsed` is the live clock,
@@ -737,17 +948,25 @@ function foldLabel(
         ? blockedReasonLabel(run.blockedReason) ?? statusLabel(run.status)
         : undefined;
     if (waiting !== undefined) return { icon: "💭", title: waiting, working: false };
+    // Precedence is what the person is actually waiting on: a running tool,
+    // then a delegated child, then the model's own plan step, then the turn.
+    // The turn rides along on the first three so a tool-using stretch still
+    // shows that the run advanced between model calls.
+    const activity = runningActivity(run) ?? planActivity(run);
+    const turn = turnActivity(run);
     return {
       elapsed: run.startedAt === undefined
         ? undefined
         : TEXT.conversation.elapsedNow(Math.max(0, now - run.startedAt)),
       icon: "💭",
-      title: runningActivity(run) ?? TEXT.conversation.thinkingNow,
+      title: activity === undefined
+        ? turn ?? TEXT.conversation.thinkingNow
+        : turn === undefined ? activity : `${activity} · ${turn}`,
       working: true,
     };
   }
   if (run.startedAt !== undefined && run.finishedAt !== undefined) {
-    return { icon: "⏱", title: TEXT.conversation.elapsed(run.finishedAt - run.startedAt), working: false };
+    return { icon: "⏱", title: terminalSpan(run.status, run.finishedAt - run.startedAt), working: false };
   }
   return {
     icon: "💭",
@@ -775,6 +994,7 @@ function useRunClock(active: boolean): number {
  * title carries its full text as a tooltip: a narrow column truncates a stage
  * name, and the time beside it has to stay readable either way.
  */
+
 function RunFoldSummary({ run }: { run: RunStreamState }) {
   const label = foldLabel(run, useRunClock(!run.terminal));
   return (
@@ -794,8 +1014,93 @@ function RunFoldSummary({ run }: { run: RunStreamState }) {
           : label.icon}
       </span>
       <span className="collapse-meta" {...collapseHint()} />
-      <span aria-hidden="true" className="collapse-chev">›</span>
+      <span aria-hidden="true" className="collapse-chev"><svg fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" viewBox="0 0 14 14" width="14"><path d="m5 3 4 4-4 4" /></svg></span>
     </>
+  );
+}
+
+/** How long the transcript waits without a progress event before saying so.
+ *  Short turns never see this; a run that has gone quiet for half a minute is
+ *  the first moment "slow" deserves a different sentence from "working". */
+const PROGRESS_STALL_HINT_MS = 30_000;
+
+/**
+ * The elapsed-vs-expected line under a live run (#1630).
+ *
+ * Two real facts, and nothing else: how long since the last event the server
+ * actually reported, and how much of the run's own idle bound is left. The
+ * bound comes from `run.started` (`idleTimeoutMs`), so an overdue line says the
+ * server *may* have stopped the turn — it never claims a timeout that has not
+ * been reported. A record with no bound (or `0`, the server's "disabled" value)
+ * shows only the progress age, never invented budget wording.
+ *
+ * It draws nothing while the run is queued, blocked, or terminal: in the first
+ * two the wait is expected and about something else, and in the last the
+ * status line already tells the story.
+ */
+function RunProgressNote({ run }: { run: RunStreamState }) {
+  const now = useRunClock(!run.terminal);
+  if (
+    run.terminal
+    || isTerminalRunStatus(run.status)
+    || run.status !== "running"
+    || run.lastProgressAt === undefined
+  ) return null;
+  // The parent idle deadline is paused for a child run and for external/runner
+  // waits (`beginExternalWait`). A reopen also replays only the main run
+  // stream, so a still-working child's substream progress is invisible here.
+  // Showing the parent budget during a delegation would call a healthy long
+  // child overdue; the stage line stays, and the child's own timeout notice
+  // reports a hung child. A running tool does not pause that deadline, but its
+  // substream is also absent from the replay: until a genuinely live frame
+  // arrives, the only evidence is an old `tool.started`, which cannot prove the
+  // tool is silent. Suppress the note until then; a silent tool after a stale
+  // reopen has no pre-warning, and the server timeout notice covers it.
+  if (hasRunningSubagent(run)) return null;
+  // The server pauses the same deadline for waits the rest of the transcript
+  // cannot see (runner, MCP readiness, configuration, token renewal, internal
+  // maintenance). Its `run.idle_deadline` frame says so, and a paused budget
+  // must never be shown as overdue.
+  if (run.idleDeadlinePaused === true) return null;
+  // An approval wait pauses the same deadline and leaves the status `running`;
+  // the card is the whole state until the user answers. Calling that quiet
+  // stretch overdue would contradict a card that is still actionable.
+  if (pendingPermissions(run.permissions).length > 0) return null;
+  if (hasRunningTool(run) && run.lastProgressWasLive !== true) return null;
+  const since = Math.max(0, now - run.lastProgressAt);
+  const budget = run.idleTimeoutMs !== undefined && run.idleTimeoutMs > 0
+    ? run.idleTimeoutMs
+    : undefined;
+  if (budget === undefined ? since < PROGRESS_STALL_HINT_MS : since < Math.min(PROGRESS_STALL_HINT_MS, budget)) {
+    return null;
+  }
+  let announcement: string;
+  let overdue = false;
+  let text: string;
+  if (budget === undefined) {
+    announcement = TEXT.conversation.progressSlowAnnouncement;
+    text = TEXT.conversation.progressWaitingNoBudget(since);
+  } else if (since >= budget) {
+    overdue = true;
+    announcement = TEXT.conversation.progressOverdueAnnouncement;
+    text = TEXT.conversation.progressOverdue(since, budget);
+  } else {
+    announcement = TEXT.conversation.progressSlowAnnouncement;
+    text = TEXT.conversation.progressWaiting(since, budget - since, budget);
+  }
+  return (
+    <div
+      className={`status-strip run-progress-note${overdue ? " is-stalled" : ""}`}
+      data-overdue={overdue ? "true" : undefined}
+      role="status"
+    >
+      {/* The visible sentence ticks every second, but a screen reader should
+          hear only the state change. aria-hidden keeps the changing seconds out
+          of the live region; the sr-only sentence changes only on the slow →
+          overdue transition. */}
+      <span className="run-progress-visible" aria-hidden="true">{text}</span>
+      <span className="sr-only run-progress-announcement">{announcement}</span>
+    </div>
   );
 }
 
@@ -810,9 +1115,9 @@ function RunFoldSummary({ run }: { run: RunStreamState }) {
  * The live line keeps counting and names the step it is on, because an
  * unchanging sentence is what makes a long run look stuck (#1315).
  *
- * `finalContent` is the run's own completion payload. It is shown only when no
- * streamed body survives: a replayed run whose early deltas were dropped still
- * has the completion's answer, and showing both would print it twice.
+ * `finalContent` is the run's persisted completion payload. It replaces the
+ * visible streamed prose at completion, including when only some deltas
+ * survived; the response's place in the fold stays the same.
  *
  * The in-flight set of decisions lives here rather than in the run state: it is
  * about this window's clicks, not about what the run did, and it must not
@@ -830,6 +1135,8 @@ export const AssistantTurns = memo(function AssistantTurns({
   onBranch,
   onRetry,
   retryBlockedReason,
+  onOpenSettings,
+  onAboutUpdateCheck,
   answered,
   client,
   onDecide,
@@ -846,6 +1153,7 @@ export const AssistantTurns = memo(function AssistantTurns({
   sessionId,
   files,
   workspaceMedia,
+  permissionHost,
 }: {
   usage?: ReactNode;
   onBranch?: () => void;
@@ -892,8 +1200,14 @@ export const AssistantTurns = memo(function AssistantTurns({
   onRetry?: () => void;
   /** Why retrying is not possible right now; the control carries it. */
   retryBlockedReason?: string;
+  /** Open the settings pane a failure's own sentence points at. Absent where
+   *  there is no settings dialog to open, so the sentence stays information. */
+  onOpenSettings?: (group: SettingsTarget) => void;
+  /** Open About and start its update check for the unknown-event notice. */
+  onAboutUpdateCheck?: () => void;
   run: RunStreamState;
   sessionId?: string;
+  permissionHost?: HTMLDivElement | null;
 }) {
   const [deciding, setDeciding] = useState<ReadonlySet<string>>(() => new Set());
   // The stored message is the copy that outlives a pruned event log, so it
@@ -902,8 +1216,7 @@ export const AssistantTurns = memo(function AssistantTurns({
   const citations = references ?? run.references;
   const answer = shownAnswer(run);
   const finalBody = run.finalContent?.trim() ? run.finalContent : undefined;
-  // The completion payload only stands in when nothing was streamed: it is the
-  // same answer, and where both survive, the streamed one is the longer.
+  // With no streamed response there is no slot to detach from the fold.
   const showFinal = finalBody !== undefined && answer === undefined;
   const live = !run.terminal;
   // The turn's files are listed once it has ended, the same moment as its
@@ -927,7 +1240,13 @@ export const AssistantTurns = memo(function AssistantTurns({
   // the line; every earlier reply stays inside the fold with the rest of the
   // run. The exception is a completion payload that arrives without a streamed
   // body — the run has already ended when it exists, and it is the answer.
-  const shown = live ? undefined : answer;
+  // The persisted completion message (`run.completed` -> `event.message.content`)
+  // is stored uncapped via `store.appendMessage`, so `finalBody` is never
+  // truncated even when an in-flight `model.delta`/`model.snapshot` frame was.
+  const shown = live ? undefined
+    : answer !== undefined && finalBody !== undefined
+      ? { ...answer, content: finalBody, truncated: false }
+      : answer;
   const decide = (request: PermissionRequest, decision: PermissionDecision) => {
     // An `allow_matching` answer decides every pending sibling, and it does so
     // server-side — recording the group key locks those cards in the same tick
@@ -957,6 +1276,12 @@ export const AssistantTurns = memo(function AssistantTurns({
     sessionId,
   };
   const pending = visiblePermissions(run.permissions);
+  // The turn's own order, so a repeated ask can say it is the second one, and the
+  // refusals already made, kept as one line instead of cards that vanish as soon
+  // as they are answered. Both derivations are tested beside the filters they
+  // belong to (`run-stream/permission.ts`), so this view has no second copy.
+  const asked = permissionAskIndex(run.permissions);
+  const refused = refusedPermissions(run.permissions);
   // A continuation that actually happened is one visible line, deliberately
   // outside the fold: folding it with the tools would hide both the extra cost
   // and the fact that the first turn produced no result (#1583).
@@ -982,7 +1307,7 @@ export const AssistantTurns = memo(function AssistantTurns({
       <>
         {continued}
         {stalled}
-        <RunStatusLine aboveFiles={written} onPublishArtifact={onPublishArtifact} onRetry={onRetry} retryBlockedReason={retryBlockedReason} run={run} />
+        <RunStatusLine aboveFiles={written} onAboutUpdateCheck={onAboutUpdateCheck} onOpenSettings={onOpenSettings} onPublishArtifact={onPublishArtifact} onRetry={onRetry} retryBlockedReason={retryBlockedReason} run={run} />
         <RunDuration run={run} />
         {!live && usage ? <div className="answer-tools">{usage}</div> : null}
         {run.terminal ? (
@@ -992,16 +1317,9 @@ export const AssistantTurns = memo(function AssistantTurns({
             onOpenArtifactPanel={onOpenArtifactPanel}
           />
         ) : null}
-        {run.autoAuthorizedNetworks.map((entry) => (
-          <div className="status-strip" key={entry.authorizationId}>
-            {TEXT.conversation.sandboxNetworkAuthorized({
-              hosts: entry.hosts.join(", "),
-              purpose: entry.purpose,
-              runner: entry.runnerId,
-            })}
-          </div>
-        ))}
-        <PendingCards context={tools} requests={pending} />
+        <AutoAuthorizedStrip entries={run.autoAuthorizedActions} />
+        <PendingCards asked={asked} context={tools} host={permissionHost} requests={pending} />
+        <RefusedPermissionRow requests={refused} />
       </>
     );
   }
@@ -1016,7 +1334,11 @@ export const AssistantTurns = memo(function AssistantTurns({
         </div>
         <div className="body">
           {fold ? (
-            <details className="msg-collapse run-fold">
+            <details
+              className="msg-collapse run-fold"
+              data-progress-at={run.lastProgressAt}
+              data-progress-live={run.lastProgressWasLive === true ? "true" : undefined}
+            >
               <summary>
                 <RunFoldSummary run={run} />
               </summary>
@@ -1033,7 +1355,8 @@ export const AssistantTurns = memo(function AssistantTurns({
                 ))}
               </div>
             </details>
-          ) : null}
+          ) : <RunDuration run={run} />}
+          <RunProgressNote run={run} />
           {continued}
           {stalled}
           {shown === undefined ? null : (
@@ -1062,21 +1385,12 @@ export const AssistantTurns = memo(function AssistantTurns({
               workspaceMedia={workspaceMedia}
             />
           ) : null}
-          {/* Full access approved these without a card, so this is the one
-              place the transcript can say which hosts an execution reached. */}
-          {run.autoAuthorizedNetworks.map((entry) => (
-            <div className="status-strip" key={entry.authorizationId}>
-              {TEXT.conversation.sandboxNetworkAuthorized({
-                hosts: entry.hosts.join(", "),
-                purpose: entry.purpose,
-                runner: entry.runnerId,
-              })}
-            </div>
-          ))}
+          {/* The approval mode approved these without a card; egress keeps its
+              per-execution line and Auto decisions share one summary. */}
+          <AutoAuthorizedStrip entries={run.autoAuthorizedActions} />
         </div>
       </div>
-      <RunStatusLine aboveFiles={written} onPublishArtifact={onPublishArtifact} onRetry={onRetry} retryBlockedReason={retryBlockedReason} run={run} />
-      {fold ? null : <RunDuration run={run} />}
+      <RunStatusLine aboveFiles={written} onAboutUpdateCheck={onAboutUpdateCheck} onOpenSettings={onOpenSettings} onPublishArtifact={onPublishArtifact} onRetry={onRetry} retryBlockedReason={retryBlockedReason} run={run} />
       {!live && shown === undefined && !showFinal && usage ? <div className="answer-tools">{usage}</div> : null}
       {run.terminal ? (
         <TurnArtifactStrip
@@ -1085,7 +1399,8 @@ export const AssistantTurns = memo(function AssistantTurns({
           onOpenArtifactPanel={onOpenArtifactPanel}
         />
       ) : null}
-      <PendingCards context={tools} requests={pending} />
+      <PendingCards asked={asked} context={tools} host={permissionHost} requests={pending} />
+      <RefusedPermissionRow requests={refused} />
     </>
   );
 });

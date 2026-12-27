@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { join, sep, dirname, posix } from "node:path";
 
 import {
-  bootstrapPackaged, compileallArgs, copyTreeConcurrent, countBytecode, dirWritable, needsUnpack, packagedEnv, packagedPaths,
+  bootstrapPackaged, compileallArgs, copyTreeConcurrent, countBytecode, dirWritable, frozenExeName, needsUnpack, packagedEnv, packagedPaths,
   precompileTargets, readPayloadBytecodeManifest, rewriteEditablePth, rewritePyvenvHome, stampPath, treeHasPycache,
+  FrozenPayloadIntegrityError,
 } from "../src/bootstrap.ts";
 import { resolveRepoRoot } from "../src/config.ts";
 import { pythonMinorFromPyvenvCfg, venvLayoutFor } from "../src/shell-platform.ts";
@@ -81,6 +82,14 @@ test("packagedEnv injects the packaged-mode contract (win32)", () => {
   assert.equal(env.SCIENCE_AGENT_PAPER_PYTHON_PATH, env.SCIENCE_AGENT_SD_SERVICES_EXE);
   // The Windows-only unisolated opt-in (Seatbelt exists nowhere on win32).
   assert.equal(env.SCIENCE_AGENT_EVOLVE_UNISOLATED, "1");
+});
+
+test("the packaged Hyperbot backend is forwarded to the stack", async (t) => {
+  const resources = await mkdtemp(join(tmpdir(), "sd-shell-hyperbot-"));
+  t.after(() => rm(resources, { recursive: true, force: true }));
+  await writeFile(join(resources, "version.json"), JSON.stringify({ agentBackend: "hyperbot" }), "utf8");
+  const env = packagedEnv(packagedPaths(resources), join(resources, "data"));
+  assert.equal(env.SCIENCE_AGENT_EXECUTOR, "hyperbot");
 });
 
 test("packagedEnv: darwin uses POSIX venv paths and NEVER opts into unisolated", () => {
@@ -852,14 +861,25 @@ test("packagedEnv uses in-place venv paths when SCIENCE_AGENT_IN_PLACE_ENVS=1", 
 
   const root = await mkdtemp(join(tmpdir(), "sd-shell-bootstrap-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const layout = venvLayoutFor(IS_DARWIN ? "darwin" : "win32");
-  const paths = packagedPaths(join(root, "resources"));
-  const env = packagedEnv(paths, join(root, "data"));
+  // [5d4e827 follow-up] pin the HOST platform explicitly, and assert the
+  // frozen launcher's platform-correct spelling the same way the darwin
+  // packagedEnv test does: bare Mach-O name on darwin, .exe on win32. The
+  // old .exe-only pin passed on win32/Linux CI (CURRENT_SHELL_PLATFORM maps
+  // non-darwin to win32) but failed on the mac runner — the platform blind
+  // spot only the real macOS packaging job could expose.
+  const platform = IS_DARWIN ? "darwin" : "win32";
+  const layout = venvLayoutFor(platform);
+  const paths = packagedPaths(join(root, "resources"), platform);
+  const env = packagedEnv(paths, join(root, "data"), platform);
   assert.equal(env.SCIENCE_AGENT_ENVS_DIR, join(root, "resources", "envs-template"));
   // [D3 P3-4 early retirement] in-place or not, the sidecar runtime is the
-  // frozen dispatcher exe from the payload's envs-template.
+  // frozen dispatcher exe from the payload's envs-template. [W39/D3
+  // follow-up, rebased onto 304d18f] main pins the host platform and the
+  // assertion here; keep its shape and route the leaf through frozenExeName
+  // so the expectation cannot drift from the production spelling again.
+  const sdServicesExe = frozenExeName("sd-services", platform);
   assert.equal(env.SCIENCE_AGENT_SD_SERVICES_EXE,
-    join(root, "resources", "envs-template", "frozen", "sd-services", "sd-services", "sd-services.exe"));
+    join(root, "resources", "envs-template", "frozen", "sd-services", "sd-services", sdServicesExe));
   assert.equal(env.SCIENCE_AGENT_PAPER_PYTHON_PATH, env.SCIENCE_AGENT_SD_SERVICES_EXE);
 });
 
@@ -1297,7 +1317,11 @@ test("W39 gate: parks on a live probe marker until the stamp lands", async (t) =
   // On win32 the stamp rides the install tree (W39-L3); spell both the
   // same way frozenVerifyStampPath does.
   const { frozenVerifyStampPath } = await import("../src/bootstrap.ts");
-  const stampPath = frozenVerifyStampPath(dataDir, { resourcesPath: resources, platform: process.platform === "win32" ? "win32" : "darwin" });
+  // Both frozenVerifyStampPath and bootstrapPackaged below must use the same
+  // platform ("win32"); on macOS, CURRENT_SHELL_PLATFORM is "darwin", which
+  // would place the marker under dataDir/envs while bootstrapPackaged("win32")
+  // looks under resources.
+  const stampPath = frozenVerifyStampPath(dataDir, { resourcesPath: resources, platform: "win32" });
   const inflightPath = `${stampPath}.inflight`;
   await mkdir(dirname(stampPath), { recursive: true });
   await writeFile(inflightPath, "{}", "utf8");
@@ -1307,7 +1331,7 @@ test("W39 gate: parks on a live probe marker until the stamp lands", async (t) =
   }, 600);
   const lines: string[] = [];
   try {
-    await bootstrapPackaged(packagedPaths(resources), dataDir, (l) => lines.push(l));
+    await bootstrapPackaged(packagedPaths(resources, "win32"), dataDir, (l) => lines.push(l), "win32");
   } finally {
     clearTimeout(timer);
   }
@@ -1323,12 +1347,13 @@ test("W39 gate: fail-open after 10s on a stuck marker (probe died mid-pass)", as
   await writeManifest(resources, { py: 4, pyc: 4 });
   const dataDir = join(root, "data");
   const { frozenVerifyStampPath } = await import("../src/bootstrap.ts");
-  const stampPath = frozenVerifyStampPath(dataDir, { resourcesPath: resources, platform: process.platform === "win32" ? "win32" : "darwin" });
+  // Same platform ("win32") as bootstrapPackaged below — see the live-marker test above.
+  const stampPath = frozenVerifyStampPath(dataDir, { resourcesPath: resources, platform: "win32" });
   await mkdir(dirname(stampPath), { recursive: true });
   await writeFile(`${stampPath}.inflight`, "{}", "utf8");
   const lines: string[] = [];
   const t0 = Date.now();
-  await bootstrapPackaged(packagedPaths(resources), dataDir, (l) => lines.push(l));
+  await bootstrapPackaged(packagedPaths(resources, "win32"), dataDir, (l) => lines.push(l), "win32");
   // The gate must have timed out (fail-open) and the bootstrap completed.
   assert.ok(Date.now() - t0 >= 10_000, "a stuck marker must park the full 10s budget");
   assert.ok(lines.some((l) => l.includes("verifying anyway (fail-open)")),
@@ -1385,4 +1410,49 @@ test("[F11] a packaged payload with a manifest unpacks (the fixture contract is 
   assert.ok(existsSync(join(dataDir, "envs", "sd-services")), "the copy landed in the data dir");
   assert.ok(!lines.some((l) => l.includes("frozen payload integrity check FAILED")),
     "no integrity failure may be reported for a valid manifest; got: " + JSON.stringify(lines));
+});
+
+// --- [2506] the integrity failure is a STRUCTURED error -----------------------
+//
+// The gate always failed closed, but it threw a bare `Error` carrying only the
+// first path — so the shell could neither tell this failure from any other
+// bootstrap error nor show the sizes frozen-verify had already measured, and
+// the loading page hung (issue #2506). This pins the contract main.ts now
+// relies on: the typed error, every problem, and the untouched message prefix.
+
+test("[2506] an integrity failure throws FrozenPayloadIntegrityError with every problem", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "sd-2506-integrity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const resources = await makePayloadFixture(root, 2, 2);
+  // Stage ONE frozen file under the root writeFrozenFixtureManifest walks,
+  // snapshot it, then grow it: the field report's exact shape (a reshipped .py
+  // whose size no longer matches the build-time manifest).
+  const frozen = join(resources, "envs-template", "frozen", "sd-services", "sd-services", "vendor", "puct");
+  await mkdir(frozen, { recursive: true });
+  const target = join(frozen, "sandbox.py");
+  await writeFile(target, "x".repeat(100), "utf8");
+  await writeFrozenFixtureManifest(resources);
+  await writeFile(target, "x".repeat(160), "utf8");
+
+  const dataDir = join(root, "data");
+  const lines: string[] = [];
+  await assert.rejects(
+    () => bootstrapPackaged(packagedPaths(resources), dataDir, (l) => lines.push(l), "win32"),
+    (error: unknown) => {
+      assert.ok(error instanceof FrozenPayloadIntegrityError, "the throw must be the typed error");
+      assert.equal(error.problems.length, 1);
+      assert.equal(error.problems[0].kind, "size");
+      assert.match(error.problems[0].path, /vendor\/puct\/sandbox\.py$/);
+      // The measured sizes must survive: this is what the banner prints.
+      assert.equal(error.problems[0].expected, 100);
+      assert.equal(error.problems[0].actual, 160);
+      // The message contract the gate has always had (existing tests + logs).
+      assert.match(error.message, /frozen payload integrity check FAILED: size /);
+      assert.match(error.message, /reinstall ScienceDiscovery\.$/);
+      return true;
+    },
+    "a modified payload must fail the gate with the typed error",
+  );
+  // Still nothing unpacked: the gate runs before any payload copy.
+  assert.equal(existsSync(join(dataDir, "envs")), false);
 });

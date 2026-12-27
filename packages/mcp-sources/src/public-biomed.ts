@@ -33,6 +33,7 @@ interface ToolDefinition {
   kind?: McpToolKind;
   keywords: string[];
   priority?: number;
+  readOnly?: boolean;
   resultType?: "analysis-result" | "artifact-plan" | "evidence-records" | "structured-data";
   /** Overrides the 30 s search / 60 s analysis deadline for one tool. A source
    *  whose provider is measurably slower than the rest needs it: ChEMBL's
@@ -69,6 +70,9 @@ const objectSchema = (properties: Record<string, unknown>, required: string[]) =
 });
 const text = (maxLength = 500) => ({ maxLength, minLength: 1, type: "string" });
 const limit = { default: 5, maximum: 25, minimum: 1, type: "integer" };
+const searchOffset = { default: 0, maximum: 10_000, minimum: 0, type: "integer" };
+const searchQueries = { items: text(), maxItems: 8, minItems: 1, type: "array" };
+const searchDetail = { default: "full", enum: ["compact", "full"], type: "string" };
 const accession = (pattern: string) => ({ maxLength: 80, minLength: 1, pattern, type: "string" });
 // A retrieval window is declared here or the model cannot send it at all; the
 // connectors forward it to the provider instead of filtering what came back
@@ -96,6 +100,7 @@ const preprintTools: Record<string, ToolDefinition> = {
     inputSchema: objectSchema({ doi: accession(preprintDoiPattern) }, ["doi"]),
     keywords: ["preprint DOI", "bioRxiv DOI", "medRxiv DOI"],
     priority: 90,
+    readOnly: true,
   },
   prepare_paper_download: {
     description: "Resolve the latest available preprint version (DOI prefix 10.1101/ or 10.64898/) and prepare its PDF as a governed download candidate.",
@@ -106,6 +111,7 @@ const preprintTools: Record<string, ToolDefinition> = {
     keywords: ["download preprint", "paper PDF", "full text", "medRxiv PDF"],
     kind: "artifact-plan",
     priority: 98,
+    readOnly: false,
     resultType: "artifact-plan",
   },
   search_preprints: {
@@ -118,6 +124,7 @@ const preprintTools: Record<string, ToolDefinition> = {
     }, ["query"]),
     keywords: ["preprint", "recent manuscript", "not peer reviewed"],
     priority: 85,
+    readOnly: true,
   },
 };
 
@@ -141,6 +148,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         inputSchema: objectSchema({ identifier: accession("^(?:\\d{4}\\.\\d{4,5}|[A-Za-z.-]+/\\d{7})(?:v\\d+)?$") }, ["identifier"]),
         keywords: ["arXiv abstract", "arXiv metadata", "arXiv identifier"],
         priority: 95,
+        readOnly: true,
       },
       prepare_paper_download: {
         description: "Prepare an arXiv PDF as a governed download candidate.",
@@ -148,18 +156,23 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         keywords: ["download arXiv", "arXiv PDF", "full text"],
         kind: "artifact-plan",
         priority: 98,
+        readOnly: false,
         resultType: "artifact-plan",
       },
       search: {
-        description: "Search arXiv metadata and abstracts.",
+        description: "Search arXiv metadata and abstracts. Provide either query or queries (up to 8 per call), and optional detail=\"compact\" for title/year/identifier shortlists.",
         inputSchema: objectSchema({
+          detail: searchDetail,
           limit,
-          offset: { default: 0, maximum: 10_000, minimum: 0, type: "integer" },
+          offset: searchOffset,
+          queries: searchQueries,
           query: text(),
           ...retrievalWindow,
-        }, ["query"]),
+        }, []),
         keywords: ["arXiv", "preprint", "e-print"],
         priority: 90,
+        readOnly: true,
+        timeoutMs: 60_000,
       },
     },
   },
@@ -181,13 +194,23 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         keywords: ["download PubMed", "PMID PDF", "PMC full text"],
         kind: "artifact-plan",
         priority: 98,
+        readOnly: false,
         resultType: "artifact-plan",
       },
       search: {
-        description: "Search PubMed metadata and abstracts.",
-        inputSchema: objectSchema({ limit, query: text(), ...retrievalWindow }, ["query"]),
+        description: "Search PubMed metadata and abstracts. Provide either query or queries (up to 8 per call), and optional detail=\"compact\" for title/year/identifier shortlists.",
+        inputSchema: objectSchema({
+          detail: searchDetail,
+          limit,
+          offset: searchOffset,
+          queries: searchQueries,
+          query: text(),
+          ...retrievalWindow,
+        }, []),
         keywords: ["PubMed", "PMID", "biomedical literature"],
         priority: 95,
+        readOnly: true,
+        timeoutMs: 45_000,
       },
     },
   },
@@ -209,13 +232,23 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         keywords: ["download Europe PMC", "PMCID PDF", "open access full text"],
         kind: "artifact-plan",
         priority: 98,
+        readOnly: false,
         resultType: "artifact-plan",
       },
       search: {
-        description: "Search Europe PMC core metadata and abstracts.",
-        inputSchema: objectSchema({ limit, query: text(), ...retrievalWindow }, ["query"]),
+        description: "Search Europe PMC core metadata and abstracts. Provide either query or queries (up to 8 per call), and optional detail=\"compact\" for title/year/identifier shortlists.",
+        inputSchema: objectSchema({
+          detail: searchDetail,
+          limit,
+          offset: searchOffset,
+          queries: searchQueries,
+          query: text(),
+          ...retrievalWindow,
+        }, []),
         keywords: ["Europe PMC", "PMCID", "open access literature"],
         priority: 93,
+        readOnly: true,
+        timeoutMs: 45_000,
       },
     },
   },
@@ -262,6 +295,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         inputSchema: objectSchema({ pdb_id: accession("^[A-Za-z0-9]{4}$") }, ["pdb_id"]),
         keywords: ["PDB ID", "structure entry"],
         priority: 95,
+        readOnly: true,
       },
       prepare_structure_download: {
         description: "Prepare an mmCIF or PDB structure-file download candidate.",
@@ -272,6 +306,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         keywords: ["download structure", "mmCIF", "PDB file"],
         kind: "artifact-plan",
         priority: 92,
+        readOnly: false,
         resultType: "artifact-plan",
       },
       search_structures: {
@@ -279,6 +314,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         inputSchema: objectSchema({ limit, query: text() }, ["query"]),
         keywords: ["protein structure", "crystal structure", "PDB", "ligand structure"],
         priority: 90,
+        readOnly: true,
       },
     },
   },
@@ -298,11 +334,13 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         description: "Look up an Ensembl gene stable ID.",
         inputSchema: objectSchema({ id: accession("^ENS[A-Z]*G\\d+(?:\\.\\d+)?$"), species: { default: "human", type: "string" } }, ["id"]),
         keywords: ["Ensembl gene", "gene stable ID"],
+        readOnly: true,
       },
       lookup_transcript: {
         description: "Look up an Ensembl transcript stable ID.",
         inputSchema: objectSchema({ id: accession("^ENS[A-Z]*T\\d+(?:\\.\\d+)?$"), species: { default: "human", type: "string" } }, ["id"]),
         keywords: ["Ensembl transcript", "transcript stable ID"],
+        readOnly: true,
       },
       overlap_region: {
         description: "Retrieve genes, transcripts, or variants overlapping a genomic region up to 5 Mb.",
@@ -312,12 +350,14 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
           species: { default: "human", type: "string" },
         }, ["region"]),
         keywords: ["genomic region", "overlap", "coordinates"],
+        readOnly: true,
       },
       variant_consequence: {
         description: "Fetch Ensembl VEP consequences for a known variant identifier.",
         inputSchema: objectSchema({ id: text(100), species: { default: "human", type: "string" } }, ["id"]),
         keywords: ["variant consequence", "VEP", "rsID"],
         priority: 90,
+        readOnly: true,
       },
     },
   },
@@ -342,17 +382,20 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         keywords: ["pathway enrichment", "over-representation", "gene list"],
         kind: "analysis",
         priority: 92,
+        readOnly: true,
         resultType: "analysis-result",
       },
       lookup_pathway: {
         description: "Look up one Reactome stable pathway identifier.",
         inputSchema: objectSchema({ id: accession("^R-[A-Z]{3}-\\d+$") }, ["id"]),
         keywords: ["Reactome ID", "pathway details"],
+        readOnly: true,
       },
       search_pathways: {
         description: "Search Reactome pathways and reactions.",
         inputSchema: objectSchema({ limit, query: text(), species: { default: "Homo sapiens", type: "string" } }, ["query"]),
         keywords: ["pathway", "reaction", "Reactome"],
+        readOnly: true,
       },
     },
   },
@@ -372,18 +415,21 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         description: "Retrieve the complete ClinVar XML assertion record for an accession.",
         inputSchema: objectSchema({ accession: text(100) }, ["accession"]),
         keywords: ["ClinVar assertions", "SCV", "conflicting submissions"],
+        readOnly: true,
         resultType: "structured-data",
       },
       lookup_accession: {
         description: "Look up a ClinVar VCV, RCV, or Variation ID accession.",
         inputSchema: objectSchema({ accession: text(100) }, ["accession"]),
         keywords: ["VCV", "RCV", "ClinVar accession"],
+        readOnly: true,
       },
       search_variants: {
         description: "Search ClinVar using Entrez query syntax.",
         inputSchema: objectSchema({ limit, query: text() }, ["query"]),
         keywords: ["clinical variant", "pathogenicity", "ClinVar", "gene variant"],
         priority: 95,
+        readOnly: true,
       },
     },
   },
@@ -404,11 +450,13 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         inputSchema: objectSchema({ limit, molecule_chembl_id: text(50), target_chembl_id: text(50) }, []),
         keywords: ["bioactivity", "IC50", "Ki", "assay"],
         priority: 92,
+        readOnly: true,
       },
       search_molecules: {
         description: "Search ChEMBL molecules by preferred name, falling back to full text.",
         inputSchema: objectSchema({ limit, query: text() }, ["query"]),
         keywords: ["small molecule", "compound", "drug", "ChEMBL molecule"],
+        readOnly: true,
         // The indexed name lookup plus its full-text fallback can take ~30 s
         // together against a healthy EBI, and longer when EBI is slow.
         timeoutMs: 60_000,
@@ -417,6 +465,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         description: "Search ChEMBL biological targets.",
         inputSchema: objectSchema({ limit, query: text() }, ["query"]),
         keywords: ["drug target", "ChEMBL target", "target protein"],
+        readOnly: true,
       },
       similarity_search: {
         description: "Search ChEMBL molecules by SMILES similarity threshold.",
@@ -426,6 +475,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
           smiles: text(2_000),
         }, ["smiles"]),
         keywords: ["chemical similarity", "SMILES", "similar compound"],
+        readOnly: true,
       },
     },
   },
@@ -445,12 +495,14 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         description: "List standard GEO Series matrix and family-file candidates.",
         inputSchema: objectSchema({ accession: accession("^GSE\\d+$") }, ["accession"]),
         keywords: ["GEO files", "series matrix", "supplementary files"],
+        readOnly: true,
         resultType: "structured-data",
       },
       lookup_accession: {
         description: "Look up a GEO accession through Entrez GEO DataSets.",
         inputSchema: objectSchema({ accession: accession("^(GSE|GDS|GPL|GSM)\\d+$") }, ["accession"]),
         keywords: ["GEO accession", "GSE", "GDS", "GPL", "GSM"],
+        readOnly: true,
       },
       prepare_dataset_download: {
         description: "Prepare a standard GEO Series matrix or family SOFT download candidate.",
@@ -461,6 +513,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         keywords: ["download GEO", "expression matrix", "GEO SOFT"],
         kind: "artifact-plan",
         priority: 92,
+        readOnly: false,
         resultType: "artifact-plan",
       },
       search_studies: {
@@ -468,6 +521,7 @@ export const PUBLIC_BIOMED_SOURCE_DEFINITIONS: SourceDefinition[] = [
         inputSchema: objectSchema({ limit, query: text() }, ["query"]),
         keywords: ["gene expression dataset", "functional genomics", "GEO study"],
         priority: 90,
+        readOnly: true,
       },
     },
   },
@@ -502,6 +556,13 @@ function validateAgainstSchema(schema: Record<string, unknown>, input: unknown):
   for (const required of (schema.required as string[] | undefined) ?? []) {
     if (object[required] === undefined) issues.push({ message: "is required", path: required });
   }
+  if ("query" in properties && "queries" in properties) {
+    if (object.query !== undefined && object.queries !== undefined) {
+      issues.push({ message: "cannot be combined with queries", path: "query" });
+    } else if (object.query === undefined && object.queries === undefined) {
+      issues.push({ message: "is required when queries is omitted", path: "query" });
+    }
+  }
   for (const [key, value] of Object.entries(object)) {
     const property = properties[key];
     if (!property) {
@@ -511,8 +572,30 @@ function validateAgainstSchema(schema: Record<string, unknown>, input: unknown):
     if (property.type === "string" && typeof value !== "string") issues.push({ message: "must be a string", path: key });
     if (property.type === "integer" && !Number.isInteger(value)) issues.push({ message: "must be an integer", path: key });
     if (property.type === "array" && !Array.isArray(value)) issues.push({ message: "must be an array", path: key });
-    if (typeof value === "string" && property.pattern && !new RegExp(String(property.pattern), "i").test(value)) {
-      issues.push({ message: "has an invalid format", path: key });
+    if (typeof value === "string") {
+      if (typeof property.minLength === "number" && value.length < property.minLength) issues.push({ message: "is too short", path: key });
+      if (typeof property.maxLength === "number" && value.length > property.maxLength) issues.push({ message: "is too large", path: key });
+      if (property.pattern && !new RegExp(String(property.pattern), "i").test(value)) {
+        issues.push({ message: "has an invalid format", path: key });
+      }
+    }
+    if (Array.isArray(value)) {
+      if (typeof property.minItems === "number" && value.length < property.minItems) issues.push({ message: "has too few items", path: key });
+      if (typeof property.maxItems === "number" && value.length > property.maxItems) issues.push({ message: "has too many items", path: key });
+      const itemSchema = property.items as Record<string, unknown> | undefined;
+      if (itemSchema) {
+        value.forEach((item, index) => {
+          const itemPath = `${key}[${index}]`;
+          if (itemSchema.type === "string" && typeof item !== "string") {
+            issues.push({ message: "must be a string", path: itemPath });
+            return;
+          }
+          if (typeof item === "string") {
+            if (typeof itemSchema.minLength === "number" && item.length < itemSchema.minLength) issues.push({ message: "is too short", path: itemPath });
+            if (typeof itemSchema.maxLength === "number" && item.length > itemSchema.maxLength) issues.push({ message: "is too large", path: itemPath });
+          }
+        });
+      }
     }
     if (Array.isArray(property.enum) && !property.enum.includes(value)) issues.push({ message: "has an unsupported value", path: key });
     if (typeof value === "number" && typeof property.minimum === "number" && value < property.minimum) issues.push({ message: "is too small", path: key });
@@ -565,6 +648,7 @@ function manifest(definition: SourceDefinition): McpSourceManifest {
         resourceTemplate: `${definition.id}:${toolId}`,
         summaryTemplate: `${tool.description}`,
       },
+      readOnly: tool.readOnly === true,
       resultType: tool.resultType ?? "evidence-records",
       retryPolicy: {
         // Retries must not undercut the provider's pacing (e.g. arXiv's 3s interval).

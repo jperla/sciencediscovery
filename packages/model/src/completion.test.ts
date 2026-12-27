@@ -433,6 +433,23 @@ for (const apiProtocol of protocols) test(`${apiProtocol} accepts JSON on the sa
   }
 });
 
+test("stream framing and the assembled answer have independent byte limits", async () => {
+  const endpoint = { baseUrl: "http://synthetic.invalid/v1", model: "synthetic", proxy: { mode: "direct" as const } };
+  const body = { messages: [{ role: "user", content: "question" }] };
+  const invoke = (content: string, wireLimit: number) => {
+    const data = JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] });
+    const stream = `:${" ".repeat(512)}\n\ndata: ${data}\n\ndata: [DONE]\n\n`;
+    return completeChatRequest(endpoint, body, AbortSignal.timeout(1000),
+      async () => new Response(stream, { headers: { "content-type": "text/event-stream" } }), 256, true, wireLimit);
+  };
+  const result = await (await invoke("short answer", 2048)).json() as ContentCompletionPayload;
+  assert.equal(result.choices[0]!.message.content, "short answer");
+  await assert.rejects(invoke("short answer", 512), /byte limit \(512 bytes\)/);
+  await assert.rejects(invoke("x".repeat(300), 2048), /completion exceeds the byte limit \(256 bytes\)/);
+  await assert.rejects(completeChatRequest(endpoint, body, AbortSignal.timeout(1000),
+    async () => Response.json({ padding: "x".repeat(300) }), 256, true, 2048), /byte limit \(256 bytes\)/);
+});
+
 test("JSON on a stream request retains strict shape, byte and cancellation limits without retry", async () => {
   const endpoint = { baseUrl: "http://synthetic.invalid/v1", model: "synthetic", proxy: { mode: "direct" as const } };
   const body = { messages: [{ role: "user", content: "synthetic" }] };
@@ -440,7 +457,7 @@ test("JSON on a stream request retains strict shape, byte and cancellation limit
     ['{}', 100, /Invalid Chat completion response/],
     ['[]', 100, /Invalid model completion response/],
     ['{"choices":', 100, /malformed JSON/],
-    ['x'.repeat(200), 100, /valid completed response/],
+    ['x'.repeat(200), 100, /exceeds the byte limit \(100 bytes\)/],
   ] as const) {
     let calls = 0;
     await assert.rejects(completeChatRequest(endpoint, body, AbortSignal.timeout(1000), async (_url, init) => {
@@ -466,4 +483,76 @@ test("JSON on a stream request retains strict shape, byte and cancellation limit
     assert.equal(calls, 1);
     assert.equal(disconnected, true);
   } finally { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); }
+});
+
+
+test("loopback completions bypass an environment proxy when the endpoint omits its proxy policy", async () => {
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const keys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"];
+  const saved = new Map(keys.map(key => [key, process.env[key]]));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no fixture address");
+    for (const key of keys) delete process.env[key];
+    // A dead loopback proxy: routing this request through it would fail.
+    process.env.HTTP_PROXY = process.env.http_proxy = "http://127.0.0.1:9";
+    const response = await completeChatRequest(
+      { baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "synthetic" },
+      { messages: [{ role: "user", content: "hi" }] }, AbortSignal.timeout(2000));
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as ContentCompletionPayload).choices[0]!.message.content, "ok");
+  } finally {
+    for (const [key, value] of saved) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    server.closeAllConnections();
+    await new Promise<void>(r => server.close(() => r()));
+  }
+});
+
+test("Evolve completion diagnostics report actual controls after rejection and cached stripping", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const wire = JSON.parse(body);
+    requests.push(wire);
+    if ("reasoning_effort" in wire) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }));
+    } else {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end('data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no fixture address");
+    const endpoint = { baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "synthetic-wire-policy",
+      apiVariant: "deepseek" as const, apiToken: "secret-wire-token", thinkingMode: "enabled" as const,
+      thinkingEffort: "low" as const, proxy: { mode: "direct" as const } };
+    const diagnostics: import("./client.js").ModelWireDiagnostics[] = [];
+    for (let i = 0; i < 2; i++) {
+      await completeChatRequest(endpoint, { max_tokens: 128000, thinking: { type: "enabled" },
+        messages: [{ role: "user", content: "private-wire-prompt" }] }, AbortSignal.timeout(5000), undefined, undefined, true,
+        undefined, { onWireDiagnostics: value => diagnostics.push(value) });
+    }
+    assert.equal(requests.length, 3);
+    assert.equal(requests[0]!.reasoning_effort, "low");
+    assert.deepEqual(diagnostics[0]!.wireRequests, [
+      { parameters: { max_tokens: 128000, "thinking.type": "enabled", reasoning_effort: "low" }, removedFields: [] },
+      { parameters: { max_tokens: 128000, "thinking.type": "enabled" }, removedFields: ["reasoning_effort"] },
+    ]);
+    assert.deepEqual(diagnostics[1]!.wireRequests, [diagnostics[0]!.wireRequests![1]]);
+    const log = JSON.stringify(diagnostics);
+    assert.ok(!log.includes("private-wire-prompt"));
+    assert.ok(!log.includes("secret-wire-token"));
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

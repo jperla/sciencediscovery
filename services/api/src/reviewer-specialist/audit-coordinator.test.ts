@@ -102,6 +102,82 @@ test("automatic audit is durable, non-blocking, and creates bounded feedback", a
   assert.deepEqual(feedback[0]?.summary, { critical: 0, inconclusive: 0, warning: 0 });
   assert.equal(feedback[0]?.policy, "record");
   assert.equal(feedback[0]?.status, "ready");
+  assert.equal(feedback[0]?.delivery?.status, "deferred");
+  assert.equal(feedback[0]?.delivery?.reason, "run_not_live");
+  assert.equal(feedback[0]?.delivery?.runId, undefined);
+});
+
+test("feedback keeps every finding in critical-first order when the pool exceeds the render cap", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-feedback-order-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer feedback order");
+  const session = await store.createSession(project.id, "Audit", {}, {}, { allowUnconfiguredModel: true });
+  await store.updateReviewerSpecialistSettings({ enabled: true });
+  const registered = await store.createArtifactVersion({
+    content: { hash: "2".repeat(64), size: 3 },
+    kind: "markdown",
+    logicalName: "result.md",
+    mediaType: "text/markdown",
+    origin: "llm_declared",
+    sessionId: session.id,
+    sourcePath: "result.md",
+  });
+  const finding = (code: string, severity: "critical" | "warning"): ArtifactReviewRun["findings"][number] => ({
+    code,
+    evidenceRefs: ["artifact:version-1"],
+    id: `finding-${code}`,
+    message: `Finding ${code}`,
+    severity,
+    status: "open",
+  });
+  const review = (task: ReviewerAuditTask, id: string, findings: ArtifactReviewRun["findings"]): ArtifactReviewRun => ({
+    artifactContentHash: registered.version.content.hash,
+    artifactId: registered.artifact.id,
+    artifactLogicalName: registered.artifact.logicalName,
+    artifactVersionId: registered.version.id,
+    checkpointId: task.id,
+    createdAt: new Date().toISOString(),
+    decision: "ACCEPT_AND_PROCEED",
+    finishedAt: new Date().toISOString(),
+    findings,
+    id,
+    reviewerSpecialistVersion: "test",
+    reviewLevel: "quick",
+    sessionId: task.sessionId,
+    status: "completed",
+    toolCallId: task.toolCallId,
+  });
+  const coordinator = new ReviewerAuditCoordinator(store, {
+    run: async (task) => [
+      // 12 warnings complete first; the only critical is late in the second
+      // review's own order, so flatMap order would have dropped it at 12.
+      review(task, `review-a-${task.id}`, Array.from({ length: 12 }, (_, index) => finding(`W-A-${index}`, "warning"))),
+      review(task, `review-b-${task.id}`, [
+        ...Array.from({ length: 8 }, (_, index) => finding(`W-B-${index}`, "warning")),
+        finding("C-LAST", "critical"),
+      ]),
+    ],
+  }, { quickBatchQuietMs: 0 });
+
+  await coordinator.enqueueArtifactVersion({
+    artifactVersionId: registered.version.id,
+    contentHash: registered.version.content.hash,
+    mediaType: registered.version.mediaType,
+    sessionId: session.id,
+  });
+  await waitFor(async () => (await store.listReviewerAuditTasks(session.id))[0]?.status === "completed");
+  const [feedback] = await store.listReviewFeedback(session.id);
+  assert.ok(feedback, "completed audit persists feedback");
+  assert.deepEqual(feedback.summary, { critical: 1, inconclusive: 0, warning: 20 });
+  assert.equal(feedback.findings.length, 21, "persistence keeps findings beyond the display budget");
+  assert.equal(feedback.findings[0]?.code, "C-LAST", "critical findings are ordered first");
+  assert.equal(feedback.findings[0]?.severity, "critical");
+  assert.equal(feedback.findings.filter((item) => item.severity === "critical").length, feedback.summary.critical);
+  assert.equal(feedback.findings.filter((item) => item.severity === "warning").length, feedback.summary.warning);
+  assert.equal(new Set(feedback.findings.map((item) => item.code)).size, 21, "no finding is dropped or duplicated");
 });
 
 test("feedback persistence failure leaves the audit task failed instead of completed", async (context) => {
@@ -713,8 +789,16 @@ test("automatic review records a visible skipped checkpoint when globally disabl
     artifactVersionId: report.version.id, contentHash: report.version.content.hash, mediaType: report.version.mediaType, sessionId: session.id,
   });
   assert.ok(task);
-  await waitFor(async () => (await store.getSessionDetail(session.id))?.messages
-    .some((message) => message.id === task.checkpointMessageId && message.reviewerCheckpoint?.status === "skipped") ?? false);
+  await waitFor(async () => {
+    const [detail, tasks] = await Promise.all([
+      store.getSessionDetail(session.id),
+      store.listReviewerAuditTasks(session.id),
+    ]);
+    const checkpointSkipped = detail?.messages.some((message) =>
+      message.id === task.checkpointMessageId && message.reviewerCheckpoint?.status === "skipped") ?? false;
+    const taskSkipped = tasks.some((item) => item.id === task.id && item.status === "skipped");
+    return checkpointSkipped && taskSkipped;
+  });
   const checkpoint = (await store.getSessionDetail(session.id))!.messages.find((message) => message.id === task.checkpointMessageId)!;
   assert.equal(checkpoint.reviewerCheckpoint!.error, undefined);
   assert.match(checkpoint.content, /Automatic review skipped: Reviewer Specialist is off/);
@@ -923,4 +1007,284 @@ test("an unreadable key fails only the pending deep audit, not the resume", asyn
     "the task failure carries the key diagnosis verbatim");
   reopened.ensureSecretKey = realEnsure;
   reopened.close();
+});
+
+test("a manual review is taken before a waiting automatic batch", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-priority-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer priority");
+  const session = await store.createSession(project.id, "Audit", {}, {}, { allowUnconfiguredModel: true });
+  await store.updateReviewerSpecialistSettings({ enabled: true });
+  const report = await store.createArtifactVersion({
+    content: { hash: "7".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  const origins: string[] = [];
+  const coordinator = new ReviewerAuditCoordinator(store, {
+    run: async (task: ReviewerAuditTask) => { origins.push(task.origin); return []; },
+  }, { quickBatchQuietMs: 1_000 });
+
+  await coordinator.enqueueArtifactVersion({
+    artifactVersionId: report.version.id,
+    contentHash: report.version.content.hash,
+    mediaType: report.version.mediaType,
+    sessionId: session.id,
+  });
+  await coordinator.enqueueManual(session.id, "manual-priority");
+  await waitFor(async () => origins.length > 0);
+  assert.equal(origins[0], "manual", "the user's click is not queued behind a quiet-window batch");
+  await coordinator.cancelSession(session.id);
+});
+
+function completedReview(task: ReviewerAuditTask, versionId: string, artifactId: string, logicalName: string): ArtifactReviewRun {
+  return {
+    artifactContentHash: "a".repeat(64),
+    artifactId,
+    artifactLogicalName: logicalName,
+    artifactVersionId: versionId,
+    checkpointId: task.id,
+    createdAt: new Date().toISOString(),
+    decision: "ACCEPT_AND_PROCEED",
+    finishedAt: new Date().toISOString(),
+    findings: [],
+    id: `review-${task.id}`,
+    reviewerSpecialistVersion: "test",
+    reviewLevel: "quick",
+    sessionId: task.sessionId,
+    status: "completed",
+    toolCallId: task.toolCallId,
+  };
+}
+
+test("restart recovery re-queues an in-progress task and runs it", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-restart-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer restart");
+  const session = await store.createSession(project.id, "Audit", {}, {}, { allowUnconfiguredModel: true });
+  const report = await store.createArtifactVersion({
+    content: { hash: "5".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  const checkpointMessageId = randomUUID();
+  await store.createReviewerAuditTask({
+    artifactVersionIds: [report.version.id],
+    checkpointMessageId,
+    createdAt: new Date().toISOString(),
+    feedbackPolicy: "record",
+    id: randomUUID(),
+    inputFingerprint: "restart-fingerprint",
+    origin: "manual",
+    reviewLevel: "quick",
+    sessionId: session.id,
+    startedAt: new Date().toISOString(),
+    status: "running",
+    toolCallId: `manual-review:${checkpointMessageId}`,
+  });
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  let started = false;
+  let executions = 0;
+  const coordinator = new ReviewerAuditCoordinator(store, {
+    run: async (task: ReviewerAuditTask) => {
+      started = true;
+      executions += 1;
+      await gate;
+      return [completedReview(task, report.version.id, report.artifact.id, report.artifact.logicalName)];
+    },
+  });
+  await coordinator.resume();
+  await waitFor(async () => started);
+  const requeued = (await store.listReviewerAuditTasks(session.id))[0]!;
+  assert.equal(requeued.errorSummary, "Reviewer service restarted; audit re-queued safely.");
+  release();
+  await waitFor(async () => (await store.listReviewerAuditTasks(session.id))[0]?.status === "completed");
+  assert.equal(executions, 1, "the recovered task runs exactly once");
+  assert.equal((await store.listReviewerAuditTasks(session.id))[0]?.reviewIds?.length, 1);
+});
+
+test("restart recovery leaves a task queued until its saved notBefore time", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-restart-notbefore-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer restart notBefore");
+  const session = await store.createSession(project.id, "Audit", {}, {}, { allowUnconfiguredModel: true });
+  const report = await store.createArtifactVersion({
+    content: { hash: "6".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  const checkpointMessageId = randomUUID();
+  await store.createReviewerAuditTask({
+    artifactVersionIds: [report.version.id],
+    checkpointMessageId,
+    createdAt: new Date().toISOString(),
+    feedbackPolicy: "record",
+    id: randomUUID(),
+    inputFingerprint: "restart-notbefore-fingerprint",
+    notBefore: new Date(Date.now() + 60_000).toISOString(),
+    origin: "artifact_registered",
+    reviewLevel: "quick",
+    sessionId: session.id,
+    status: "running",
+    toolCallId: `automatic-review:${checkpointMessageId}`,
+  });
+  let executions = 0;
+  const coordinator = new ReviewerAuditCoordinator(store, {
+    run: async () => { executions += 1; return []; },
+  });
+  await coordinator.resume();
+  await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+  const task = (await store.listReviewerAuditTasks(session.id))[0]!;
+  assert.equal(executions, 0, "the persisted quiet window is not skipped by the restart");
+  assert.equal(task.status, "queued");
+  assert.equal(task.errorSummary, "Reviewer service restarted; audit re-queued safely.");
+  await coordinator.cancelSession(session.id);
+});
+
+test("restart recovery settles a skipped task whose card was already published", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-restart-skipped-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer restart skipped");
+  const session = await store.createSession(project.id, "Audit", {}, {}, { allowUnconfiguredModel: true });
+  const report = await store.createArtifactVersion({
+    content: { hash: "7".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  const checkpointMessageId = randomUUID();
+  const toolCallId = `automatic-review:${checkpointMessageId}`;
+  await store.appendReviewerCheckpointMessage(session.id, checkpointMessageId, toolCallId);
+  await store.createReviewerAuditTask({
+    artifactVersionIds: [report.version.id],
+    checkpointMessageId,
+    checkpointPublishedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+    feedbackPolicy: "record",
+    id: randomUUID(),
+    inputFingerprint: "restart-skipped-fingerprint",
+    origin: "artifact_registered",
+    reviewLevel: "quick",
+    sessionId: session.id,
+    skipReason: "specialist_disabled",
+    status: "skipped",
+    toolCallId,
+  });
+  let executions = 0;
+  const coordinator = new ReviewerAuditCoordinator(store, { run: async () => { executions += 1; return []; } });
+  await coordinator.resume();
+  assert.equal(executions, 0);
+  const message = (await store.getSessionDetail(session.id))?.messages.find((item) => item.id === checkpointMessageId);
+  assert.equal(message?.reviewerCheckpoint?.status, "skipped");
+  assert.equal(message?.reviewerCheckpoint?.skipReason, "specialist_disabled");
+  assert.match(message?.content ?? "", /Reviewer Specialist is off/u);
+});
+
+test("a read-only evidence Session never queues an automatic audit", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-read-only-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer read-only");
+  const session = await store.createSession(project.id, "Imported snapshot", {}, {}, { allowUnconfiguredModel: true });
+  const report = await store.createArtifactVersion({
+    content: { hash: "8".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  await store.setResearchSnapshots([{
+    sessionId: session.id,
+    snapshot: {
+      createdAt: new Date().toISOString(),
+      operationId: randomUUID(),
+      packageChecksum: "0".repeat(64),
+      role: "imported_snapshot",
+      sessionIds: [session.id],
+      state: "importing",
+    } as never,
+  }]);
+  let executions = 0;
+  const coordinator = new ReviewerAuditCoordinator(store, { run: async () => { executions += 1; return []; } }, { quickBatchQuietMs: 0 });
+  const task = await coordinator.enqueueArtifactVersion({
+    artifactVersionId: report.version.id, contentHash: report.version.content.hash, mediaType: report.version.mediaType, sessionId: session.id,
+  });
+  assert.equal(task, undefined);
+  await new Promise((resolveWait) => setTimeout(resolveWait, 40));
+  assert.deepEqual(await store.listReviewerAuditTasks(session.id), []);
+  assert.equal(executions, 0);
+});
+
+test("a drain that resumes after its Session is deleted exits silently", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-deleted-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Reviewer deleted");
+  const session = await store.createSession(project.id, "Audit", {}, {}, { allowUnconfiguredModel: true });
+  const report = await store.createArtifactVersion({
+    content: { hash: "9".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  let started = false;
+  const coordinator = new ReviewerAuditCoordinator(store, {
+    run: async () => {
+      started = true;
+      await gate;
+      return [];
+    },
+  }, { quickBatchQuietMs: 0 });
+  const task = await coordinator.enqueueArtifactVersion({
+    artifactVersionId: report.version.id, contentHash: report.version.content.hash, mediaType: report.version.mediaType, sessionId: session.id,
+  });
+  assert.ok(task);
+  await waitFor(async () => started);
+  await store.deleteSession(session.id, session.id);
+  release();
+  // A rejection escaping here would fail this test as an unhandled rejection;
+  // the coordinator is expected to treat the deleted Session as lifecycle churn.
+  await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+  assert.equal(store.getSession(session.id), undefined);
+});
+
+test("enqueueManual reviews current-Session revisions of an Artifact created in another Session", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `reviewer-cross-session-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => removeDataDir(dataDir));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("Cross session");
+  const prior = await store.createSession(project.id, "Prior", {}, {}, { allowUnconfiguredModel: true });
+  const current = await store.createSession(project.id, "Current", {}, {}, { allowUnconfiguredModel: true });
+  const v1 = await store.createArtifactVersion({
+    content: { hash: "1".repeat(64), size: 10 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: prior.id, sourcePath: "report.md",
+  });
+  const v2 = await store.createArtifactVersion({
+    artifactId: v1.artifact.id, baseVersionId: v1.version.id,
+    content: { hash: "2".repeat(64), size: 20 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: current.id, sourcePath: "report.md",
+  });
+  const reviewed: string[][] = [];
+  const coordinator = new ReviewerAuditCoordinator(store, {
+    run: async (task) => {
+      reviewed.push(task.artifactVersionIds);
+      return [];
+    },
+  }, { quickBatchQuietMs: 0 });
+  context.after(() => coordinator.close());
+  await coordinator.enqueueManual(current.id, randomUUID());
+  await waitFor(async () => reviewed.length === 1);
+  assert.deepEqual(reviewed[0], [v2.version.id]);
 });

@@ -7,14 +7,14 @@ These pages are for developers and code agents modifying ScienceDiscovery core c
 ## Start here
 
 - [Deep Developer Guide](developer-guide.md) — reading order, code navigation, current architecture facts, change checklist.
-- [Runtime architecture](architecture.md) — native/JiuwenSwarm executors, adapter, API, Runner, and sidecars.
+- [Runtime architecture](architecture.md) — Hyperbot, JiuwenSwarm, and native executors, adapter, API, Runner, and sidecars.
 - [Repository layout](repository-layout.md) — service/package ownership, dependency rules, and entry points.
 - [Control plane](control-plane.md) — authoritative API state, Run lifecycle, and executor seam.
 - [Automatic Session titles](session-titles.md) — language budgets, complete summaries, safe fallback, and sidebar overflow.
 
 ## Agent Runtime
 
-- [Agent backend reference](../reference/agent-backends.md) — current JiuwenSwarm defaults and native-only boundaries.
+- [Agent backend reference](../reference/agent-backends.md) — current backend defaults, Hyperbot and JiuwenSwarm behavior, and native-only boundaries.
 - [Native Agent backend](agent-backend.md) — native loop, models, tools, deadlines, and semantics shared with JiuwenSwarm.
 - [Runtime Core boundaries](runtime-core.md) — lowest-level contracts of the native executor.
 - [Dynamic context assembly](context-assembly.md) — native contributors, budgets, traces, dependency boundary.
@@ -47,9 +47,7 @@ These pages are for developers and code agents modifying ScienceDiscovery core c
 - [Failed execution recovery](../reference/builtin-tools.md) — optional evidence, immutable checkpoints and explicitly authorized new attempts.
 - [Content-addressable storage](cas.md) — CAS, version objects, workspace change detection.
 - [PDF worker](paper-worker.md) — PDF extraction protocol and limits.
-- [Web frontend](web-frontend.md) — Web host, event mapping, frontend development entry points.
-- [Desktop frontend](desktop-frontend.md) — the v0.1 workbench in `apps/desktop`: startup gate, stream handling, model configuration, and how it replaces `apps/web`.
-- [Frontend quality guidance](frontend-quality.md) — Development skill, responsive layout, and optional diagnostics.
+- [Desktop frontend](desktop-frontend.md) — the supported workbench in `apps/desktop`: startup gate, stream handling, and model configuration.
 
 ## Documentation maintenance rules
 

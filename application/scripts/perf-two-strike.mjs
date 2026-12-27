@@ -31,7 +31,10 @@
 //
 // hang rows never strike: the absolute hang layer already hard-fails
 // its own gate every run — two-strike is exclusively for the tolerance
-// band where noise lives.
+// band where noise lives. `misordered` is in the same position and for the
+// same reason: perf-gate exits 1 on it the moment it happens, so there is
+// nothing for a second strike to add. Both are still COUNTED in the entry's
+// summary, because a trend reader must be able to see them.
 //
 // Usage:
 //   node scripts/perf-two-strike.mjs --current <metrics-dir> [--previous <prev-dir>]
@@ -46,11 +49,41 @@
 //     gates: [ { gate, machine, rows: [ { component, sessionKind,
 //       durationMs, verdict } ] } ],
 //     regressions: [ "machine/kind/component", ... ],
-//     summary: { ok, regression, hang, skipped } }
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+//     summary: { ok, regression, hang, misordered, skipped } }
+import { existsSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import {
+  readMetricDoc,
+  readSessionsView,
+  metricFileName,
+  writerPlatform,
+} from "./lib/perf-metrics-files.mjs";
 
-const GATE_FILES = ["sessions", "size", "install", "uninstall"];
+// The gate groups this chain collects rows from. ①②⑥ are one file each; ③④⑤
+// share the `sessions` group because that is how they were collected before the
+// rename AND how the renderer still sees them (readSessionsView reassembles the
+// three files back into one session array). `gate` is the label written into
+// each history entry — it is a chain-internal name, not a file name, and it stays
+// stable so an old entry and a new entry remain comparable.
+//
+// ⑦ `7-prompt-size` is collected too: the report draws its history from this
+// chain, so without it the ⑦ trend card could only ever show the current run
+// (every run writes perf-7-prompt-size-<platform>.json). Every ⑦ row is
+// `verdict: observed` and `budget: null`, so collecting it can never create a
+// regression or a second strike — it only completes the chain. Its rows also
+// carry no `sessionKind` (single point-in-time marker), which is fine: the
+// strike key is `${machine}/${sessionKind}/${component}` and the row still
+// lands in the entry with its component + durationMs (the character count —
+// ⑦ stores chars in `durationMs` so every existing reader works).
+//
+// The file names themselves come from the shared table, never from a list here.
+// A hard-coded per-platform list would know the platform it was written for
+// only: main's Linux chain shipped one that named `perf-*-linux.json` and
+// nothing else, so on a mac/win artifact dir the same chain read no gates at
+// all and appended an empty entry — which reads as "measured nothing" and
+// silently resets a two-strike streak.
+const SESSIONS_GATE = "sessions";
+const FLAT_GATE_METRICS = ["1-installer-size", "2-install-duration", "6-uninstall-residue", "7-prompt-size"];
 const TREND_CAP = 30;
 
 // --- argv --------------------------------------------------------------------
@@ -71,10 +104,18 @@ if (!existsSync(currentDir)) {
 }
 
 // --- load the current run's gate JSONs ----------------------------------------
-// Fixed file names by convention (SD_PERF_JSON_DIR layout, v8-d8) — a glob
-// would also pick up trend.json itself on re-runs.
+// Names come from the shared table, never a glob: a glob would also pick up the
+// history file itself on re-runs.
+//
+// ①②⑥ are read one metric at a time. ③④⑤ are NOT, and the reason is the
+// legacy file: all three used to live in ONE `sessions.json`, and reading each
+// metric through its own fallback would open that same file three times and
+// file every row three times — tripling the regression count and striking on
+// itself. `readSessionsView` reads the three new files and reassembles them
+// (or hands back a legacy `sessions.json` whole), so the rows arrive exactly
+// once whichever layout the dir uses.
 function rowsOfGateDoc(gate, doc) {
-  if (gate === "sessions") {
+  if (gate === SESSIONS_GATE) {
     const out = [];
     for (const s of doc.sessions ?? []) for (const r of s.rows ?? []) out.push(r);
     return out;
@@ -82,14 +123,21 @@ function rowsOfGateDoc(gate, doc) {
   return doc.rows ?? [];
 }
 const currentGates = [];
-for (const gate of GATE_FILES) {
-  const p = join(currentDir, `${gate}.json`);
-  if (!existsSync(p)) continue;
-  try {
-    const doc = JSON.parse(readFileSync(p, "utf8"));
-    currentGates.push({ gate, doc, rows: rowsOfGateDoc(gate, doc) });
-  } catch (e) {
-    console.error(`perf-two-strike: unreadable ${gate}.json (${e.message}) — skipped`);
+{
+  const view = readSessionsView(currentDir);
+  if (view.doc && !view.doc.parseError) {
+    currentGates.push({ gate: SESSIONS_GATE, doc: view.doc, rows: rowsOfGateDoc(SESSIONS_GATE, view.doc) });
+  } else if (view.doc?.parseError) {
+    console.error(`perf-two-strike: unreadable ${view.doc.file} (${view.doc.parseError}) — skipped`);
+  }
+  for (const gate of FLAT_GATE_METRICS) {
+    const hit = readMetricDoc(currentDir, gate);
+    if (!hit) continue;
+    if (hit.doc.parseError) {
+      console.error(`perf-two-strike: unreadable ${hit.file} (${hit.doc.parseError}) — skipped`);
+      continue;
+    }
+    currentGates.push({ gate, doc: hit.doc, rows: rowsOfGateDoc(gate, hit.doc) });
   }
 }
 if (currentGates.length === 0) {
@@ -97,18 +145,22 @@ if (currentGates.length === 0) {
 }
 
 // --- load the previous run's trend ---------------------------------------------
+// The history file is read through the shared table (new name first, legacy
+// `trend.json` as fallback). This is the compat window that matters most: CI
+// locates the previous run's chain BY FILE NAME, so a hard rename would make
+// every run in the 14-day retention window look like a first run — the
+// two-strike rule would silently stop firing right when it is being relied on.
+// Reading the legacy name keeps the chain unbroken across the rename.
 let prevTrend = null;
 if (previousDir) {
-  const p = join(previousDir, "trend.json");
-  if (existsSync(p)) {
-    try {
-      prevTrend = JSON.parse(readFileSync(p, "utf8"));
-      if (!Array.isArray(prevTrend.history)) prevTrend = null;
-    } catch (e) {
-      console.error(`perf-two-strike: unreadable previous trend.json (${e.message}) — fresh chain`);
-    }
+  const hit = readMetricDoc(previousDir, "history");
+  if (hit && hit.doc.parseError) {
+    console.error(`perf-two-strike: unreadable previous ${hit.file} (${hit.doc.parseError}) — fresh chain`);
+  } else if (hit) {
+    prevTrend = hit.doc;
+    if (!Array.isArray(prevTrend.history)) prevTrend = null;
   } else {
-    console.log("perf-two-strike: no trend.json from the previous run — fresh chain (first gated run on this branch?)");
+    console.log("perf-two-strike: no history file from the previous run — fresh chain (first gated run on this branch?)");
   }
 }
 const previousEntry = prevTrend ? prevTrend.history[prevTrend.history.length - 1] ?? null : null;
@@ -126,7 +178,8 @@ const strikes = currentRegressions.filter((x) => prevRegressionKeys.has(keyOf(x.
 // --- report -----------------------------------------------------------------------
 console.log(
   `perf-two-strike: ${currentRows.length} rows across ${currentGates.length} gates ` +
-    `(regression ${currentRegressions.length}, hang ${currentRows.filter((x) => x.row.verdict === "hang").length})`,
+    `(regression ${currentRegressions.length}, hang ${currentRows.filter((x) => x.row.verdict === "hang").length}, ` +
+    `misordered ${currentRows.filter((x) => x.row.verdict === "misordered").length})`,
 );
 if (previousEntry) {
   console.log(
@@ -160,6 +213,13 @@ const entry = {
     rows: g.rows.map((r) => ({
       component: r.component,
       sessionKind: r.sessionKind,
+      // The launch's position in the log, when the gate stamped one. A desktop
+      // ⑤ doc stacks every launch's rows and two of them share the `first`
+      // kind (round 0 — no chat, every row skipped — and the launch that
+      // answered); without this the chain cannot tell them apart, and a reader
+      // picking "the first `first` row" gets round 0's null. Older chain
+      // entries have no such field and readers cope without it.
+      ...(r.sessionIndex === undefined ? {} : { sessionIndex: r.sessionIndex }),
       durationMs: r.durationMs ?? null,
       verdict: r.verdict,
     })),
@@ -169,18 +229,24 @@ const entry = {
     ok: currentRows.filter((x) => x.row.verdict === "ok").length,
     regression: currentRegressions.length,
     hang: currentRows.filter((x) => x.row.verdict === "hang").length,
+    misordered: currentRows.filter((x) => x.row.verdict === "misordered").length,
     skipped: currentRows.filter((x) => x.row.verdict === "skipped").length,
   },
 };
 const history = [...(prevTrend?.history ?? []), entry].slice(-TREND_CAP);
 try {
+  // Written under the NEW name only. The reader above tries new-then-legacy, so
+  // this run's own chain still reads back, and a previous run's legacy
+  // `trend.json` still feeds this one — no dual write needed, and no window in
+  // which the same chain exists under two names.
+  const name = metricFileName("history", writerPlatform());
   mkdirSync(currentDir, { recursive: true });
-  writeFileSync(join(currentDir, "trend.json"), JSON.stringify({ history }, null, 2) + "\n");
-  console.log(`perf-two-strike: trend.json written (${history.length} entr${history.length === 1 ? "y" : "ies"}, cap ${TREND_CAP})`);
+  writeFileSync(join(currentDir, name), JSON.stringify({ history }, null, 2) + "\n");
+  console.log(`perf-two-strike: ${name} written (${history.length} entr${history.length === 1 ? "y" : "ies"}, cap ${TREND_CAP})`);
 } catch (e) {
   // The chain is best-effort: a write failure must not flip a passing
   // gate run red — the stdout report above is this run's evidence.
-  console.error(`perf-two-strike: trend.json write failed (${e.message}) — chain NOT carried, next run starts fresh`);
+  console.error(`perf-two-strike: history write failed (${e.message}) — chain NOT carried, next run starts fresh`);
 }
 
 process.exit(strikes.length > 0 ? 1 : 0);

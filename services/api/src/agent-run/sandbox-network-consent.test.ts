@@ -19,7 +19,7 @@ import { randomUUID } from "node:crypto";
 import { NO_SANDBOX_NETWORK_ACCESS, type PermissionAuthorization, type PermissionEpoch } from "@sciencediscovery/schema";
 import type { AgentPermissionRuntime } from "@sciencediscovery/governance";
 import type { SessionStore } from "../store.js";
-import { createSandboxNetworkConsent } from "./sandbox-network-consent.js";
+import { SandboxNetworkTicketError, createSandboxNetworkConsent } from "./sandbox-network-consent.js";
 
 function fixture() {
   const epoch = { id: "epoch", networkPolicy: "none", networkAccess: NO_SANDBOX_NETWORK_ACCESS } as PermissionEpoch;
@@ -54,7 +54,11 @@ test("consent leaves default/global epoch offline and exact hosts are granted to
 
 test("network tokens cannot cross Runner, Agent or run and concurrent consumption succeeds once", async () => {
   const f = fixture(); const decision = await f.consent.request(input);
-  await assert.rejects(f.consent.consume(decision.authorizationId, "remote"), /foreign/);
+  await assert.rejects(f.consent.consume(decision.authorizationId, "remote"), (error: unknown) => {
+    assert.ok(error instanceof SandboxNetworkTicketError);
+    assert.equal(error.code, "SANDBOX_NETWORK_AUTHORIZATION_FOREIGN");
+    return /foreign/.test(error.message);
+  });
   await assert.rejects(f.make("child").consume(decision.authorizationId, "local"), /foreign/);
   await assert.rejects(f.make("main", "next-run").consume(decision.authorizationId, "local"), /foreign/);
   const results = await Promise.allSettled([f.consent.consume(decision.authorizationId, "local"), f.consent.consume(decision.authorizationId, "local")]);
@@ -63,7 +67,19 @@ test("network tokens cannot cross Runner, Agent or run and concurrent consumptio
 
 for (const change of ["revoke", "end"] as const) test(`network token rejects ${change} before dispatch`, async () => {
   const f = fixture(); const decision = await f.consent.request(input); f[change]();
-  await assert.rejects(f.consent.consume(decision.authorizationId, "local"));
+  if (change === "revoke") {
+    // A revoked grant has its own code, not UNKNOWN: the caller must be able to
+    // tell "this ticket is stale" from "someone withdrew the grant" (#2056).
+    await assert.rejects(f.consent.consume(decision.authorizationId, "local"), (error: unknown) => {
+      assert.ok(error instanceof SandboxNetworkTicketError);
+      assert.equal(error.code, "SANDBOX_NETWORK_GRANT_REVOKED");
+      return /revoked/.test(error.message);
+    });
+  } else {
+    await assert.rejects(f.consent.consume(decision.authorizationId, "local"));
+  }
+  // The refusal never widens the base policy: no token is the same none.
+  assert.equal((await f.consent.consume(undefined, "local")).networkPolicy, "none");
 });
 
 test("a scoped ticket reuses the shell approval only for the same command, cwd and Runner while its grant is active", async () => {
@@ -116,11 +132,28 @@ test("observed denial asks about exact blocked hosts and preserves prior side ef
   assert.equal(f.epoch.networkPolicy, "none");
 });
 
-test("rejects wildcard, URL, IP and oversized host declarations before asking", async () => {
+test("rejects wildcard, URL, non-loopback IP and oversized host declarations before asking", async () => {
   const f = fixture();
-  for (const hosts of [["*.example.org"], ["https://example.org"], ["127.0.0.1"], [], Array(17).fill("a.example.org")]) {
+  for (const hosts of [["*.example.org"], ["https://example.org"], ["10.0.0.1"], [], Array(17).fill("a.example.org")]) {
     await assert.rejects(f.consent.request({ ...input, hosts }));
   }
+  assert.equal(f.requests.length, 0);
+});
+
+test("loopback declarations stay outside conversation consent (settings-only, issue #2817)", async () => {
+  const f = fixture();
+  // request() refuses loopback hosts outright, same as a wildcard.
+  for (const hosts of [["127.0.0.1"], ["localhost"], ["127.0.0.1:8000"], ["localhost:8000"]]) {
+    await assert.rejects(f.consent.request({ ...input, hosts }), /loopback|allowed-domains/);
+  }
+  assert.equal(f.requests.length, 0);
+  // observe() keeps a loopback denial a hard block with a reason, never a
+  // consent card: asking could not grant it, only an allowlist entry can.
+  const observed = await f.consent.observe({ networkDeniedHosts: ["localhost:8080"], exitCode: 1, stdout: "partial" }, "local");
+  assert.equal(observed.networkPermission?.state, "blocked");
+  assert.equal(observed.networkPermission?.hosts?.length, 0);
+  assert.equal(observed.networkPermission?.blockedHosts?.[0]?.host, "localhost:8080");
+  assert.match(observed.networkPermission!.blockedHosts![0]!.reason, /allowed-domains settings/);
   assert.equal(f.requests.length, 0);
 });
 
@@ -167,8 +200,7 @@ for (const mode of ["domain-allowlist", "open"] as const) test(`scoped retry pre
   assert.deepEqual(f.epoch.networkAccess.allowedDomains, mode === "open" ? [] : ["configured.example.org:443"]);
 });
 
-for (const invalid of ["localhost:8080", "bad_name.example.org:443", "127.0.0.1:80", "*.example.org"]) test(`mixed denial keeps ${invalid} blocked but asks about valid host`, async () => {
-  const f = fixture();
+for (const invalid of ["bad_name.example.org:443", "*.example.org", "10.0.0.1:80"]) test(`mixed denial keeps ${invalid} blocked but asks about valid host`, async () => {  const f = fixture();
   const result = await f.consent.observe({ networkDeniedHosts: [invalid, "pypi.org:443"], exitCode: 1, stdout: "partial" }, "local");
   assert.equal(f.requests.length, 1);
   assert.deepEqual(result.networkPermission?.hosts, ["pypi.org:443"]);
@@ -184,7 +216,7 @@ for (const invalid of ["localhost:8080", "bad_name.example.org:443", "127.0.0.1:
 test("unsupported-only and absent denials ask for no permission and never imply successful retrieval", async () => {
   const f = fixture(); const original = { networkDeniedHosts: undefined, exitCode: 0 };
   assert.equal(await f.consent.observe(original, "local"), original);
-  const result = await f.consent.observe({ networkDeniedHosts: ["localhost:8080", "bad_name.example.org:443"] }, "local");
+  const result = await f.consent.observe({ networkDeniedHosts: ["10.0.0.1:80", "bad_name.example.org:443"] }, "local");
   assert.equal(result.networkPermission?.state, "blocked");
   assert.deepEqual(result.networkPermission?.hosts, []);
   assert.equal(result.networkPermission?.authorizationId, undefined);
@@ -209,7 +241,11 @@ for (const mismatch of ["action", "outcome", "resource"] as const) test(`authori
   f.permission.requirePrivilege = async request => ({ id: "bad", action: request.action, resource: request.resource,
     outcome: "allowed", [mismatch]: "mismatch" } as unknown as PermissionAuthorization);
   await assert.rejects(f.consent.request(input), /scope mismatch/);
-  await assert.rejects(f.consent.consume("bad", "local"), /foreign/);
+  await assert.rejects(f.consent.consume("bad", "local"), (error: unknown) => {
+    assert.ok(error instanceof SandboxNetworkTicketError);
+    assert.equal(error.code, "SANDBOX_NETWORK_AUTHORIZATION_UNKNOWN");
+    return /foreign/.test(error.message);
+  });
 });
 
 test("one-use authorization without a standing grant is consumed and pending approvals are bounded", async () => {

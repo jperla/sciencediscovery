@@ -8,7 +8,7 @@ import { runInNewContext } from 'node:vm';
 import { createTest } from '../test/support/tagged/compat.mjs';
 import { route } from './tier-policy.mjs';
 
-const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64'] });
+const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64', 'arch:arm64'] });
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const LIGHT_RUNNER = Object.freeze(['self-hosted', 'Linux', 'X64', 'sciencediscovery-light']);
@@ -36,7 +36,6 @@ const allParsedJobs = workflows.flatMap(([file, jobs]) =>
 const expectedLightKeys = new Set([
   'ci.yml:policy',
   'ci.yml:l1',
-  'ci.yml:e2e-plan',
   'ci.yml:coverage',
   'ci.yml:merge-gate',
   'real-e2e.yml:real-plan',
@@ -45,14 +44,12 @@ const expectedLightKeys = new Set([
 
 const policyDependentLightKeys = new Set([
   'ci.yml:l1',
-  'ci.yml:e2e-plan',
   'ci.yml:coverage',
   'ci.yml:merge-gate',
 ]);
 
 const expectedCachedLightKeys = new Set([
   'ci.yml:l1',
-  'ci.yml:e2e-plan',
   'real-e2e.yml:real-plan',
 ]);
 
@@ -63,18 +60,28 @@ const lightJobs = [...expectedLightKeys].map(key => {
   return job;
 });
 
-function evalExpression(expression, { event = 'pull_request', flag, policyFailed = false } = {}) {
-  const policy = route(event, 'pr', 'jiuwenswarm', null, 'linux-windows', {
+function evalExpression(expression, { event = 'pull_request', profile = 'pr', flag, manual, inputs = {}, policyFailed = false } = {}) {
+  const policy = route(event, profile, 'jiuwenswarm', null, 'linux-windows', {
     selfHostedMergeQueue: flag === 'true',
+    selfHostedManual: manual === 'true',
   });
   return runInNewContext(expression, {
-    github: { event_name: event },
-    vars: flag === undefined ? {} : { CI_SELF_HOSTED_MERGE_QUEUE: flag },
+    github: { event_name: event, event: { pull_request: { author_association: 'CONTRIBUTOR' } } },
+    inputs,
+    vars: {
+      ...(flag === undefined ? {} : { CI_SELF_HOSTED_MERGE_QUEUE: flag }),
+      ...(manual === undefined ? {} : { CI_SELF_HOSTED_MANUAL: manual }),
+    },
     needs: {
       policy: {
-        outputs: policyFailed ? {} : { self_hosted_merge_queue: String(policy.self_hosted_merge_queue) },
+        outputs: policyFailed ? {} : {
+          self_hosted_merge_queue: String(policy.self_hosted_merge_queue),
+          self_hosted: String(policy.self_hosted),
+          light_runner: policy.light_runner,
+        },
       },
     },
+    contains: (items, value) => items.includes(value),
     fromJSON: JSON.parse,
   }, { timeout: 100 });
 }
@@ -86,12 +93,12 @@ test('lightweight merge-queue jobs route to dedicated light slots only when merg
     const expr = runsOnMatch[1];
 
     if (policyDependentLightKeys.has(key)) {
-      assert.match(expr, /needs\.policy\.outputs\.self_hosted_merge_queue/, `${key} reuses policy output`);
+      assert.match(expr, /needs\.policy\.outputs\.light_runner/, `${key} reuses policy output`);
       assert.doesNotMatch(block, /vars\.CI_SELF_HOSTED_MERGE_QUEUE/, `${key} does not re-read raw toggle`);
     }
 
     const routed = evalExpression(expr, { event: 'merge_group', flag: 'true' });
-    assert.deepEqual(routed, [...LIGHT_RUNNER], `${key} merge_group + true`);
+    assert.deepEqual(routed, key === 'ci.yml:policy' ? LIGHT_RUNNER.filter(label => label !== 'X64') : [...LIGHT_RUNNER], `${key} merge_group + true`);
     assert.ok(routed.includes('sciencediscovery-light'), `${key} targets sciencediscovery-light`);
     assert.ok(!routed.includes('sciencediscovery'), `${key} must not target the heavy sciencediscovery pool`);
 
@@ -121,6 +128,18 @@ test('lightweight merge-queue jobs route to dedicated light slots only when merg
     evalExpression(gateExpr, { event: 'merge_group', flag: 'true', policyFailed: true }),
     'ubuntu-latest',
   );
+
+  for (const [event, profile] of [['schedule', 'daily'], ['workflow_dispatch', 'daily'], ['push', 'release'], ['workflow_dispatch', 'release']]) {
+    for (const { key, block } of lightJobs.filter(job => job.file === 'ci.yml')) {
+      const expr = block.match(/^    runs-on: \$\{\{ (.+) \}\}$/m)[1];
+      const routed = evalExpression(expr, { event, profile, inputs: { profile } });
+      assert.deepEqual(
+        routed,
+        key === 'ci.yml:policy' ? LIGHT_RUNNER.filter(label => label !== 'X64') : [...LIGHT_RUNNER],
+        `${key} ${event}/${profile}`,
+      );
+    }
+  }
 });
 
 test('light jobs with pnpm setup skip remote setup-node cache only when routed to light slots', () => {

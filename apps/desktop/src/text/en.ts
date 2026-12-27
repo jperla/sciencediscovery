@@ -24,6 +24,15 @@ import type { PermissionDescriptionRenderers } from "@sciencediscovery/schema";
 
 import type { Text } from "./zh.js";
 
+/** A version as it is printed to the user: with a leading "v", the way the
+ *  update card writes it. The release feed carries the bare number, so the
+ *  mark is added here — once, whatever the feed wrote. Only a number gets
+ *  one: the About page passes its "unknown" word when it has no version, and
+ *  a "v" in front of a word reads as a typo. */
+function withV(version: string): string {
+  return /^v?\d/u.test(version) ? `v${version.replace(/^v/u, "")}` : version;
+}
+
 /** in the Session workspace / in subagent X. */
 function permissionScope(subagentId: string | undefined): string {
   return subagentId ? `in subagent ${subagentId}` : "in the Session workspace";
@@ -40,7 +49,7 @@ function permissionWhere(remoteHostAlias: string | undefined, subagentId: string
  * locale, so the client is the only place that knows the reader's language.
  */
 const PERMISSION_DESCRIPTIONS: PermissionDescriptionRenderers = {
-  shell: ({ remoteHostAlias, subagentId }) => `Run a shell script ${permissionWhere(remoteHostAlias, subagentId)}`,
+  shell: ({ command, remoteHostAlias, subagentId }) => `Run a shell script ${permissionWhere(remoteHostAlias, subagentId)}${command ? `\nCommand:\n${command}` : ""}`,
   python: ({ remoteHostAlias, subagentId }) => `Run Python code ${permissionWhere(remoteHostAlias, subagentId)}`,
   language: ({ language, remoteHostAlias, subagentId }) => `Run ${language} code ${permissionWhere(remoteHostAlias, subagentId)}`,
   "file-copy": ({ fileCount }) => `Copy ${fileCount} selected files between authorized Workspaces`,
@@ -51,7 +60,7 @@ const PERMISSION_DESCRIPTIONS: PermissionDescriptionRenderers = {
     `DIRECT HOST EXECUTION: Runner ${runnerId}, ${target}, account ${account}, workspace ${workspaceRoot}, cwd ${cwd || "."}`
     + `${subagentId ? `, subagent ${subagentId}` : ""}. No sandbox filesystem, process or network isolation; host credentials may be accessible.`
     + ` The sandbox network mode and domain allowlist do not apply here, so a host just denied in the sandbox may still be reached through this channel.`
-    + ` Host effects cannot all be tracked or rolled back. Matching consent covers only this exact command and scope during this Agent run, with no fixed TTL.`
+    + ` Host effects cannot all be tracked or rolled back. Allow similar covers this kind of command — the program plus the subcommands its CLI declares (for example gh issue edit, kubectl get pods), or this exact line for a program with no declared subcommand — for the rest of this Session on the same Runner, target, account, workspace and cwd, until it is revoked in settings; a flag before the subcommand is complete, a chained line or a wrapped line is covered only as itself. There is no fixed TTL.`
     + ` Approval does not execute. Command:\n${command}`,
   "specialist-runtime": ({ runtime, workspaceRoot }) =>
     `Run ${runtime} directly on the API host in ${workspaceRoot}. This removes the outer sandbox for this task; platform tools retain their own permissions.`,
@@ -59,20 +68,29 @@ const PERMISSION_DESCRIPTIONS: PermissionDescriptionRenderers = {
     `Sandbox network on ${runnerId} for this Agent run: ${hosts.join(", ")}. Purpose: ${purpose}.`
     + ` Approval adds these hosts to the allowed domains of the single execution that uses that authorization, without editing the configured allowlist; allowing the same hosts again later in this Agent run stops the card from reappearing.`
     + ` Deny blocks only this sandbox channel: the configured allowlist is unchanged, and direct host execution is not subject to the sandbox network policy.`,
+  directory: ({ paths, purpose, runnerId }) =>
+    `Mount host directories read-only into the sandbox on ${runnerId} for this Agent run: ${paths.join(", ")}. Purpose: ${purpose}.`
+    + ` Approval applies only to the single execution that uses this authorization: readable inside the sandbox, never writable (writes fail), and no global setting changes.`
+    + ` Deny keeps the status quo: these paths stay invisible to the sandbox.`,
   environment: ({ environmentId, language, manager, name, operation, runnerId }) => {
     const runner = runnerId ? ` on Runner ${runnerId}` : "";
     switch (operation) {
       case "create": return `Create named ${language ?? ""} environment ${name ?? environmentId ?? ""}${runner}`;
-      case "delete": return `Delete named environment ${environmentId ?? ""}${runner}`;
-      case "install": return `Install ${manager ?? ""} packages in named environment ${environmentId ?? ""}${runner}`;
+      case "delete": return `Delete named environment ${name ?? environmentId ?? ""}${runner}`;
+      case "install": return `Install ${manager ?? ""} packages in named environment ${name ?? environmentId ?? ""}${runner}`;
       case "setup": return `Set up scientific environments on the selected Runner${runner}`;
-      case "uninstall": return `Uninstall packages from named environment ${environmentId ?? ""}${runner}`;
+      case "uninstall": return `Uninstall packages from named environment ${name ?? environmentId ?? ""}${runner}`;
     }
   },
   "workspace-sync": ({ direction, paths, runnerId }) => `${direction} Runner ${runnerId}: ${paths.join(", ")}`,
   "skill-publish": ({ proposalCount, subagentId }) => subagentId
     ? `Publish ${proposalCount} Skill Library proposal(s) from subagent ${subagentId}`
     : `Publish ${proposalCount} Skill Library proposal(s) in this Session`,
+  ptc: ({ command, cwd, subagentId, tools, truncated }) =>
+    `${subagentId ? `The script from subagent ${subagentId}` : "The script"} requested read-only access to research databases for this run only.`
+    + `\nTools (${tools.length})\n${tools.join(", ")}`
+    + (cwd ? `\nWorking directory: ${cwd}` : "")
+    + `\nCommand${truncated ? " (truncated)" : ""}\n${command}`,
   "mcp-tool": ({ recovered, sourceId, toolId }) => `Call ${recovered ? "repaired " : ""}MCP tool ${sourceId}/${toolId}`,
   "artifact-download": ({ name, path }) => `Download ${name} to workspace path ${path}`,
   "remote-job": ({ command, hostAlias, mode }) => `Run ${mode.toUpperCase()} job on ${hostAlias}: ${command}`,
@@ -122,6 +140,16 @@ function compactCount(value: number): string {
   return Math.round(value).toLocaleString("en-US");
 }
 
+/** A stage failure the engine prefixes with its role, e.g. `ideate: ...`. */
+const IDEA_RESEARCH_STAGE_REASONS: Record<string, string> = {
+  ideate: "The ideate stage produced no usable hypothesis, so the research was interrupted. Start a new research to keep exploring.",
+};
+
+function ideaResearchStageReason(reason: string): string | undefined {
+  const stage = /^([a-z_]+):\s/u.exec(reason)?.[1];
+  return stage === undefined ? undefined : IDEA_RESEARCH_STAGE_REASONS[stage];
+}
+
 export const EN: Text = {
   configurationLegacy: {
     title: "Enable connector", awaiting: "Awaiting confirmation", change: "Change", scope: "Scope", session: "This session only",
@@ -149,7 +177,7 @@ export const EN: Text = {
           hint: { artifact: "A version of this artifact was not carried in the package.", cas: "The package references object content that is missing.", evolve: "The evolution search's candidate trees, scores or budgets were not carried.", review: "A review record could not be written or read while packaging.", run: "The record of this run is incomplete.", trajectory: "A trajectory entry of this session could not be read.", version: "The original content of a file version is missing.", workspace: "A workspace file's content could not be read or is missing.", unparsed: "The package manifest carries this entry, but it is not readable text." },
           unrepresentable: "unrepresentable value",
           unparsed: (raw: string) => `${raw} (not readable text)`,
-        }, importHint: "Restore conversation, files and evidence as a read-only snapshot. Continuing research creates an independent new session. The original record is preserved.", branchHint: "Choose a completed reply. The branch inherits the prefix and recoverable evidence, excluding later research.", reply: "Branch starting point", working: "Working…", startExport: "Start export", cancelAction: "Cancel", chooseFile: "Choose a file", reselect: "Choose another", confirmImport: "Import", exportSaving: "Saving package…", exportSaved: "Package saved", exportSaveFailed: "Failed to save the package", exportCanceled: "Export canceled", openLocation: "Open file location", exportsInProgress: (count: number) => `${count} export${count === 1 ? "" : "s"} in progress`, retrySave: "Retry save", savedExports: "Saved packages",
+        }, importHint: "Restore conversation, files and evidence as a read-only snapshot. Continuing research creates an independent new session. The original record is preserved.", branchHint: "Choose a completed reply. The branch inherits the prefix and recoverable evidence, excluding later research.", reply: "Branch starting point", working: "Working…", startExport: "Start export", cancelAction: "Cancel", chooseFile: "Choose a file", reselect: "Choose another", confirmImport: "Import", importedSuccess: "Research package imported.", importedSessionCount: (count: number) => `Research package imported: ${count} sessions.`, importedAlreadyInProject: "This research package is already in this project. The original session was opened and no duplicate copy was created.", exportSaving: "Saving package…", exportSaved: "Package saved", exportSaveFailed: "Failed to save the package", exportCanceled: "Export canceled", openLocation: "Open file location", exportsInProgress: (count: number) => `${count} export${count === 1 ? "" : "s"} in progress`, exportStageQueued: "Queued to pack", exportStagePackaging: "Packing…", exportRecords: "Export records", retrySave: "Retry save",
   },
   /** Export history: the study packages this machine has saved, reachable again
    *  after the export dialog closed or the app restarted (#1154). */
@@ -203,6 +231,14 @@ export const EN: Text = {
     rejectedBody:
       "The local service rejected this credential. Copy the full access link from the startup output again.",
     localConnected: "The local service credential was accepted.",
+    hyperbotTitle: "Connect Hyperbot",
+    hyperbotBody:
+      "This build runs on Hyperbot, which connects to a Hyperbot service you deploy. Add its connection details below, or open Settings \u203a Hyperbot connection later. Until then, messages cannot run.",
+    hyperbotMissing: (labels: string) => `Still missing: ${labels}`,
+    hyperbotSave: "Save and continue",
+    hyperbotLater: "Configure later",
+    hyperbotOpenSettings: "Open settings",
+    hyperbotSaveFailed: "The settings were not saved",
   },
 
   login: {
@@ -216,6 +252,11 @@ export const EN: Text = {
     subtitle: "Signing in with HUAWEI ID grants credits you can spend on the free model. The sign-in button below opens the HUAWEI account page in your default browser (this application does not access or retain the HUAWEI ID phone number).",
     huaweiButton: "Continue with HUAWEI ID",
     skipToModel: "Skip for now and configure a custom model",
+    localTokenLink: "Use a local access token",
+    localTokenTitle: "Connect to the local service",
+    localTokenBody:
+      "This browser has no access credential yet. On the machine running ScienceDiscovery, read secrets/auth-token in the data directory (by default .sciencediscovery-data/secrets/auth-token) and paste it below; if SCIENCE_AGENT_AUTH_TOKEN is set, use that value.",
+    localTokenRejected: "The local service refused this credential. Copy it again from secrets/auth-token on that machine and retry.",
     entering: "Entering the workspace…",
     redirecting: "Waiting for HUAWEI ID…",
     verifying: "Confirming your session…",
@@ -326,6 +367,9 @@ export const EN: Text = {
   },
   sidebar: {
     title: "Research sessions",
+    /** The splitter's accessible name; the current width is announced through
+     *  `aria-valuenow`, so it is not repeated here. */
+    resizeLabel: "Resize task list",
     githubStar: "Star this project on GitHub",
     newTask: "New session",
     project: "Projects",
@@ -377,6 +421,18 @@ export const EN: Text = {
     collapseSidebar: "Collapse sidebar",
     expandSidebar: "Show sidebar",
     renameHint: "Double-click to rename",
+    /** A Session row's own unfinished run; the server already picked one. */
+    runStatus: {
+      blocked: "Waiting for approval",
+      queued: "Queued",
+      running: "Running",
+    },
+    /** The background tasks summary the session list carries per row. */
+    backgroundStatus: {
+      blocked: "Needs confirmation",
+      running: "Running",
+      paused: "Paused",
+    },
   },
 
   sessionBar: {
@@ -389,12 +445,64 @@ export const EN: Text = {
 
   menu: {
     rename: "Rename",
+    moveToProject: "Move to project",
     delete: "Delete",
     archive: "Archive",
     restore: "Restore",
     confirm: "Confirm",
     cancel: "Cancel",
     export: "Export",
+  },
+
+  localContext: {
+    addContext: "Add context",
+    menuLabel: "Add context",
+    files: "Files",
+    filesHint: "Choose local files as read-only context (not copied into the Session workspace).",
+    folder: "Folder",
+    folderHint: "Choose a local folder, list its files, and tick the entries to add.",
+    noShell: "This surface cannot reach the local file manager. Use the desktop app.",
+    readOnlyNote: "Local paths are referenced in place and are not copied into the Session workspace; on sandbox-capable local Runners they are mounted read-only for the Session and write attempts are denied; remote machines do not mount these local paths.",
+    /** Windows (provider=none) cannot enforce read-only, so the UI says so. */
+    windowsReadOnly: "Commands on Windows have no operating-system sandbox isolation, so read-only cannot be enforced; only reference files and folders you trust.",
+    pickFailed: "The selected path could not be read. Try again.",
+    folderListFailed: "The folder contents could not be listed.",
+    folderEmpty: "This folder has no files to list.",
+    folderTruncated: (count: number) => `This folder is large; only the first ${count} files are listed.`,
+    folderTitle: (name: string) => `Choose files in "${name}"`,
+    wholeFolder: "Whole folder",
+    filesSection: "Files in the folder",
+    confirm: (count: number) => `Add context (${count})`,
+    cancel: "Cancel",
+    noneSelected: "Select at least one item.",
+    tooMany: (max: number) => `A message can hold at most ${max} context references; the extra items were not added.`,
+    remove: (label: string) => `Remove ${label}`,
+    openInFileManager: (label: string) => `Open ${label} in the system file manager`,
+    tray: "Added context",
+    missing: (label: string) => `"${label}" no longer exists or cannot be reached. Remove it and choose again.`,
+    notAuthorized: "The app has not been granted access to this path; choose it again to confirm.",
+    invalid: "This path is invalid and cannot be opened in the file manager.",
+    kindFile: "File",
+    kindFolder: "Folder",
+    unopenable: "The path could not be opened in the file manager.",
+  },
+
+  projectFolders: {
+    /** The folder choice in the new-Project dialog. */
+    localFolder: "Local folder (optional)",
+    choose: "Choose a local folder",
+    change: "Change folder",
+    useManaged: "Use the app workspace instead",
+    notChosen: "Not chosen — the Session workspace stays in the app data directory",
+    hint: "When you choose one, this Project's Sessions read and write directly in that folder, and products land there too. Deleting the Project or a Session never deletes any file in the folder. Commands run on Windows have no operating-system sandbox isolation, so only choose a folder you trust.",
+    open: "Open containing folder",
+    reassign: "Choose another folder",
+    missing: (name: string) => `The external folder for "${name}" no longer exists or cannot be reached. Choose another folder; the app will not silently create an empty one.`,
+    reassigned: (name: string) => `The folder for "${name}" was updated.`,
+    noFolder: (name: string) => `"${name}" has no external folder recorded.`,
+    notAuthorized: "The app has not been granted access to this folder; choose it again to confirm.",
+    noShell: "This surface cannot reach the local file manager. Use the desktop app.",
+    unopenable: "The folder could not be opened.",
   },
 
   trajectory: {
@@ -414,7 +522,6 @@ export const EN: Text = {
     title: "Trajectory",
     summary: (turns: number, entries: number, agents: number) => `${turns} turns · ${entries} records · ${agents} agents`,
     refresh: "Refresh",
-    back: "Back to chat",
     loading: "Reading the trajectory…",
     loadError: "Could not read the trajectory",
     retry: "Retry",
@@ -429,6 +536,9 @@ export const EN: Text = {
       system: "System",
       context: "Context",
       user: "User",
+      /* The model input keeps this turn's text, but nobody typed it: the client
+         carried a stalled automatic design forward. */
+      clientContinuation: "Client auto-continue",
       assistant: "Assistant",
       tool: "Tool",
       toolResult: "Tool result",
@@ -440,6 +550,7 @@ export const EN: Text = {
       update: "Update",
     },
     requestMeta: (messages: number, tools: number) => `${messages} messages · ${tools} tools`,
+    requestAria: (number: number) => `Request ${number}: open this call's complete snapshot`,
     retryBadge: "Retry",
     firstBadge: "First request",
     systemPromptRow: "System prompt",
@@ -449,6 +560,8 @@ export const EN: Text = {
     trimmedRow: (messages: number | undefined, pruned: number | undefined) =>
       ["Older history changed", messages === undefined ? "" : `${messages} messages dropped`, pruned === undefined ? "" : `${pruned} tool results pruned`].filter(Boolean).join(" · "),
     uncomparedRow: "The previous request's input could not be read, so this request was not compared.",
+    updateRow: (systemChanged: boolean, toolsChanged: boolean) =>
+      [systemChanged ? "System prompt updated" : "", toolsChanged ? "Tool definitions updated" : ""].filter(Boolean).join(" · "),
     duration: "Duration",
     actualDuration: "Actual duration",
     equalWidth: "Equal width",
@@ -462,6 +575,8 @@ export const EN: Text = {
     searchPlaceholder: "Search titles, tools, agents, status or content",
     searchEmpty: "No matching records.",
     searchEarlier: "The matching record may be on an earlier page; load earlier records.",
+    clickToLoadEarlier: "Click to load earlier records",
+    gapRows: (count: number) => `${count} earlier requests are not loaded`,
     timelineAria: "Trajectory timeline",
     laneMain: "Main Agent",
     subCalls: "Subcalls",
@@ -488,6 +603,8 @@ export const EN: Text = {
       duration: "Duration",
       request: "Request",
       messages: "Messages",
+      mergedMessages: "Messages merged",
+      prunedResults: "Tool results pruned",
       tools: "Tool definitions",
       rows: "New content",
       snapshot: "This request's complete snapshot",
@@ -502,11 +619,43 @@ export const EN: Text = {
       input: "Input",
       output: "Output",
       thinking: "Think",
+      systemPrompt: "System prompt",
+      toolList: "Tools",
+      content: "Content",
+      preview: "Preview",
+      args: "Arguments",
+      schema: "Schema",
+      timing: "Timing",
+      options: "Options",
+      update: "Update",
+      before: "Before",
+      after: "After",
+      toolsAdded: "Tools added",
+      toolsRemoved: "Tools removed",
+      unchanged: "No change",
+      noConfig: "Options not recorded",
+      comparisonUnavailable: "The previous request could not be read, so this comparison is unavailable",
+      usage: "Usage",
+      model: "Model",
+      toolCalls: "Tool calls",
+      loading: "Reading…",
+      noTools: "This request has no tool definitions.",
+      noArgs: "No arguments were recorded.",
+      noResult: "No result was recorded.",
+      noSchema: "No definition of this tool was found.",
+      noContent: "No content was recorded.",
+      /** The ledger's duration column. Not `trajectoryView.duration`, which is the
+       *  toolbar's time-scale toggle (#2376). */
+      elapsed: "Elapsed",
+      /** The two halves of a model call, in the timing tab and the cell title. */
+      firstOutput: "First output",
+      generation: "Generation",
     },
     contextSource: {
       durable: (channel: string) => `Durable state · ${channel}`,
       attachment: (source: string) => `Attachment · ${source}`,
       runtime: "Runtime context",
+      systemReminder: "Session reminder",
       other: (source: string) => source,
     },
     errors: {
@@ -531,40 +680,59 @@ export const EN: Text = {
   },
 
   composer: {
-    placeholder: "What can I help you with? Type “/” to reference a skill or instruction",
     /** After a design command is seeded the composer is no longer waiting for
      *  any request: the only useful next line is the goal itself. */
     evolvePlaceholder: "Describe what you want to optimize and how it should be scored",
     /** Shown under an Idea Tree token, which asks for a research task rather
      *  than a design goal. */
     ideaTreePlaceholder: "Describe the question to research and how to judge it",
+    /** #2139: the effective thinking pair of the conversation, above the model list. */
+    thinkingEffective: (mode: string, effort: string | undefined, source: string) =>
+      `Thinking: ${mode}${effort === undefined ? "" : ` · ${effort}`} (${source})`,
+    thinkingHint: "The next run of this conversation uses this thinking setting; following the provider default sends no thinking field. The model's own default is configured in Settings › Models.",
+    /** Beside the disabled send button while the draft is only an Idea Tree
+     *  command: the command without a task cannot start a research (#1631). */
+    ideaTreeTaskMissing: "Add the research task to send: a bare Idea Tree command cannot start a research.",
     send: "Send",
     sendNoModel: "Choose a model before sending",
     sendBusy: "Sending, one moment",
     stop: "Stop",
-    /** The send key while a run is active: the message joins the queue behind
-     *  it instead of waiting for the turn to end. The stop button stays beside
-     *  it, so cancelling and queueing are both one click. */
-    queue: "Add to queue",
     /** The ✕ on the design command token; the dialog only suggested it. */
     clearCommand: "Remove command",
     modelSelect: "Choose a model",
     addCustomModel: "Add a custom model",
+    /** #2474: the outline badge a row carries when the signed-in account's
+     *  credits pay for that model. */
+    creditsModel: "Credits",
+    /** The same fact in the row's accessible name: the badge is a short word in
+     *  a grey box, which is nothing to a screen reader on its own. */
+    creditsModelRow: (name: string) => `${name}, credits model`,
+    creditsModelHint: "This model is billed to your HUAWEI account credits",
     pillLocked: "You can switch models when this run finishes",
     stopHint: "Closing the page or reloading will not stop the run. Stop it here explicitly.",
     uploadFile: "Upload files",
+    sketch: "Write or sketch",
     sessionSettings: "Session settings",
     /** The action at the top of 会话设置: the way into program evolution. */
     evolveExperiment: "Program evolution experiment",
-    ideaTree: "idea-tree",
+    ideaTree: "Idea Tree",
     experts: "Experts",
     expertsNone: "None",
+    environment: "Scientific environment",
+    environmentFollowGlobal: "Follow global",
+    environmentSettingsFailed: "Could not read the Session environment setting.",
+    environmentMissing: "This environment is no longer available",
+    environmentMissingHint: "The external environment this Session was pinned to is no longer listed. Choose another one, or follow the global default.",
+    environmentManaged: "Managed environment",
+    environmentHint: "Applies to subsequent executions only; switching ends the current persistent kernel.",
+    environmentLoadFailed: "The environment list could not be read.",
+    environmentNone: "No external environment is available",
     expertsHint: "Bind a personal expert to this conversation.",
     expertsBindingHint: "Binding applies this role's instructions to the main agent; the external runtime starts only when work is delegated explicitly with the Specialist's ID.",
     expertsDisabled: "Disabled",
     boundExpertDisabledHint: "Disabled for new selections; this session keeps its binding. Choose None to stop using it in subsequent turns.",
     expertsBoundUnavailable: "Expert bound (unavailable)",
-    boundExpertUnavailableHint: "This session still holds an expert binding, but its name or availability cannot be read right now. Check or clear it in Settings → Experts; this is not treated as unbound.",
+    boundExpertUnavailableHint: "This session still holds an expert binding, but its name or availability cannot be read right now. Check or clear it in Specialists in the left rail; this is not treated as unbound.",
     expertsSearch: "Search by name",
     expertsEmpty: "No matching experts.",
     expertsLoading: "Loading experts…",
@@ -573,19 +741,20 @@ export const EN: Text = {
     permission: "Ask for approval",
     permissionMode: "Permission mode",
     permissionAskDesc: "Always ask before editing external files or using the internet",
+    permissionAuto: "Auto approve",
+    permissionAutoDesc: "Read-only actions run without asking; everything else still asks",
     permissionFull: "Full access",
     permissionFullDesc: "Access the internet and any file on your computer without restriction",
     /** The pill stays usable during a run (#1330): the switch applies to the
-     *  tool calls that have not run yet. It settles a waiting approval only
-     *  when the new policy covers it: `direct_code` keeps asking, even under
-     *  full access. */
+     *  tool calls that have not run yet. It settles every waiting approval the
+     *  new policy covers, including a direct-host command under full access. */
     permissionModeRunning: "Permission mode (this run is going; changes affect later tool calls)",
     /** Says what the server actually does: the switch waits for an executing
      *  tool to finish, then stops the session's kernels and shell sessions and
      *  loses their in-memory state; it settles a waiting approval only when the
      *  new policy covers it. Allow once is the safe path for a run that only
      *  needs the current request released. */
-    permissionRunningHint: "Still running: the change affects later tool calls and stops this session's kernels and shell sessions (their in-memory state is lost; an executing tool finishes first, then the switch takes effect); only approvals the new policy covers are settled, direct-on-machine requests still ask separately; to release only this request, use Allow once.",
+    permissionRunningHint: "Still running: the change affects later tool calls and stops this session's kernels and shell sessions (their in-memory state is lost; an executing tool finishes first, then the switch takes effect); only approvals the new policy covers are settled; to release only this request, use Allow once.",
     attachHint: (limit?: string) => limit === undefined
       ? "Files go into this session's workspace, where the agent can read them. You can also drag files onto the window."
       : `Files go into this session's workspace, where the agent can read them. A single file may be up to ${limit}. You can also drag files onto the window.`,
@@ -596,7 +765,7 @@ export const EN: Text = {
 
   ideaTreeOverride: {
     title: "Idea Tree parameters",
-    hint: "Confirming applies these values to this conversation and puts the Idea Tree command in the composer; add the research task and send. The change applies to this conversation only and leaves the global defaults alone; only Overwrite the global settings writes them back.",
+    hint: "These changes apply only to future researches in this conversation and do not affect global settings. Click \"Overwrite global settings\" to sync globally.",
     /** Beside a field: the deployment value it inherits, so the reader can see
      *  what 确认 would write and what releasing a pin means. */
     globalValue: (value: string) => `Global: ${value}`,
@@ -611,12 +780,14 @@ export const EN: Text = {
     deep: "Deep",
     direction: "Score direction",
     maximize: "Maximize",
+    maximizeDesc: "Higher scores are better",
     minimize: "Minimize",
+    minimizeDesc: "Lower scores are better",
     maxDepth: "Maximum depth",
     maxNodes: "Maximum nodes",
     saveSession: "Confirm",
     pinned: "This conversation pins some parameters; the others still follow the global settings.",
-    saveGlobal: "Overwrite the global settings",
+    saveGlobal: "Overwrite global settings",
     cancel: "Cancel",
     loading: "Reading…",
     savedSession: "This conversation will use these settings",
@@ -812,6 +983,45 @@ export const EN: Text = {
     /** The line under the name once the upload landed. */
     detail: (type: string, size: string) => (type === "" ? size : `${type} ${size}`),
     tray: "Attached files",
+    /** An uploaded image card's action: read the handwriting or drawing in it. */
+    read: "Read",
+    readLabel: (name: string) => `Read the handwriting or drawing in ${name}`,
+  },
+
+  sketch: {
+    title: "Write or sketch",
+    hint: "Write with a pen, a finger or the mouse. A model that reads images reads it, and you check the text before it goes into your message.",
+    canvas: "Drawing area",
+    undo: "Undo",
+    clear: "Clear",
+    read: "Read",
+    reading: "Reading…",
+    cancel: "Cancel",
+    model: "Read by",
+    profile: "Subject",
+    items: "Also list claims, definitions and questions",
+    empty: "Write or draw something first.",
+    full: "The pad is full: read what is there, or clear it.",
+    checking: "Checking whether handwriting can be read here…",
+    noVisionModel: "No configured model reads images. In Settings → Models, open a model that accepts images and turn on “Reads images”, or add one whose provider lists image input.",
+    result: "What was read",
+    kinds: { diagram: "Drawing", expression: "Formula", group: "Several lines" } as Record<string, string>,
+    /** The kinds of item the mathematics profile of `stevin-ink` lists; another kind is shown as the library names it. */
+    itemKinds: {
+      assumption: "Assumption", claim: "Claim", definition: "Definition", diagram: "Drawing",
+      example: "Example", note: "Note", other: "Other", question: "Question",
+    } as Record<string, string>,
+    shown: "The image the model was shown",
+    textLabel: "Text, with LaTeX between $ signs. Edit it before inserting.",
+    descriptionLabel: "Description",
+    itemsLabel: "Items",
+    notRead: (why: string) => `Nothing was read: ${why}`,
+    readBy: (model: string) => `Read by ${model}`,
+    insert: "Insert into message",
+    again: "Read again",
+    back: "Back to drawing",
+    /** The file name of a drawing kept with the message. */
+    fileName: (stamp: string) => `sketch-${stamp}.png`,
   },
 
   conversation: {
@@ -830,6 +1040,10 @@ export const EN: Text = {
       timeout_notice: "Timeout",
       configuration_notice: "Configuration update",
       wake_notice: "Interruption recovery",
+      /* Not typed by the reader: the client carried a stalled automatic design
+         forward. The turn still reaches the model; the transcript has to say
+         whose words these are. */
+      auto_continue_notice: "Client auto-continue",
     },
     cancelledReason: "The run was cancelled",
     /** A stopped run shows what is in the workspace and lets the reader
@@ -860,7 +1074,32 @@ export const EN: Text = {
     workingTool: (name: string) => `Running ${name}`,
     workingSubagent: (task: string) => `Subagent working: ${task}`,
     elapsed: (ms: number) => `Worked for ${runSpan(ms)}`,
+    /** The line of a run that completed its answer (#2391). */
+    completedIn: (ms: number) => `Completed in ${runSpan(ms)}`,
     elapsedNow: (ms: number) => `Elapsed ${runSpan(ms)}`,
+    /** The newest plan step the model marked in progress (`plan.updated`).
+     *  The step text is the model's own wording; only the frame is ours. */
+    workingPlan: (step: string) => `Working on plan step: ${step}`,
+    /** The server's newest model turn (`agent.phase`), the stage a model-only
+     *  stretch can name when no tool, child, or plan step is running (#1630). */
+    turnStage: (turn: number) => `Turn ${turn}`,
+    /** #1630: the live turn has gone quiet, but the server's own idle bound has
+     *  not been reached. Both numbers are real; there is no ETA here. */
+    progressWaiting: (idleMs: number, remainingMs: number, budgetMs: number) =>
+      `No progress for ${runSpan(idleMs)} · server idle limit ${runSpan(budgetMs)} (${runSpan(remainingMs)} left)`,
+    /** The same fact when the record carries no usable bound (`0` or absent):
+     *  say only what was observed, never invent a budget. */
+    progressWaitingNoBudget: (idleMs: number) => `No progress for ${runSpan(idleMs)}`,
+    /** #1630: past the server's own bound. It may have stopped the run, but
+     *  the client must not claim that before the timeout notice arrives. */
+    progressOverdue: (idleMs: number, budgetMs: number) =>
+      `No progress for ${runSpan(idleMs)}, beyond the server's ${runSpan(budgetMs)} idle limit; the server may have stopped this turn (no timeout notice received yet).`,
+    /** Screen-reader announcement for the slow state. Deliberately free of
+     *  the ticking seconds: the visible line updates every second, but the
+     *  live region must announce only the transition into this state. */
+    progressSlowAnnouncement: "The turn has not reported progress for a while; the server may still be working.",
+    /** The same for the transition past the server's bound. */
+    progressOverdueAnnouncement: "The turn has exceeded the server's idle limit; the server may have stopped it (no timeout notice received yet).",
     expand: "▸ Expand",
     collapse: "▼ Collapse",
     running: "Generating",
@@ -886,6 +1125,9 @@ export const EN: Text = {
     queuedReorderHint: "Drag to reorder",
     /** The pencil key: bring the queued prompt back to the composer. */
     queuedEdit: "Back to the composer",
+    /** The upward-arrow key: put this queued prompt into the conversation
+     *  now. The system picks the moment; the reader never has to judge it. */
+    queuedSendNow: "Send now",
     queuedCancel: "Remove from queue",
     /** The queued run left the queue before it started. */
     queuedCancelToastCancelled: "Removed from the queue.",
@@ -912,12 +1154,27 @@ export const EN: Text = {
     autoContinuedStalled: "The automatic continuation also produced no result.",
     droppedEvents: (count: number) =>
       `${count} earlier ${count === 1 ? "event" : "events"} could not be replayed; the recoverable part is below.`,
-    unknownEvents: (count: number) =>
-      `Skipped ${count} ${count === 1 ? "event" : "events"} this version does not recognise.`,
+    unknownEventsSummary: (count: number, kinds?: number) => kinds !== undefined && kinds > 1
+      ? `This version skipped ${count} unsupported ${count === 1 ? "event" : "events"} (${kinds} types).`
+      : `This version skipped ${count} unsupported ${count === 1 ? "event" : "events"}.`,
+    unknownEventsGuidance: "This usually means the server is newer. Update the desktop app and try again; if the issue persists after updating, please send feedback.",
+    unknownEventsUnnamed: "(unnamed event)",
+    unknownEventsCheckUpdate: "Check for updates",
+    unknownEventsFeedback: "Send feedback",
+    unknownEventsDetails: "View event details",
+    unknownEventsFirstSeen: (sequence: number) => `first #${sequence}`,
+    unknownEventsLastSeen: (sequence: number) => `last #${sequence}`,
+    unknownEventsOtherEvents: (count: number) => `plus ${count} ${count === 1 ? "event" : "events"} of other types`,
+    unknownEventsFeedbackTitle: "This version skipped unsupported events",
+    unknownEventsFeedbackBody: "The UI reported that this version skipped unsupported events. If the issue persists after updating, please add details here.",
     /** Full access auto-approved a sandbox egress request without showing a
      *  card; the transcript still has to say what was opened. */
     sandboxNetworkAuthorized: ({ hosts, purpose, runner }: { hosts: string; purpose: string; runner: string }) =>
       `Full access auto-approved sandbox network access for this execution on ${runner}: ${hosts}. Purpose: ${purpose}. Scope: this execution only.`,
+    autoApprovedCount: (count: number) =>
+      `Auto approve allowed ${count} action${count === 1 ? "" : "s"} without a card`,
+    autoApprovedDetail: ({ action, command, reason }: { action: string; command?: string; reason: string }) =>
+      `${action}${command ? ` · ${command}` : ""}: ${reason}`,
     /** Updates the live run sent that could not be read. The run carried on
      *  without them, so the turn may be missing a part. Deliberately plain
      *  language: no protocol or format names reach the user. */
@@ -933,6 +1190,8 @@ export const EN: Text = {
     toolOutput: "Output",
     toolError: "Error",
     openInPanel: "Open in panel",
+    searchAction: (query: string) => query ? `Search the web: ${query}` : "Search the web",
+    listFilesAction: (path: string) => path && path !== "." ? `List files: ${path}` : "List workspace files",
     toolCompleted: (name: string) => `Called ${name}`,
     toolFailed: (name: string) => `Call failed: ${name}`,
     inputTruncated: "The input was truncated by the retention policy.",
@@ -987,6 +1246,7 @@ export const EN: Text = {
     imageLoading: (label: string) => `Loading image: ${label}`,
     imageMissing: (label: string) => `Image not found: ${label}`,
     imageFailed: (label: string) => `This image cannot be shown: ${label}`,
+    imageUnreadable: (label: string) => `Could not read this image: ${label}`,
     imageOpen: "Open the image in the panel",
     fileOpen: (path: string) => `Open ${path} in the panel`,
     /** A fenced block with no info string. */
@@ -1095,7 +1355,7 @@ export const EN: Text = {
       },
       settings: {
         title: "Settings",
-        body: "“Settings” in the narrow left rail opens the configuration panel: models, Skills, MCP servers, specialists and networking all live there, and every change applies at once — there is nothing to save.",
+        body: "“Skills”, “MCP” and “Specialists” are their own entries in the narrow left rail; “Settings” opens the rest of the configuration panel (models, networking, …), and every change applies at once — there is nothing to save.",
       },
       panel: {
         title: "The right panel",
@@ -1142,6 +1402,7 @@ export const EN: Text = {
       dbrecord: "Record",
       session: "Session",
       skill: "Skill",
+      local_path: "Local path",
     },
     status: {
       healthy: "Running",
@@ -1199,7 +1460,7 @@ export const EN: Text = {
     },
     openArtifactFailed: "The artifact could not be opened.",
     artifactMissing: "The artifact panel has no record of this artifact.",
-    /** The artifact dialog follows the old web UI: version and download in
+    /** The artifact dialog follows the previous client: version and download in
      *  the header, 预览 / 溯源 as the two tabs. */
     artifactDialog: {
       previewTab: "Preview",
@@ -1215,7 +1476,7 @@ export const EN: Text = {
       loading: "Opening artifact…",
       versionAria: "Artifact version",
     },
-    /** An Artifact's provenance is the old web UI's provenance tab: parents,
+    /** An Artifact's provenance is the previous client's provenance tab: parents,
      *  code, execution log, and the managed environment of the run. */
     artifactProvenance: {
       dependencies: "upstream file",
@@ -1237,6 +1498,7 @@ export const EN: Text = {
 
   permission: {
     required: "Permission required",
+    authorizationTitle: "Operation authorization",
     allowOnce: "Allow once",
     allowMatching: "Allow this kind",
     deny: "Deny",
@@ -1253,6 +1515,12 @@ export const EN: Text = {
       "The wait ran out, this request no longer grants anything, and the action did not run. The card stays as a record of what was asked.",
     waitUnlimited: "This run waits for your answer with no time limit.",
     waitLimited: (seconds: number) => `This run waits at most ${seconds} s; after that the action does not run.`,
+    /** On the card's own question, when it is not the first ask of the turn: the
+     *  same capability asked twice reads as one request, not two strangers. */
+    requestCount: (count: number) => `Request ${count}: `,
+    /** The refusals this turn already made, folded into one line. A decided card
+     *  used to vanish, so the next ask looked like the first one (#1599). */
+    refusedThisTurn: (count: number) => `Refused this turn (${count} request${count === 1 ? "" : "s"})`,
     actions: {
       artifact_download: "Download an artifact",
       code: "Run local code",
@@ -1262,6 +1530,19 @@ export const EN: Text = {
       host: "Connect to a host",
       remote_job: "Run a remote job",
       sandbox_network: "Sandbox network access",
+    },
+    ptc: {
+      question: "Allow the script to query research databases?",
+      scope: (names: string[], total: number) =>
+        `Read-only access to ${total > names.length ? `${total} sources including ` : ""}${names.join(", ")} for this run only.`,
+      details: (count: number) => `View permission details (${count} tool${count === 1 ? "" : "s"})`,
+      directNotice: "This script runs without a sandbox. Queries may be sent to external data sources.",
+      sandboxNotice: "Queries may reach external data sources even when sandbox networking is disabled.",
+      directPolicy: "The script runs directly on this computer. The API enforces tool permissions and limits.",
+      sandboxPolicy: "The script stays in the sandbox. The sandbox network policy does not apply to queries made by the API.",
+      subagent: "Subagent",
+      cwd: "Working directory",
+      command: (truncated: boolean): string => truncated ? "Command (truncated)" : "Command",
     },
     description: PERMISSION_DESCRIPTIONS,
   },
@@ -1343,6 +1624,7 @@ export const EN: Text = {
       preset: "Provider type",
       tokenOptional: "Local service; optional",
     },
+    creditsProvider: "HUAWEI ID credits",
     custom: {
       option: "Custom (enter the address yourself)",
       name: "Custom gateway",
@@ -1357,10 +1639,11 @@ export const EN: Text = {
     retest: "Test again",
     finish: "Start using",
     testing: "Testing…",
-    testOk: (latency: number) => `✓ Basic check passed (${latency} ms)`,
-    // A pass proves the provider answers one minimal request — nothing about
-    // the session run path, thinking, or tool use (issue #824).
-    basicCheckNotice: "Basic check only: it does not verify the full session run path, thinking, or tool use.",
+    testOk: (latency: number) => `✓ Connected (${latency} ms)`,
+    // A pass proves only that the provider answered one minimal request. One
+    // visible line says what it does not cover; the full sentence stays in the
+    // row's title. #1535 supersedes #824's "Basic check passed" verdict.
+    basicCheckNotice: "Connectivity only; no session run, thinking or tool use.",
     missingKey: "Enter an API key first.",
     missingModel: "Choose or enter a model name first.",
     testCategories: {
@@ -1400,31 +1683,73 @@ export const EN: Text = {
         action: "Replay",
       },
     },
-    /** 设置 › 关于. Read-only: the values come from the installation's own
-     *  version.json (through the shell) or, without a shell, from `/health`.
-     *  Every row can be copied, and the summary line is the text to paste into
-     *  an Issue. Missing fields say Unknown — never 0.0.0 or an empty row. */
+    /** 设置 › 关于. The version comes from the installation's own version.json
+     *  (through the shell) or, without a shell, from `/health`. A missing
+     *  version says Unknown — never 0.0.0 or an empty row.
+     *
+     *  The version line carries the manual update check: it is the page that
+     *  says which version is running, so "is there a newer one" belongs beside
+     *  it. Below it, a shell that supports the release.yaml updater also offers
+     *  the update channel (release / daily, default release). */
     about: {
-      heading: "Build identity",
-      appVersion: "Version",
-      appVersionHint: "The application version the installer declares, matching the release note.",
-      repoCommit: "Build commit",
-      repoCommitHint: "The Git commit this payload was built from; the full SHA opens on GitHub.",
-      builtAt: "Build time",
-      builtAtHint: "The UTC time written into version.json by the build machine, also shown in this device's time zone.",
-      platform: "Platform",
-      platformHint: "The system platform this payload targets.",
-      copy: "Copy",
-      copyRow: (label: string) => `Copy ${label}`,
-      copied: "Copied",
-      copyFailed: "Copy failed",
-      copySummary: "Copy version information",
+      /** The line of the page: the running version, and the button that asks
+       *  whether a newer one exists. */
+      currentVersion: "Current version",
+      update: {
+        action: "Check for updates",
+        checking: "Checking…",
+        // Step-by-step narration while a check runs (W45), mirroring the
+        // requests the shell really sends; before the first step is reported
+        // the connecting sentence is the honest default.
+        stepWaiting: "Connecting to the update server…",
+        stepResolveRelease: "Fetching the list of published releases…",
+        stepFetchManifest: "Reading the update manifest release.yaml…",
+        stepFetchArtifact: "Fetching the installer details…",
+        // Without the desktop app (settings opened in a browser) the line is
+        // only this one sentence.
+        unavailable: "The desktop app is not connected, so there is nothing to check with",
+        // One sentence per outcome: what happened, and what to do about it.
+        // The up-to-date line does not repeat the version: it is shown on the
+        // same line, to the left of the button.
+        upToDate: (_current: string) => "You are on the latest version",
+        available: (version: string) => `Version ${withV(version)} is available — see the card in the bottom-left corner`,
+        // The inline bridge (the Linux client) has no bottom-left card to point at.
+        availableInline: (version: string) => `Version ${withV(version)} is available`,
+        busy: "A download or a pending install is already in progress",
+        // Five kinds of failure, because what to do next differs: a network
+        // problem is worth another try; a release with no files is not. Being
+        // offline and having no working proxy look the same to the app, so
+        // the network line names both.
+        networkFailed: "Could not reach the update server: the network is down, or the proxy is not working. Check the connection and try again",
+        timeout: "The update server did not answer in time. Try again later",
+        feedMissing: "The release page has no update file: this is not a problem with this computer's network. Ask the publisher to upload the installer again",
+        unknown: "The update server returned something the app could not read. Try again later; if it keeps happening, contact the publisher",
+        inactive: "This is a development build, so there is no update source to check",
+        // The inline bridge's apply() installs from this row; Electron has no
+        // apply, so these strings appear only on the Linux client.
+        install: "Install update",
+        installing: "Installing…",
+        installed: "The update was downloaded and installed. Restart ScienceDiscovery to apply it",
+        restartRequired: "Restart required",
+        installFailed: "Could not install the update. Try again.",
+      },
+      /** Update channel: Release is stable-first; Daily gets features early.
+       *  Release is the default; the shell refuses a switch while a download
+       *  or an install owns the updater. */
+      channel: {
+        title: "Update channel",
+        options: {
+          release: { label: "Release", description: "For everyday use, with stability first" },
+          daily: { label: "Daily", description: "Try new features early, but they may be unstable" },
+        },
+        /** Joins an option's name and its description on the page. */
+        optionLine: (label: string, description: string) => `${label}: ${description}`,
+        switching: "Switching…",
+        busy: "A download or installation is in progress, so the channel cannot be switched right now",
+        failed: "Could not switch the channel. Try again.",
+      },
       unknown: "Unknown",
-      noShell: "Unknown (this page is not running inside the desktop shell)",
-      healthSource: "This page is not running inside the desktop shell; the build information below comes from the local /health service.",
-      shellSource: "From the desktop package's resources/version.json.",
       loading: "Reading build information…",
-      builtAtValue: (local: string, utc: string) => `${local} (local time) · ${utc} (UTC)`,
     },
     loading: "Loading…",
     retry: "Retry",
@@ -1437,6 +1762,10 @@ export const EN: Text = {
     cancel: "Cancel",
     model: {
       add: "Add model",
+      discardTitle: "Discard the unsaved changes?",
+      discardBody: "What is filled in here has not been saved.",
+      discardAccept: "Discard",
+      discardKeep: "Keep editing",
       addHint: "Pick a provider, enter its address and key, then choose a model from the list it reports.",
       save: "Save",
       default: "Primary",
@@ -1445,14 +1774,27 @@ export const EN: Text = {
       defaultFailed: "Could not make this the default model. Try again.",
       test: "Test connection",
       testFailed: (message: string) => `✕ ${message}`,
-      testOk: (latency: number) => `✓ Basic check passed (${latency} ms)`,
-      testOkNotice: "Basic check only: it does not verify the full session run path, thinking, or tool use.",
-      testOkShort: "Basic check only",
+      testOk: (latency: number) => `✓ Connected (${latency} ms)`,
+      testOkNotice: "Connectivity only: it does not verify the full session run path, thinking, or tool use.",
+      testOkShort: "Connectivity only; no session run, thinking or tool use.",
       timeout: "Test timeout (seconds)",
       timeoutHint: "How long one test may wait: a whole number of seconds from 1 to 60. It applies to this model only; without a value of its own, a model uses the default.",
       timeoutInvalid: "The test timeout must be a whole number of seconds from 1 to 60.",
       timeoutSaveFailed: "Could not save the test timeout. Try again.",
+      lastTest: "Last test",
+      lastTestPassed: "passed",
+      lastTestFailed: "failed",
+      lastTestLimit: (seconds: number) => `limit ${seconds} s`,
+      lastTestProviderStatus: (status: number) => `provider status ${status}`,
+      lastTestDestinationChanged: "The address or protocol changed after this test. Run it again.",
+      copyDiagnostics: "Copy diagnostics",
+      copied: "Copied",
+      copyFailed: "Copy failed. Try again.",
+      dismissResult: "Dismiss result",
+      dismissFailed: "Could not clear the last result. Try again.",
       requiresSignIn: "Sign-in required",
+      retired: "Retired",
+      retiredHint: "This credits model has been retired and can no longer be used; you can delete it",
       delete: "Delete",
       deleteConfirm: (name: string) => `Delete the model "${name}"?`,
       deleteBody: "Sessions explicitly using this model will need a new selection. Historical runs are preserved.",
@@ -1473,6 +1815,45 @@ export const EN: Text = {
       refreshing: "Reading…",
       saving: "Saving…",
       providerSource: "Provider response",
+      /** #2139: the per-model thinking default, its effective value and source. */
+      vision: {
+        label: "Reads images",
+        hint: "Offered for reading handwriting, sketches and photos. Set from the provider's model list when it says; turn it on for a model that accepts images when the list does not say. A model that does not accept images fails the reading with the provider's error.",
+        saveFailed: "Could not save whether the model reads images. Try again.",
+      },
+      thinking: {
+        title: "Thinking",
+        mode: "Thinking mode",
+        effort: "Thinking effort",
+        modes: {
+          auto: "Provider default (inherit)",
+          disabled: "Off",
+          enabled: "On",
+        },
+        defaultStop: "Default",
+        unsupported: "Not supported by this API",
+        mismatch: (saved: string) => `Saved ${saved} is not accepted by this endpoint: the run would use a supported value instead. Choose another value, or follow the provider default.`,
+        reset: "Follow the provider default",
+        saveFailed: "Could not save the thinking setting. Try again.",
+        effective: (mode: string, effort: string | undefined) => effort === undefined ? `Effective: ${mode}` : `Effective: ${mode} · ${effort}`,
+        source: {
+          endpoint: "not sent by this endpoint",
+          model: "model default",
+          provider: "provider default",
+          session: "session setting",
+          settings: "project or deployment setting",
+        },
+      },
+      /** #2368: the provider card's heading, its credential state and its
+       *  newest probe. The model rows inside keep the per-model actions. */
+      modelCount: (count: number) => `${count} ${count === 1 ? "model" : "models"}`,
+      tokenSaved: "API key saved",
+      tokenMissing: "API key missing",
+      tokenOptional: "API key optional",
+      providerEmpty: "No models under this provider yet.",
+      standalone: "Standalone",
+      /** The heading of a profile whose provider record is gone. */
+      standaloneHint: "This model has no provider record; its actions still work.",
     },
     skills: {
       detail: "Details",
@@ -1486,6 +1867,7 @@ export const EN: Text = {
 
       heading: "Skills",
       jiuwenSwarmOnly: "The current agent backend is not JiuwenSwarm, so skill switches are unavailable.",
+      hyperbotUnsupported: "The Hyperbot backend does not load this skill.",
       noProject: "No project is available, so skill choices cannot be read.",
       off: "Off",
       on: "On",
@@ -1762,9 +2144,29 @@ export const EN: Text = {
       sandbox: {
         heading: "Sandbox network",
         mode: "Sandbox network mode",
+        noneDescription: "Prevent external network access. Tasks can only run in the local environment.",
+        allowlistDescription: "Allow only domains in the allowlist. Other external network requests are blocked.",
+        openDescription: "Allow external network access without restricting target domains. This may increase the risk of sensitive data leaving the sandbox.",
+        listTitle: "Allowed domains",
+        listHint: "Only domains in this list are allowed.",
+        addEntry: "Add allowed domain",
+        editEntry: "Edit allowed domain",
+        address: "Website address",
+        addressHint: "Enter a domain or URL, or a loopback host such as 127.0.0.1:8000 for a local service. URLs are converted to domains; rules cover the entire domain, not a URL path.",
+        note: "Note (optional)",
+        notePlaceholder: "Add a note",
+        cancelEntry: "Cancel",
+        deleteEntry: "Delete allowed domain",
+        duplicateEntry: "This domain is already in the allowlist.",
+        invalidAddress: "Enter a bare host such as example.org, *.example.org:443, or 127.0.0.1:8000.",
+        confirmEntry: "Confirm",
         modeNone: "No network",
         modeAllowlist: "Domain allowlist",
         modeOpen: "Open network",
+        /** #2427 CF-T1: the confirmation's own button. The title above it
+         *  already says Open network, so the button answers Confirm rather
+         *  than repeating the choice. */
+        modeOpenAccept: "Confirm",
         modeOpenWarning:
           "Open network lets any code in the sandbox reach any address, keeping only private-network filtering. Continue?",
         /** Why the mode pills cannot be pressed right now. Shown under them
@@ -1773,17 +2175,19 @@ export const EN: Text = {
         staleMode: "The current sandbox network settings could not be read. Reload them before changing the mode.",
         saved: "Sandbox network saved",
         /** The allowlist editor. The accepted format is shown by the
-         *  placeholder rather than explained in a sentence. */
+         *  placeholder rather than explained in a sentence; single-line,
+         *  because a one-line input swallows line breaks. */
         domains: "Allowed domains",
-        domainsPlaceholder: "example.org\n*.example.org:443",
+        domainsPlaceholder: "example.org, *.example.org:443 or 127.0.0.1:8000",
         emptyDomains: "Add at least one allowed domain.",
         saveDomains: "Save",
         scope: "Applies only to run_shell and code inside the sandbox; this is the starting policy for each execution, and an approval only widens that one execution.",
         approvalNote:
-          "Approving a network request in a conversation adds those exact hosts to the single execution that uses that authorization and never writes them into this setting;"
-          + " allowing the same hosts for the rest of this Agent run is what stops the card from reappearing."
-          + " Denying leaves this setting unchanged and blocks only the sandbox channel, because host execution is not subject to the sandbox network policy."
-          + " Under Full access approval mode these requests are approved without a card, and under No network one approval still gives that execution a temporary allowlist of exactly those hosts.",
+          "When an Agent needs a restricted domain, authorization is requested according to the current approval mode. In Open network mode, network requests are approved automatically without confirmation."
+          + "\n"
+          + "An authorization applies to that one execution only. If you keep allowing it for this Agent run, later requests for the same domain will not show another card. None of these authorizations change the network settings here."
+          + "\n"
+          + "This policy applies only to run_shell and code inside the sandbox. Under Full access approval mode these requests are approved without a card. Denying leaves this setting unchanged and blocks only the sandbox channel, because host execution is not subject to the sandbox network policy; under No network, one approval still gives that execution a temporary allowlist of exactly those hosts.",
         /** [mac-direct] Installation-level opt-in. With it on, local code
          *  execution leaves the sandbox: the full local execution stack is
          *  affected — the Agent's own ephemeral Shell/Python and evolution
@@ -1856,6 +2260,35 @@ export const EN: Text = {
             },
         },
       },
+    },
+    /** 设置 › 连接 › GitHub 访问 (#2460). The token is write-only from the
+     *  page's point of view: the server only answers whether one is stored
+     *  and when it last changed, never the value. */
+    githubAccess: {
+      heading: "GitHub read-only token",
+      eyebrow: "GitHub access",
+      description:
+        "Sandboxed commands (run_shell) use this token to access GitHub with read-only permissions. The token is stored encrypted and never shown on the page or in logs; write operations still require authorization and run on the host.",
+      rowTitle: "Read-only GitHub access in the sandbox",
+      statusConfigured: "Configured",
+      statusUnconfigured: "Not configured",
+      updatedPrefix: "Updated: ",
+      configure: "Configure",
+      replace: "Replace",
+      remove: "Remove",
+      removed: "GitHub read-only token removed",
+      saved: "GitHub read-only token saved",
+      dialogTitle: "Configure read-only token",
+      dialogHint: "Create a Fine-grained token on GitHub: select only this repository and grant Read-only access for Pull requests / Issues / Contents.",
+      tokenLabel: "Token",
+      tokenPlaceholder: "github_pat_…",
+      cancel: "Cancel",
+      save: "Save",
+      emptyToken: "The token cannot be empty.",
+      networkHint: "The sandbox network is set to No network or does not allow api.github.com, so gh still cannot reach the internet after configuring the token.",
+      openNetwork: "Open Sandbox network",
+      removeTitle: "Remove the GitHub read-only token?",
+      removeBody: "Sandboxed commands will no longer have read-only GitHub access. Each session's persistent shells and persistent kernels restart (they received the old token at launch) and lose their persisted state.",
     },
     runtime: {
       heading: "Remote",
@@ -2046,7 +2479,7 @@ export const EN: Text = {
       eyebrow: "Settings",
       navLabel: "Settings directory",
       navSearch: "Search settings",
-      navSearchPlaceholder: "Search settings (press / to focus)",
+      navSearchPlaceholder: "Search settings",
       navSearchClear: "Clear the search",
       navSearchEmpty: (query: string) => `No settings page matches “${query}”`,
       navSearchCount: (count: number) => `${count} settings ${count === 1 ? "page" : "pages"} match`,
@@ -2058,25 +2491,31 @@ export const EN: Text = {
         intelligence: "Intelligence",
         connection: "Connection",
         workspace: "Workspace",
+        // The last category has no entry here. It holds one page that is
+        // already called About, so the menu draws that page's line without a
+        // heading above it instead of writing the word twice.
       },
       groups: {
         general: { label: "General", description: "Interface language and preferences for this device" },
-        about: { label: "About", description: "App version, build commit and build time" },
+        // 关于 has no sentence: the page is one line, whose label says it all.
+        about: { label: "About", description: "" },
         memory: { label: "Scientific memory", description: "The memory service behind evidence and artifacts" },
         models: { label: "Models", description: "Profiles and provider credentials" },
         usage: { label: "Model usage", description: "Model tokens recorded by the connected service" },
         skills: { label: "Skills", description: "Create, import, edit, enable, or disable skills" },
         mcp: { label: "MCP servers", description: "Manage built-in and custom MCP services and choose the tool sources sessions use by default" },
         specialists: { label: "Specialists", description: "Reusable instructions and tool bundles" },
-        "sandbox-network": { label: "Sandbox network", description: "Network access for run_shell" },
+        "sandbox-network": { label: "Sandbox network", description: "Network access permissions for commands (run_shell)" },
+        "github-access": { label: "GitHub access", description: "Token for read-only GitHub access from sandboxed commands" },
         remote: { label: "Runtime environments", description: "Runner connections, resources, scientific environments and global package sources" },
         quotas: { label: "Run quotas", description: "Concurrency, output, workspace and upload limits" },
-        web: { label: "Web search", description: "JiuwenSwarm search services and webpage reading" },
+        web: { label: "Web search", description: "Search, webpage fetching and cache for the active backend" },
         proxies: { label: "Network proxies", description: "Default proxy, servers and module policies" },
         timeouts: { label: "Timeouts", description: "Wall-clock limits and unlimited mode" },
         "session-management": { label: "Session management", description: "Archived sessions, to restore or delete for good" },
         "export-history": { label: "Export history", description: "Study packages saved on this machine" },
-        "idea-tree": { label: "Idea Tree", description: "Research scope and stage prompt overrides" },
+        "idea-tree": { label: "Idea Tree", description: "Configure research scope and stage prompt overrides" },
+        hyperbot: { label: "Hyperbot connection", description: "The Hyperbot service this build connects to" },
       },
       global: {
         modelHeading: "Default model",
@@ -2113,6 +2552,7 @@ export const EN: Text = {
         importProgress: (added: number, total: number) => `${added} of ${total} added. Only remaining configurations will be retried.`,
         addedCount: (count: number) => `${count} MCP servers added`,
         savedCheckFailed: (reason: string) => `Configuration saved. Connection check: ${reason}`,
+        saving: "Saving…",
         importFieldInvalid: (name: string, field: string) => `Invalid ${field} in “${name}”. Correct the JSON and try again.`,
         configured: "Configured servers",
         details: "Server details",
@@ -2122,6 +2562,7 @@ export const EN: Text = {
         checkedAt: "Last checked",
         neverChecked: "No check recorded",
         checkHint: "Connection status is the last discovery or test result, not a continuous heartbeat. Service enablement and session default selection are independent.",
+        waitingLocalService: "LLM Wiki needs an LLM Wiki service running on this machine (default http://127.0.0.1:8100). Start that service and this card becomes connected; its switch can then be turned on.",
         storedValue: "Stored securely",
         publisher: "Publisher / version",
         serviceEnabled: "Enabled",
@@ -2178,6 +2619,7 @@ export const EN: Text = {
         statusDegraded: "Degraded",
         statusMisconfigured: "Misconfigured",
         statusUnavailable: "Unavailable",
+        statusWaiting: "Waiting for local service",
         test: "Test",
         testPassed: "Connection test passed",
         tested: (status: string) => `Test result: ${status}`,
@@ -2246,25 +2688,25 @@ export const EN: Text = {
       },
       ideaTree: {
         scopeHeading: "Research scope",
-        template: "Template",
-        templateHint: "Chooses how hypotheses and designs are asked for.",
+        template: "Research template",
+        templateHint: "Determines how hypotheses and designs are framed",
         templateGeneral: "General scientific hypothesis",
         templateWater: "Water-treatment materials",
         intensity: "Exploration intensity",
-        intensityHint: "Higher explores more directions, at more time and tokens.",
+        intensityHint: "Higher intensity explores more directions and uses more time and tokens",
         quick: "Quick",
         standard: "Standard",
         deep: "Deep",
         direction: "Score direction",
-        directionHint: "Maximize means higher is better; minimize the opposite.",
+        directionHint: "Maximize means higher scores are better; minimize is the opposite",
         maximize: "Maximize",
         minimize: "Minimize",
         maxDepth: "Maximum depth",
-        maxDepthHint: "How many levels the tree may grow (1 to 20).",
+        maxDepthHint: "Upper limit on tree levels",
         maxNodes: "Maximum nodes",
-        maxNodesHint: "The whole tree's node limit (2 to 10000).",
+        maxNodesHint: "Node limit for the whole tree",
         tokens: "Token limit",
-        tokensHint: "Total tokens one research may use; empty means no extra cap.",
+        tokensHint: "Total tokens per research; leave empty for no extra cap",
         noCap: "No extra cap",
         invalidDepth: "Enter a whole number from 1 to 20.",
         invalidNodes: "Enter a whole number from 2 to 10000.",
@@ -2273,13 +2715,16 @@ export const EN: Text = {
         designPrompt: "Design stage",
         aggregatorPrompt: "Aggregate stage",
         propagatePrompt: "Insight propagation",
-        promptHint: "Leave empty to use the template's own prompt.",
-        promptPlaceholder: "Empty uses the template default",
+        promptHint: "Leave empty to use the template's built-in prompt",
+        promptPlaceholder: "Enter custom prompt",
+        promptModeDefault: "Default",
+        promptModeCustom: "Custom",
+        promptTooLong: "Prompts cannot exceed 1000 characters; shorten this prompt before saving it.",
         save: "Save",
         saving: "Saving…",
         saved: "Saved; it applies to later researches.",
         failed: "Saving failed.",
-        unavailable: "The Idea Tree service is not ready: start the Evolve service, then come back and retry.",
+        unavailable: "The Idea Tree service is not ready yet. Please wait a moment and try again.",
       },
       specialists: {
         all: "All specialists", mine: "My specialists", official: "Official specialists", external: "Custom",
@@ -2349,7 +2794,7 @@ export const EN: Text = {
           `“${name}” can no longer be dispatched to. Results already produced are unaffected.`,
       },
       proxies: {
-        defaultHeading: "Global default",
+        defaultHeading: "Global settings",
         default: "Default policy",
         defaultHint: "Used by modules without a separate proxy policy.",
         serversHeading: "Proxy servers",
@@ -2364,6 +2809,7 @@ export const EN: Text = {
         // "name · kind" caption only while these two strings agree.
         environmentName: "Environment variables",
         url: "Proxy URL",
+        credentialsSet: "Credentials set",
         urlHint: "For example http://proxy.example.test:8080",
         urlStored: "Saved; leave blank to keep",
         noUrl: "No URL",
@@ -2375,6 +2821,12 @@ export const EN: Text = {
         mcpEmpty: "No MCP servers yet.",
         inherit: "Inherit global default",
         none: "Do not use a proxy",
+        // The design marks the built-in routes in the policy list and names the
+        // four connection states on each row (issue #2425, PX-V3/PT-T1).
+        builtIn: "Built-in",
+        statusUntested: "Not tested",
+        statusTesting: "Testing connection",
+        statusFailed: "Connection failed",
         environmentConfigured: "Configured",
         environmentUnconfigured: "Not configured",
         environmentInvalid: "Invalid",
@@ -2383,6 +2835,53 @@ export const EN: Text = {
         deleteTitle: (name: string) => `Delete the proxy “${name}”?`,
         deleteBody: (name: string) =>
           `Modules using “${name}” fall back to the global default. Connections already open are unaffected.`,
+      },
+      hyperbot: {
+        heading: "Hyperbot connection",
+        managed: "Docker starts the bundled Hyperbot and manages its connection automatically.",
+        intro:
+          "This build runs on Hyperbot, a headless service you deploy separately. These settings are saved on this machine and read by the local stack; you do not need to set environment variables.",
+        unsupported: "These settings apply only when the Hyperbot backend is selected.",
+        statusConnected: "Connected",
+        statusMissing: "Not configured",
+        statusError: "Configuration error",
+        source: (source: string) => `Effective source: ${source}`,
+        sourceEnv: "environment variables",
+        sourceFile: "saved settings",
+        sourcePreset: "preinstalled preset",
+        missing: (labels: string) => `Still missing: ${labels}`,
+        url: "Service URL",
+        urlHint: "For example https://hyperbot.example.com. Loopback HTTP is accepted for a service on this machine.",
+        token: "Application token",
+        tokenHint: "Issued by the Hyperbot service for this application.",
+        tokenStored: "Saved; leave blank to keep it",
+        tokenAbsent: "Not saved",
+        modelRoute: "Model route",
+        modelRouteHint: "The route the Hyperbot service uses for this application, for example science-text.",
+        model: "Model",
+        modelHint: "The ScienceDiscovery model this Hyperbot route runs. Leave blank when a gateway token is set.",
+        gatewayToken: "Gateway token (alternative to Model)",
+        gatewayTokenHint: "Use the gateway mode when the Hyperbot service calls back through ScienceDiscovery's model gateway.",
+        clearToken: "Remove saved token on save",
+        clearGatewayToken: "Remove saved gateway token on save",
+        gatewayTokenStored: "Saved; leave blank to keep it",
+        botId: "Bot ID (optional)",
+        botIdHint: "Enables the capabilities already granted to this application's Bot.",
+        toolCatalog: "Tool catalog (optional)",
+        toolCatalogId: "Catalog ID",
+        toolCatalogVersion: "Catalog version",
+        toolCatalogHint: "Lets the Hyperbot service call ScienceDiscovery tools.",
+        unlimitedModelTurns: "Unlimited model turns (optional)",
+        advanced: "Advanced",
+        save: "Save",
+        saved: "Saved. The next message uses these settings.",
+        saveFailed: "Could not save the Hyperbot connection",
+        fields: {
+          url: "Service URL (SCIENCE_AGENT_HYPERBOT_URL)",
+          token: "Application token (SCIENCE_AGENT_HYPERBOT_TOKEN)",
+          modelRoute: "Model route (SCIENCE_AGENT_HYPERBOT_MODEL_ROUTE)",
+          model: "Model or gateway token (SCIENCE_AGENT_HYPERBOT_MODEL / GATEWAY_TOKEN)",
+        },
       },
       usage: {
         range: "Usage period", today: "Today", week: "Last 7 days", month: "Last 30 days", all: "All time",
@@ -2446,6 +2945,41 @@ export const EN: Text = {
           install: "Install",
           revision: "Version",
           noSnapshot: "No package snapshot available.",
+          externalAdd: "Add existing environment",
+          externalTitle: "Add existing environment",
+          externalHint: "Use a venv, conda or standalone Python installation that already exists on this machine. Installs write only when you authorize them; on platforms without a sandbox, code you run in this environment can still write.",
+          externalPath: "Interpreter path",
+          externalPathHint: "Enter the interpreter's absolute path, for example …/bin/python or …\\Scripts\\python.exe, or the environment root.",
+          externalValidate: "Validate",
+          externalValidating: "Validating…",
+          externalValidationRequired: "Validate the interpreter first.",
+          externalVersion: "Python version",
+          externalInterpreter: "Interpreter",
+          externalPackages: "Installed packages",
+          externalNoPackages: "No packages were reported.",
+          externalValid: "Available",
+          externalWarning: "Available (with a warning)",
+          externalInvalid: "Unavailable",
+          externalReadOnly: "External · read-only",
+          externalUnenforced: "External · read-only not enforced",
+          externalStandaloneReadOnly: "External · standalone Python · read-only",
+          externalStandaloneAuthorized: "External · standalone Python · installs allowed",
+          externalStandaloneUnenforced: "External · standalone Python · read-only not enforced",
+          externalUnenforcedNote: "This platform has no sandbox, so code can still write to this environment. \"Allow package installation\" only controls installs started by the platform; turning it off does not stop code from writing files directly.",
+          externalDefault: "Default",
+          externalUnavailable: "External environments are unavailable",
+          externalAuthorize: "Allow package installation",
+          externalAuthorized: "External · installs allowed",
+          externalAuthorizeTitle: "Allow package installation into this environment?",
+          externalAuthorizeBody: "The platform runs pip, package build backends and the post-install inventory directly on your machine, and writes into your environment; it may upgrade, overwrite or conflict with existing packages. Turning it off stops further writes.",
+          externalAuthorizeBodyStandalone: "The platform runs pip, package build backends and the post-install inventory directly on your machine, and writes into this standalone Python installation's global site-packages; it may upgrade, overwrite or conflict with existing packages and affect other projects using the same interpreter. Turning it off stops further writes.",
+          externalAuthorizeHint: "Off by default; only an explicit authorization lets platform installs write here. On platforms without a sandbox, code you run in this environment can still write.",
+          externalSetDefault: "Set as default",
+          externalClearDefault: "Clear default",
+          externalRemoveTitle: "Remove external environment?",
+          externalRemoveBody: "This removes only the record. Your Python environment on disk is not deleted or modified.",
+          externalCreate: "Save",
+          externalCreating: "Saving…",
           sources: "Global package sources",
           sourcesHint: "Package download sources shared by all Runners for later initialization and installation. Installed packages stay unchanged.",
           conda: "Conda source",
@@ -2461,16 +2995,36 @@ export const EN: Text = {
           details: "Environment details",
         },
         web: {
-          help: "Configure search and webpage reading for JiuwenSwarm.",
+          help: "Configure web search, fetching and cache for the active backend; JiuwenSwarm uses only its compatible subset.",
           unsupported: "This page currently supports only the JiuwenSwarm backend.",
+          hyperbotHeading: "Hyperbot search",
+          hyperbotHelp: "Hyperbot uses the DeepSeek key saved here first, then Jina, then the server DeepSeek key.",
+          hyperbotGatewayRequired: "The Hyperbot search gateway is disabled. Saved settings take effect when the gateway is enabled.",
+          hyperbotFreeHint: "When no DeepSeek or Jina key is configured, Hyperbot tries the enabled free search engines in order.",
+          hyperbotRemoveBody: "After you remove the saved key, Hyperbot uses any remaining paid keys, the server key, or the enabled free engines.",
+          hyperbotKeyHint: "Save this provider's search key for Hyperbot. Leave it blank to keep your current settings.",
           free: "Free search",
           freeHint: "No key required. Keep an engine enabled to search without paid credentials.",
           paid: "Paid search services",
           paidHint: "Saved keys make services available to JiuwenSwarm paid search. The backend determines attempt order; calls may incur charges.",
+          paidNativeHint: "Enabled services with a saved key join search; the backend determines the attempt order. Calls may incur charges.",
+          deepseekEnable: "Enable DeepSeek search and fetching",
+          deepseekEnableHint: "Configure the DeepSeek API key first; when off, DeepSeek is not used for search or fetching.",
+          deepseekDisabled: "DeepSeek is not enabled; saving its key does not turn it on.",
           fetchHeading: "Webpage fetching",
           fetchProvider: "Fetch with",
           fetchDefault: "JiuwenSwarm default",
+          fetchNativeDefault: "Jina (default)",
           fetchCost: "Fetching with DeepSeek incurs charges.",
+          fetchNativeHint: "Configure the matching API key before fetching with a paid provider; DeepSeek also needs the switch above.",
+          fetchUnavailable: "The saved reader has no usable key or is not enabled; configure it above or choose another reader.",
+          cacheHeading: "Fetch and cache",
+          cacheHint: "Cached results are reused until they expire; 0 disables caching.",
+          searchCache: "Search cache (seconds)",
+          fetchCache: "Fetch cache (seconds)",
+          proxyHeading: "Proxy policy",
+          proxyMoved: "Web search and fetch use the proxy policy managed on the Network proxies page.",
+          nativeActivation: "Saving applies to later web operations; saved status does not verify service connectivity.",
           keyRequired: "Configure the DeepSeek API key above before using it.",
           deepseekKeyHint: "Saving enables search and shares the key with webpage fetching. Leave blank to keep the saved key.",
           searchInactive: "Search inactive",
@@ -2488,12 +3042,13 @@ export const EN: Text = {
         },
         proxy: {
           noProxy: "Bypass proxy",
+          addBypass: "Add website",
           noProxyHint: "Separate hosts or domains with commas, e.g. localhost,.example.com. Leave blank to use the backend's NO_PROXY.",
           scope: "Proxy settings apply on the backend host.",
           swarmNote: "JiuwenSwarm search and webpage reading use separate network settings and are unaffected here.",
           test: "Test connection",
-          testOk: "Connected",
-          testFailed: "Connection failed",
+          testOk: "✓ Connected",
+          testFailed: "✕ Connection failed",
           systemTest: "Connection testing is unavailable for system proxies.",
           deleteBody: "A proxy in use cannot be deleted. Change the settings that reference it first.",
           modules: "Module proxies",
@@ -2586,9 +3141,8 @@ export const EN: Text = {
       files: "Workspace",
     },
     empty: "No artifacts yet.",
+    artifactsLoading: "Loading artifacts...",
     filesEmpty: "No files in the workspace yet.",
-    unopenedArtifacts: "No artifact is open yet.",
-    unopenedFiles: "No file is open yet.",
     /** The heading over the open Session's group of artifacts. */
     currentSession: "Current session",
     /** The heading of a group whose Session the app has no title for. */
@@ -2615,6 +3169,10 @@ export const EN: Text = {
     download: "Download",
     fullscreen: "Read full screen",
     exitFullscreen: "Exit full screen",
+    /** The three type sizes offered in full screen for Markdown and plain
+     *  text; the number is the size in CSS pixels. */
+    readerFont: "Text size",
+    readerFontSize: (size: number) => `Text size ${size} pixels`,
     version: "Version",
     searchArtifacts: "Search artifacts",
     searchFiles: "Search files",
@@ -2644,14 +3202,20 @@ export const EN: Text = {
     atoms: (count: number) => `${count} atoms`,
     expand: "Expand to full screen",
     close: "Exit full screen",
+    reset: "Reset the view",
+    hint: "Drag with the left mouse button to rotate, the right to pan, and scroll to zoom",
+    hintShort: "Left-drag rotates · right-drag pans · scroll zooms",
   },
 
   /** Program evolution: a search that improves itself against a scorecard.
    *
    *  The run card and the full panel share this block; the wording is written
    *  for the panel and shortened for the card, so a run is called the same
-   *  thing in both places. */
-  evolve: {
+   *  thing in both places. */  evolve: {
+    /** A provider failure cost the run expansions; the score came from fewer
+     *  attempts than planned (#1669). */
+    droppedExpansions: (count: number) => `${count} expansion${count === 1 ? "" : "s"} lost to a provider error (HTTP 422) — this score comes from fewer attempts.`,
+    droppedExpansionsFailed: (count: number) => `${count} expansion${count === 1 ? "" : "s"} lost to a provider error (HTTP 422).`,
     title: "Program evolution",
     open: "Program evolution",
     moreRuns: (count: number) => `${count} more`,
@@ -2720,11 +3284,27 @@ export const EN: Text = {
        create_evolve_run and no search was created. The conversation stops
        there with nothing to press, so it says the search has not started and
        writes out the sentence that continues it. The button sends exactly the
-       sentence the client sends when it can carry the design itself. */
+       sentence the client sends when it can carry the design itself.
+
+       A design started with pauses uses the same block for the same gap: when
+       the model wrote the checkpoint as prose there is no card and no confirm
+       button, though the design is in fact waiting for the reader. The block
+       says only that the card is missing and writes the confirmation sentence
+       out; the client never confirms on the reader's behalf. */
     stall: {
       title: "The search has not started",
       stopped: "Auto-continue stopped on this step: it was already carried once, so the client will not push it again.",
       unstarted: "This turn called create_evolve_run, but no search was created.",
+      confirmTitle: "This checkpoint has no card",
+      confirmDetail: (step: number, total?: number) =>
+        (total === undefined ? `The design is waiting for your confirmation: checkpoint ${step} arrived as plain text, with no button to press.`
+          : `The design is waiting for your confirmation: checkpoint ${step}/${total} arrived as plain text, with no button to press.`),
+      /* A prose checkpoint with a title and a reply instruction but no ask in
+         its closing paragraph cannot prove which step is waiting. Naming none
+         is the safe sentence: confirming the wrong step is worse than a
+         step-free nudge. */
+      confirmGenericDetail: "This checkpoint arrived as text without a card; send the sentence below to continue.",
+      confirmGenericReply: "Confirm and continue.",
       send: "Send this sentence to continue:",
       action: "Send this sentence",
     },
@@ -2943,8 +3523,9 @@ export const EN: Text = {
     fullscreen: "Full screen",
     exitFullscreen: "Exit full screen",
     heading: "Idea Tree research",
+    researchType: "Idea Tree Research",
     empty: "This session has no Idea Tree research yet.",
-    unavailable: "The Idea Tree service is not ready: start the Evolve service and come back.",
+    unavailable: "The Idea Tree service is not ready yet. Please wait a moment and try again.",
     objective: "Objective",
     legacyCard: "Legacy hypothesis tree",
     legacyHint: "This session's tree comes from an earlier version. It is readable here; the desktop cannot advance it.",
@@ -2952,6 +3533,7 @@ export const EN: Text = {
     objectiveExpand: "Show all",
     objectiveCollapse: "Show less",
     retry: "Retry",
+    clickRetry: "Click to retry",
     endConfirm: "Ending cannot be undone; the nodes it already grew stay.",
     status: {
       running: "Running",
@@ -2961,6 +3543,57 @@ export const EN: Text = {
       completed: "Completed",
       ended: "Ended",
       budget_exhausted: "Ended (budget used up)",
+    },
+    cardStatus: {
+      running: "Processing",
+      completed: "Completed",
+      failed: "Generation failed",
+    },
+    panelStatus: {
+      running: "Research in progress",
+      pausing: "Pausing research",
+      paused: "Research paused",
+      interrupted: "Research interrupted",
+      completed: "Research completed",
+      ended: "Research ended",
+      budget_exhausted: "Research ended (budget used up)",
+    },
+    elapsed: (seconds: number, completed: boolean) => {
+      const whole = Math.max(0, Math.floor(seconds));
+      const prefix = completed ? "Total" : "Elapsed";
+      if (whole < 60) return `${prefix} ${whole}s`;
+      const minutes = Math.floor(whole / 60);
+      const secs = whole % 60;
+      if (minutes < 60) {
+        if (completed || secs === 0) return `${prefix} ${minutes}m`;
+        return `${prefix} ${minutes}m ${secs}s`;
+      }
+      const hours = Math.floor(minutes / 60);
+      const remMins = minutes % 60;
+      return remMins === 0 ? `${prefix} ${hours}h` : `${prefix} ${hours}h ${remMins}m`;
+    },
+    tabs: {
+      tree: "Optimization Tree",
+      overview: "Task Overview",
+    },
+    overview: {
+      title: "Research Task Overview",
+      taskHeading: "Research Task",
+    },
+    metrics: {
+      bestScore: "Best Score",
+      recommendedCount: "Recommended",
+      validNodes: "Valid / Total",
+      depth: "Depth",
+      tokens: "Token",
+    },
+    legend: {
+      direction: "Direction",
+      candidate: "Candidate",
+      recommended: "Recommended",
+      normal: "Normal",
+      error: "Failed",
+      pending: "Pending",
     },
     /** A queued end: the engine is abandoning the in-flight model call; the
      *  settled status is 已结束. */
@@ -2984,12 +3617,18 @@ export const EN: Text = {
     batch: (done: number, total: number) => `${done}/${total} this round`,
     tokens: (tokens: number) => `${tokens} tokens`,
     tokensUnknown: "Token usage not reported",
-    reason: (reason: string) => reason,
+    reason: (reason: string) => ideaResearchStageReason(reason) ?? reason,
+    /** The engine's own sentence, shown under the localized summary when that
+     *  summary replaces a stage failure; otherwise the summary is already the
+     *  raw reason and there is nothing secondary to add. */
+    reasonDetail: (reason: string) => ideaResearchStageReason(reason) === undefined ? undefined : reason,
     budgetExhausted: (used: number | null, limit: number | null) => {
       const spent = used === null ? "used tokens were not reported" : `${used} tokens used`;
       const cap = limit === null ? "no limit set" : `limit ${limit} tokens`;
       return `The token budget is used up and the research has ended (${spent}, ${cap}). To keep exploring, raise the token limit and start a new research.`;
     },
+    roundBudgetSpent: (round: number, maxRounds: number) =>
+      `The round budget is used up (${round} of ${maxRounds} rounds, with no pending batch). To keep exploring, start a new research.`,
     pause: "Pause",
     resume: "Continue",
     end: "End",
@@ -3005,14 +3644,21 @@ export const EN: Text = {
       starting: "Starting…",
       cancel: "Cancel",
       failed: "Starting failed.",
-      unavailable: "The Idea Tree service is not ready: start the Evolve service and retry.",
+      unavailable: "The Idea Tree service is not ready yet. Please wait a moment and try again.",
     },
     detail: {
       title: "Node detail",
+      close: "Close node detail",
       tree: "Hypothesis tree",
       empty: "This research tree has no nodes yet.",
       unavailable: "Unavailable",
+      none: "None",
       notPruned: "Not pruned",
+      recommended: "Recommended",
+      retryTag: "Retry",
+      pendingHint: "Pending, queued...",
+      runningHint: "Processing, generating candidate...",
+      failedBanner: (reason?: string | null) => reason ? `Generation failed: ${reason}` : "Generation failed",
       zoom: {
         aria: "Canvas zoom",
         in: "Zoom in",
@@ -3020,25 +3666,35 @@ export const EN: Text = {
         fit: "Fit width",
       },
       statusLabel: "Status",
-      searchLabel: "Search",
+      nodeTypeLabel: "Node type",
+      searchLabel: "Exploration status",
       score: "Score",
       priority: "Priority",
       design: "Design",
-      aggregate: "Aggregate",
+      aggregate: "Summary",
       assessments: "Assessments",
       insight: "Insight",
       pruneReason: "Prune reason",
       artifacts: "Artifacts",
+      stageStatus: {
+        done: "Completed",
+        none: "None",
+        running: "Processing",
+        artifactsRunning: "Generating artifacts",
+        insightRunning: "Generating insights",
+      },
       status: {
         pending: "Pending",
-        running: "Running",
-        done: "Done",
-        needs_retry: "Needs retry",
+        running: "Processing",
+        done: "Completed",
+        needs_retry: "Failed",
         failed: "Failed",
       },
       search: {
-        active: "Still searching",
+        active: "Available for further exploration",
         pruned: "Pruned",
+        queued: "Queued",
+        evaluating: "Evaluating...",
       },
       kind: {
         direction: "Direction",
@@ -3057,8 +3713,11 @@ export const EN: Text = {
       "stream-unreadable": "Model response unreadable",
       "transport-error": "Model connection failed",
       unauthorized: "Model authentication failed",
+      "content-policy": "Content may contain sensitive information",
+      "context-window-exceeded": "Model context window exceeded",
       "invalid-tool-call": "Invalid tool call",
       "model-credential-missing": "Model has no API key",
+      "hyperbot-unconfigured": "Hyperbot is not configured",
     },
     timeout: "The run timed out and was terminated. Retry, or check the relevant timeout in System settings.",
     timeoutNoticeTitle: "Timeout notice",
@@ -3085,10 +3744,16 @@ export const EN: Text = {
     "stream-unreadable": "The model's response could not be read, so the run did not finish. Retry; if this persists, try another model.",
     "transport-error": "The model service could not be reached and the run has stopped. Check your network, proxy settings and model service URL, then retry.",
     unauthorized: "The model service rejected the credentials and the run has stopped. Check the API key and access permissions in System settings' model registry, then retry. If you use the HUAWEI ID credits model, sign in again from the account page first.",
+    "content-policy": "The model service's content safety review rejected this request (error code 403): the request may contain sensitive information. The run has stopped. Edit or remove the content and send it again.",
+    "context-window-exceeded": "This conversation is too long for the model's context window, so the run stopped. Start a new conversation, or switch to a model with a larger context window.",
     "invalid-tool-call": "The model's tool call arguments could not be parsed. That call was not executed and the run has stopped. Retry; if this persists, switch models.",
     "model-credential-missing": "This model has no saved API key, so the run cannot start. Add one in Settings › Models and try again.",
+    "hyperbot-unconfigured": "This build runs on Hyperbot, but its connection is incomplete, so the message could not run. Open Settings › Hyperbot connection, fill in the missing fields and send the message again.",
     unknown: "The task stopped before it could finish. Retry; if it fails again, open the technical details to investigate.",
-    retry: "Retry",
+    retry: "Retry this turn",
+    /** The card's settings control: the button is named after its destination,
+     *  not given a sentence of its own. */
+    openSettings: (label: string) => `Open Settings › ${label}`,
     retryBlockedRunning: "A run is in progress; retry when it ends.",
     retryBlockedReadOnly: "This transcript is read-only, so a message cannot be sent again.",
     retryBlockedNoModel: "No model is available; add one in Settings and retry.",
@@ -3111,6 +3776,15 @@ export const EN: Text = {
   toolDiagnostics: {
     timeout: (label: string, timeoutMs: number) => `${label} timed out after ${timeoutMs} ms`,
     networkDisabled: "sandbox network access is disabled for this execution",
+    networkDisabledPolicy: "sandbox network access is disabled for this execution, so the DNS-style failure is the sandbox policy blocking outbound access, not a DNS problem. If the command needs network access, call request_sandbox_network with the exact hosts it requires and retry in a new run_shell call with the returned network_authorization_id.",
+    /** `shell-diagnostics.ts` SANDBOX_LOOPBACK_REFUSED instruction (#2817): a
+     *  loopback call under `none` mode is refused by the empty sandbox
+     *  namespace, not by the service being down. */
+    loopbackRefusedPolicy: "sandbox network access is disabled for this execution, so the refused connection to the loopback service is the sandbox policy, not the service being down. A local scoring service is reachable only when the sandbox network allowed domains carry a loopback entry for it (for example 127.0.0.1:<port>, matching the host and port the program calls); without one the connection cannot leave the sandbox.",
+    /** `egress-gateway.ts` loopback denial under an allowlist without a
+     *  loopback entry (#2817). */
+    loopbackDenied: (host: string, port: number) =>
+      `${host}:${port} is loopback; sandbox network access allows loopback only through an allowed-domains entry such as ${host}:${port}`,
     domainNotAllowed: (host: string, port: number) =>
       `${host}:${port} is not in the sandbox network allowed domains`,
     ipLiteral: (host: string) =>
@@ -3147,7 +3821,12 @@ export const EN: Text = {
     archivedBackToSessions: "Back to session management",
     archivedComposer: "An archived session cannot send messages. Restore it to continue.",
     draftNotSent: "The message was not sent: the conversation changed, and the text already in the composer was left untouched.",
-    archiveBlockedByRun: "This session is running. Wait for it to finish before archiving or restoring.",
+    archiveBlockedByRun: "This session still has an unfinished run (running, waiting for approval, or queued). Wait for it to finish or stop before archiving, restoring, or moving.",
+    moveBlockedByRun: "This session still has an unfinished run (running, waiting for approval, or queued). Wait for it to finish or stop before moving it.",
+    moveBlockedReadOnly: "A read-only snapshot cannot be moved to another project.",
+    moveBlockedArchived: "An archived session cannot be moved. Restore it first.",
+    moveBlockedExternal: "Projects with an external workspace folder do not support moving sessions yet.",
+    moveNoTargets: "There is no other project to move this session to.",
     archiveTearsDownKernel: "Archiving stops the scientific kernels it is running, and memory not yet on disk does not come back with it.",
     deleteProjectWarning: (name: string) =>
       `Deleting the project "${name}" also removes its sessions, their workspaces and their artifacts, and cannot be undone.`,
@@ -3160,7 +3839,7 @@ export const EN: Text = {
   },
 
   feedback: {
-    entry: "Send feedback",
+    entry: "Feedback",
     dialogTitle: "Send feedback",
     selectPlaceholder: "Select one",
     requiredHint: "Frequency and impact are required",
@@ -3241,11 +3920,42 @@ export const EN: Text = {
       openIssue: "Open GitHub issue instead",
     },
     back: "Back",
+    followUp: {
+      title: "Add details",
+      receiptLabel: "Receipt",
+      label: "Additional details",
+      placeholder: "Reproduction steps, logs or screenshots you want to add…",
+      banner: (receipt: string) => `This will be added to ${receipt}; it does not create a new report.`,
+      submit: "Send details",
+      submitting: "Sending…",
+      successTitle: "Details sent",
+      successNote: "They were appended to the same report, so the maintainer sees them together.",
+      done: "Done",
+      notFound: "This report no longer exists; it may have been removed.",
+      processing: "This follow-up is still being submitted; refresh in a moment.",
+      unverified: "The follow-up may already be submitted; refresh before retrying, do not resend it.",
+    },
     history: {
       empty: "No feedback submitted yet",
       delete: "Delete",
+      followUp: "Add details",
+      refresh: "Refresh progress",
+      result: "Result",
+      notes: "Updates",
+      notesExpand: "Show full text",
+      notesCollapse: "Show less",
+      notesTruncated: "Earlier updates are on GitHub",
+      issue: "View progress on GitHub",
       status: {
         submitted: "Submitted",
+        received: "Received",
+        "in-progress": "In progress",
+        resolved: "Completed",
+        declined: "Not planned",
+        closed: "Closed",
+        checking: "Checking…",
+        failed: "Could not check",
+        noRecord: "No record",
       },
     },
     pii: {
@@ -3254,6 +3964,201 @@ export const EN: Text = {
       phone: "phone number",
       idCard: "ID number",
       email: "email",
+    },
+  },
+
+  /** The session header's background-task entry and its compact popover. */
+  backgroundTasks: {
+    title: "Background tasks",
+    entry: (count: number) => `${count} background ${count === 1 ? "task" : "tasks"}`,
+    entryAria: (count: number) => `${count} background ${count === 1 ? "task" : "tasks"}`,
+    open: "View background tasks",
+    activeGroup: (count: number) => `Active · ${count}`,
+    endedGroup: (count: number) => `Ended · ${count}`,
+    clear: "Clear",
+    showMore: (count: number) => `Show ${count} more`,
+    showLess: "Show less",
+    exitCode: (code: number) => `exit code: ${code}`,
+    empty: "No background tasks",
+    kind: {
+      evolve: "Evolve search",
+      idea: "Idea Tree research",
+      execution: "Background command",
+    },
+    status: {
+      running: "Running",
+      paused: "Paused",
+      blocked: "Needs confirmation",
+      completed: "Completed",
+      failed: "Failed",
+      stopped: "Stopped",
+      interrupted: "Interrupted",
+    },
+    duration: (hours: number, minutes: number, seconds: number) => {
+      const pad = (value: number) => String(value).padStart(2, "0");
+      if (hours > 0) return `${hours} h ${pad(minutes)} min ${pad(seconds)} s`;
+      if (minutes > 0) return `${minutes} min ${pad(seconds)} s`;
+      return `${seconds} s`;
+    },
+    actions: {
+      stop: "Stop",
+      stopAria: (title: string) => `Stop ${title}`,
+      confirmStop: "Confirm stop",
+      stopping: "Stopping…",
+      cancel: "Cancel",
+      confirmTitle: (title: string) => `Stop ${title}?`,
+      confirmBody: "Stopping ends this background task immediately; remaining work will not continue.",
+      confirmAria: (title: string) => `Confirm stopping ${title}`,
+      expand: "Expand details",
+      collapse: "Collapse details",
+      failed: "Action failed. Try again.",
+    },
+    detail: {
+      title: "Title",
+      status: "Status",
+      kind: "Kind",
+      startedAt: "Started",
+      finishedAt: "Finished",
+      elapsed: "Elapsed",
+      target: "Target",
+      id: "Task ID",
+      summary: "Summary",
+      progress: "Progress",
+      copy: "Copy details",
+      valueMissing: "—",
+    },
+    progress: {
+      currentOf: (current: number, total: number) => `${current} / ${total}`,
+      percent: (percent: number) => `${percent}%`,
+    },
+    notice: {
+      title: "Background task notice",
+      fallback: "Background task finished",
+      finished: "A background task finished; the Agent will report the result.",
+    },
+  },
+  automation: {
+    rail: "Automation",
+    title: "Scheduled tasks",
+    subtitle: "Run a prompt in a session on a schedule; every firing starts one model turn.",
+    back: "Back to session",
+    noSession: "Open a session before managing its scheduled tasks.",
+    sessionContext: (title: string) => `Current session: ${title}`,
+    sessionUntitled: "Untitled session",
+    loading: "Loading scheduled tasks…",
+    emptyTitle: "No scheduled tasks yet",
+    emptyHint: "A task fires automatically once created; creating or editing asks you to save explicitly.",
+    newTask: "New scheduled task",
+    refresh: "Refresh",
+    listTitle: "Tasks",
+    editorTitleNew: "New scheduled task",
+    editorTitleEdit: "Edit scheduled task",
+    tabs: { rules: "Rules", history: "Run history" },
+    fields: {
+      title: "Automation task name",
+      titlePlaceholder: "e.g. Remind me every 5 minutes",
+      prompt: "Automation task content",
+      promptPlaceholder: "The prompt to send to the Agent when the task fires",
+      target: "Run location",
+      relatedSession: "Linked session",
+      linkedSession: "Linked session",
+      runTime: "Run time",
+      repeat: "Repeat",
+      timingKind: "Repeat",
+      interval: "Repeat interval",
+      intervalCycle: "Repeat cycle",
+      time: "Time",
+      weekday: "Day",
+      cron: "Cron expression",
+      cronPlaceholder: "e.g. */5 * * * *",
+      timezone: "Timezone",
+      timezonePlaceholder: "e.g. Asia/Shanghai",
+      rrule: "RRULE",
+      rrulePlaceholder: "DTSTART:20260101T090000Z\nRRULE:FREQ=DAILY",
+    },
+    timingKind: { every: "Fixed interval", after: "One delayed run", cron: "Cron expression", rrule: "RRULE", interval: "Interval", daily: "Daily", weekly: "Weekly" },
+    targetMode: { related: "Linked session", independent: "Separate session" },
+    weekday: { "0": "Sun", "1": "Mon", "2": "Tue", "3": "Wed", "4": "Thu", "5": "Fri", "6": "Sat" },
+    units: { minutes: "minutes", hours: "hours", days: "days" },
+    state: { active: "Active", paused: "Paused", ended: "Ended" },
+    target: { this_session: "Current linked session", new_once: "New session on first run", new: "New session on every run" },
+    repeatChoice: { everyMinutes: "Every N minutes", everyHours: "Every hour", everyDays: "Every N days", daily: "Daily", weekly: "Weekly", cron: "Cron expression" },
+    deliveryState: { delivered: "Delivered", failed: "Failed" },
+    timing: {
+      every: (interval: string) => `Every ${interval}`,
+      after: (interval: string) => `Once after ${interval}`,
+      cron: (expression: string, timezone: string) => `Cron ${expression} (${timezone})`,
+      rrule: (rrule: string) => `RRULE ${rrule}`,
+      daily: (time: string) => `Daily ${time}`,
+      weekly: (day: string, time: string) => `Every ${day} ${time}`,
+    },
+    interval: {
+      seconds: (value: number) => `${value}s`,
+      minutes: (value: number) => `${value} min`,
+      hours: (value: number) => `${value} h`,
+      days: (value: number) => `${value} d`,
+    },
+    lastDelivery: { never: "Never ran", delivered: "Last delivery succeeded", failed: "Last delivery failed" },
+    nextRun: (time: string) => `Next run: ${time}`,
+    nextRunRelative: (time: string, relative: string) => relative ? `Next run ${time} (in ${relative})` : `Next run ${time}`,
+    nextRelative: {
+      seconds: (value: number) => `${value}s`,
+      minutes: (value: number) => `${value} min`,
+      hours: (value: number) => `${value} h`,
+    },
+    nextRunNone: "No next run",
+    lastRun: (label: string) => `Last result: ${label}`,
+    actions: {
+      edit: "Edit",
+      pause: "Pause",
+      resume: "Resume",
+      delete: "Delete",
+      deleteConfirm: (title: string) => `Press again to delete "${title}"`,
+      saving: "Saving…",
+      save: "Save changes",
+      create: "Create task",
+      creating: "Creating…",
+      cancel: "Discard",
+      close: "Close",
+      backToList: "Back to list",
+      more: "More actions",
+      decrease: "Decrease",
+      increase: "Increase",
+    },
+    unavailableTitle: "Task details",
+    unavailableBody: "This task is unavailable; it may have been deleted.",
+    card: {
+      open: "Open",
+      openLabel: (title: string) => `Open "${title}"`,
+      deleted: "Deleted",
+    },
+    trigger: {
+      explanation: "This notice triggered this reply.",
+    },
+    history: {
+      title: "Run history",
+      empty: "No runs yet",
+      loading: "Loading run history…",
+      dueAt: "Scheduled",
+      deliveredAt: "Delivered",
+      state: "Result",
+      target: "Run location",
+      error: "Error",
+    },
+    errors: {
+      load: "Could not load scheduled tasks",
+      save: "Could not save scheduled task",
+      delete: "Could not delete scheduled task",
+      pause: "Could not pause scheduled task",
+      resume: "Could not resume scheduled task",
+      history: "Could not load run history",
+      titleRequired: "Enter a task name",
+      promptRequired: "Enter the task prompt",
+      intervalRequired: "Enter an interval greater than zero",
+      cronRequired: "Enter a cron expression",
+      timezoneRequired: "Enter a timezone",
+      rruleRequired: "Enter an RRULE rule",
+      timeRequired: "Enter a valid time (HH:MM)",
     },
   },
 };

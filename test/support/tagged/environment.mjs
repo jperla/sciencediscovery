@@ -17,6 +17,20 @@ import { validatePlan } from './plan.mjs';
 export const hostPlatform = platform => ({ linux: 'linux', darwin: 'macos', win32: 'windows' })[platform] ?? platform;
 export const hostArch = arch => ({ x64: 'amd64', arm64: 'arm64' })[arch] ?? arch;
 
+// These Desktop journeys check scientific-environment readiness before a run.
+// Keep this check independent of the annotations the launcher uses to provision them.
+const managedPythonSources = new Set([
+  'apps/desktop/e2e-real/biomnibench-da.real.spec.ts',
+  'apps/desktop/e2e-real/journey-real-request.real.spec.ts',
+  'apps/desktop/e2e-real/research-team.real.spec.ts',
+]);
+
+export function assertManagedPythonDeclarations(plan) {
+  const missing = new Set(plan.entries.filter(entry => managedPythonSources.has(entry.source)
+    && !entry.requirements?.includes('managed-python')).map(entry => entry.source));
+  if (missing.size) throw new Error(`MISSING_MANAGED_PYTHON_DECLARATION: ${[...missing].join(', ')}`);
+}
+
 /** Only this post-plan layer may inspect environment. Missing data fails closed. */
 export async function preflight(plan, {
   platform = process.platform, arch = process.arch, env = process.env, probes = {},
@@ -42,7 +56,15 @@ export async function preflight(plan, {
   for (const entry of plan.entries) {
     if (entry.tags.includes('status:quarantined')) problems.push({ key: entry.key, code: 'QUARANTINED_REQUIRED_CASE' });
     for (const capability of entry.requirements ?? []) {
-      if (capability !== 'swarm-task' || entry.backend !== 'jiuwenswarm') problems.push({ key:entry.key,code:'UNSUPPORTED_BACKEND_CAPABILITY',requirement:capability,backend:entry.backend });
+      const supported = capability === 'swarm-task'
+        ? entry.backend === 'jiuwenswarm'
+        : capability === 'task-delegation'
+          ? ['jiuwenswarm', 'hyperbot', 'legacy'].includes(entry.backend)
+          : capability === 'managed-python' && entry.runner === 'playwright';
+      if (!supported) problems.push({ key: entry.key, code: 'UNSUPPORTED_BACKEND_CAPABILITY', requirement: capability, backend: entry.backend });
+    }
+    if (entry.backend === 'hyperbot') {
+      needEnv(entry, ['SCIENCE_E2E_HYPERBOT_HOME']);
     }
     if (entry.target.os !== actualHost.os || entry.target.arch !== actualHost.arch) {
       problems.push({ key: entry.key, code: 'HOST_MISMATCH', required: entry.target, actual: actualHost });

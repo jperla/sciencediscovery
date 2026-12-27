@@ -22,9 +22,26 @@
  * module only decides whether a destination is a workspace path, a plain
  * external URL, or nothing the surface can use.
  */
+import { ApiRequestError } from "../api/client.js";
 import type { DocumentBytes } from "../api/sessions.js";
 import { documentKind } from "./preview-kind.js";
 import { normalizeWorkspacePath } from "./turn-files.js";
+
+/** How a failed workspace image read is told to the reader. */
+export type WorkspaceImageFailure = "failed" | "missing" | "unreadable";
+
+/**
+ * Which sentence a failed read earns.
+ *
+ * Only the server's own 404 means the file is not there. A file over the bound
+ * exists but cannot be held, and anything else — a 401, a dropped connection,
+ * a 5xx — is a read that could not be completed, not a missing file.
+ */
+export function workspaceImageFailure(reason: unknown): WorkspaceImageFailure {
+  if (reason instanceof ApiRequestError && reason.code === "FILE_TOO_LARGE") return "failed";
+  if (reason instanceof ApiRequestError && reason.status === 404) return "missing";
+  return "unreadable";
+}
 
 /**
  * What one workspace file's bytes were when the listing was read.
@@ -38,11 +55,39 @@ export function workspaceFileFingerprint(file: { modifiedAt: string; path: strin
   return `${file.path}\u0000${file.size}\u0000${file.modifiedAt}`;
 }
 
-/** Where one image destination points. */
+/**
+ * Where one image destination points.
+ */
 export type WorkspaceImageSource =
   | { kind: "direct"; src: string }
-  | { kind: "workspace"; path: string }
+  /** `path` is the place to try first; `candidates` also carries the workspace
+   *  root spelling a path written relative to the workspace keeps working. */
+  | { kind: "workspace"; path: string; candidates: string[] }
   | { kind: "unsupported" };
+
+/**
+ * The workspace path a destination names when it is read from the directory
+ * holding `documentPath`.
+ *
+ * Markdown resolves a relative image against the document that writes it: a
+ * report in `reports/` that names `fig.png` means `reports/fig.png`. The result
+ * goes through `normalizeWorkspacePath`, and a destination that would climb
+ * above the workspace root (`../../outside.png`) is rejected just like any
+ * other workspace path.
+ */
+export function resolveRelativeTo(documentPath: string, source: string): string | undefined {
+  const segments = documentPath.replaceAll("\\", "/").split("/").slice(0, -1);
+  for (const segment of source.replaceAll("\\", "/").split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length === 0) return undefined;
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  return normalizeWorkspacePath(segments.join("/"));
+}
 
 /**
  * Classify an image destination before anything is read.
@@ -53,16 +98,30 @@ export type WorkspaceImageSource =
  * path and any other scheme name nothing this surface can show. `data:` and
  * `blob:` do not arrive here: react-markdown's URL transform has already
  * emptied them.
+ *
+ * When the destination comes from a document, `documentPath` makes its own
+ * directory the first reading and the workspace root the fallback: a report in
+ * `reports/` naming `fig.png` finds `reports/fig.png`, while a path already
+ * written from the workspace root (`figures/a.png`) keeps resolving there.
  */
-export function resolveWorkspaceImageSource(source: string): WorkspaceImageSource {
+export function resolveWorkspaceImageSource(source: string, documentPath?: string): WorkspaceImageSource {
   const value = source.trim();
   if (/^https?:\/\//i.test(value)) return { kind: "direct", src: value };
   if (/^[a-z][a-z\d+.-]*:/i.test(value)) return { kind: "unsupported" };
   const raw = value.split(/[?#]/, 1)[0]?.trim() ?? "";
   if (raw.startsWith("/") || raw.startsWith("~")) return { kind: "unsupported" };
-  const path = workspacePathOf(raw);
-  if (path === undefined) return { kind: "unsupported" };
-  return documentKind(path) === "image" ? { kind: "workspace", path } : { kind: "unsupported" };
+  const decoded = decodeWorkspacePath(raw);
+  const relative = documentPath === undefined || documentPath === ""
+    ? undefined
+    : resolveRelativeTo(documentPath, decoded);
+  const root = normalizeWorkspacePath(decoded);
+  const candidates: string[] = [];
+  for (const path of [relative, root]) {
+    if (path !== undefined && !candidates.includes(path)) candidates.push(path);
+  }
+  if (candidates.length === 0) return { kind: "unsupported" };
+  const path = candidates[0]!;
+  return documentKind(path) === "image" ? { kind: "workspace", path, candidates } : { kind: "unsupported" };
 }
 
 /**
@@ -98,13 +157,18 @@ export function resolveWorkspaceFileLink(
  * out either.
  */
 function workspacePathOf(value: string): string | undefined {
-  let decoded = value;
+  return normalizeWorkspacePath(decodeWorkspacePath(value));
+}
+
+/** Undo react-markdown's percent-encoding once; a stray `%` stays part of the
+ *  name. */
+function decodeWorkspacePath(value: string): string {
   try {
-    decoded = decodeURIComponent(value);
+    return decodeURIComponent(value);
   } catch {
     // A stray `%` is part of the name, not an encoding.
+    return value;
   }
-  return normalizeWorkspacePath(decoded);
 }
 
 /**
@@ -114,6 +178,69 @@ function workspacePathOf(value: string): string | undefined {
  * it cannot be shown instead of pulling the file into memory.
  */
 export const MAX_WORKSPACE_IMAGE_BYTES = 24 * 1024 * 1024;
+
+/**
+ * How many bytes of workspace files one Session's reader keeps decoded.
+ *
+ * A transcript with many large images would otherwise hold every one of them
+ * for the life of the Session. Past this budget the oldest reads are dropped;
+ * an image still on screen keeps its own resolved value, and a later render
+ * reads it again.
+ */
+export const MAX_WORKSPACE_READ_CACHE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Drop the oldest settled reads until the cache fits its byte budget.
+ *
+ * A promise still in flight has no size yet, so it is skipped; the next
+ * resolution trims again. Dropping a read never unmounts what is on screen —
+ * a component keeps the value it already resolved — it only means a later
+ * render reads the file again.
+ */
+export function trimWorkspaceReads<T>(
+  cache: { bytes: number; reads: Map<string, T>; sizes: Map<string, number> },
+  maxBytes = MAX_WORKSPACE_READ_CACHE_BYTES,
+): void {
+  while (cache.bytes > maxBytes) {
+    let dropped = false;
+    for (const key of cache.reads.keys()) {
+      if (!cache.sizes.has(key)) continue;
+      cache.bytes -= cache.sizes.get(key) ?? 0;
+      cache.sizes.delete(key);
+      cache.reads.delete(key);
+      dropped = true;
+      break;
+    }
+    if (!dropped) return;
+  }
+}
+
+/**
+ * Record the outcome of one read, but only while it is still the entry the
+ * cache holds for its key.
+ *
+ * A Session switch clears the cache while reads are in flight. Their handlers
+ * still run, and without this check they would add bytes for an entry no
+ * longer in `reads` (which the trim can never subtract) or delete the new
+ * Session's read for the same path. `undefined` is the rejection.
+ */
+export function settleWorkspaceRead<T>(
+  cache: { bytes: number; reads: Map<string, T>; sizes: Map<string, number> },
+  key: string,
+  read: T,
+  byteLength: number | undefined,
+  maxBytes = MAX_WORKSPACE_READ_CACHE_BYTES,
+): void {
+  if (cache.reads.get(key) !== read) return;
+  if (byteLength === undefined) {
+    cache.reads.delete(key);
+    cache.sizes.delete(key);
+    return;
+  }
+  cache.sizes.set(key, byteLength);
+  cache.bytes += byteLength;
+  trimWorkspaceReads(cache, maxBytes);
+}
 
 /** One workspace file's bytes, read with the caller's authenticated client. */
 export interface WorkspaceMedia {

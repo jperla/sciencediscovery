@@ -6,7 +6,7 @@ Start with a concrete request: “Read this CSV, check missing values, compare t
 
 ## Give code a defined boundary
 
-Linux uses Bubblewrap; macOS uses Seatbelt. They restrict access according to platform capabilities and the configured isolation and network policies. Sandboxing does not establish correctness or provide unlimited compute. It gives execution a boundary that the system can manage.
+Linux uses Bubblewrap and macOS uses Seatbelt; on Windows, local code currently runs directly without a sandbox, and the interface states this. In that mode R execution, persistent Shell sessions and persistent kernels are unavailable, and Program evolution asks for confirmation before each run. Bubblewrap and Seatbelt restrict access according to platform capabilities and the configured isolation and network policies. Sandboxing does not establish correctness or provide unlimited compute. It gives execution a boundary that the system can manage.
 
 Network access and software installation are managed separately. Configure access when external data is needed; running a local analysis does not require opening every network destination.
 
@@ -16,7 +16,7 @@ The system manages Python and R dependencies. The Agent selects a managed enviro
 
 The workspace holds research files; the environment supplies software. Main and child Agents use separate workspaces and explicitly hand files over when collaborating. Research steps can progress without repeatedly copying entire programs or datasets into chat.
 
-![Managed scientific environments](../../images/python-en.png)
+![Scientific environments under Runtime environments](../../images/python-en.png)
 
 ## From execution to inspection
 

@@ -18,8 +18,9 @@
  *          listed from the real workspace and previewed with its real bytes.
  * Steps:
  *   1. Create an owned Session.
- *   2. Upload a CSV through the composer's picker; the upload opens the panel.
- *   3. Select the file in the 工作区 tab and read the preview.
+ *   2. Upload a CSV through the composer's picker; the panel stays closed.
+ *   3. Open the panel through the stored panel preference, select the file in
+ *      the 工作区 tab and read the preview.
  *   4. Confirm the service lists the same path.
  * Environment: Isolated product stack selected by E2E_BASE_URL, plus the
  *              desktop Vite entry on 4176.
@@ -35,6 +36,7 @@
  */
 import { expect, test } from "@playwright/test";
 
+import { RIGHT_PANEL_STORAGE_KEY } from "../src/state/storage.js";
 import {
   REAL_TAGS,
   api,
@@ -76,9 +78,24 @@ test("an uploaded file is stored, listed and previewed from the real workspace",
 
     expect((await uploaded).status()).toBe(201);
 
-    // A successful upload opens the panel on its 工作区 tab, so the test does
-    // not press the toggle: that button is already gone once the panel is open.
-    await expect(page.getByRole("tab", { name: "工作区" })).toBeVisible();
+    // A successful upload leaves the panel closed. An empty Session has no
+    // task header, so the 工作区面板 toggle drawn by SessionBar does not exist
+    // yet. Open the panel from its stored preference instead: bump this
+    // Session's updatedAt so boot resumes it, remember the panel as open and
+    // reload. The session row cannot be clicked because the open panel owns
+    // the task column.
+    await expect(page.locator(".app-shell")).toHaveClass(/workspace-hidden/u);
+    await api(page, `/api/sessions/${encodeURIComponent(fixture.session.id)}`, {
+      data: { title: fixture.session.title },
+      method: "PATCH",
+    });
+    await page.addInitScript(
+      ([key, value]) => localStorage.setItem(key, value),
+      [RIGHT_PANEL_STORAGE_KEY, "1"] as const,
+    );
+    await page.reload();
+    await expect(page.locator(".workspace-panel")).toBeVisible();
+    await page.locator(".panel-group-tab").filter({ hasText: "工作区" }).click();
     const row = page.locator(".panel-list-row", { hasText: name });
     await expect(row.first()).toBeVisible();
     await row.first().click();

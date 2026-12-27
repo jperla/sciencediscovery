@@ -55,7 +55,7 @@ Skill 是否安装或可用，不等于模型本次一定读取或执行。应�
 | 已支撑（`SUPPORTED`） | 锁定快照中的证据明确支持该主张，并给出可用定位（如 PMID/DOI 与摘要、页码或段落） | 不等于整篇报告或整次交付已经过审 |
 | 不支持（`CONTRADICTED`） | 证据与主张明确冲突，或主张范围过宽 | 不等于作者造假，也不覆盖其他未核查的主张 |
 | 不可验证（`INCONCLUSIVE`） | 需要全文或更多上下文，或来源不可得（身份未解析、提供方不可用、超时、拒绝访问） | **不等于**主张为假。提供方故障只是验证受限，不是伪造证据 |
-| 未核查（`notChecked`） | 本次审查没有执行该检查，记录里同时写明原因 | 不能当作通过。快速审查只检查引用格式与溯源，不读来源判断支撑 |
+| 未核查（`notChecked`） | 本次审查没有执行该检查，记录里同时写明原因 | 不能当作通过。快速审查检查引用格式、计算证据链与交付完整性，不读来源判断支撑 |
 
 `INCONCLUSIVE` 保留原因与受影响的主张或引用；`notChecked` 保留检查项名称与原因。两者都会出现在审查记录与主 Agent 反馈中；记录不会把两者折叠成"通过"。
 
@@ -64,3 +64,5 @@ Skill 是否安装或可用，不等于模型本次一定读取或执行。应�
 - [接入自定义 MCP](../advanced-setup/configure-custom-mcp.md)
 - [导入与管理 Skill](../advanced-setup/configure-skills.md)
 - [创建与使用自定义 Specialist](../advanced-setup/configure-specialists.md)
+
+`assessment-screener` → `assessment-screening` 是有意保留的角色名／方法包映射。稳定专家 ID `builtin-assessment-screener` 不改名；`pnpm skills:check` 校验这条例外及其他内置映射。

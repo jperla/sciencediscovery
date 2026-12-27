@@ -26,6 +26,7 @@ import type { AgentTool } from "@sciencediscovery/tools";
 import { Type } from "typebox";
 
 import {
+  appendReviewFeedbackToLastUser,
   configuredMaxParallelToolCalls,
   createNativeAgent,
   setModelTurnStreamerForTest,
@@ -248,6 +249,24 @@ test("main, child and reviewer use the same disabled runtime contributions", asy
       await createNativeAgent({ ...options, contextScope, disabledPlugins: ["plan", "skill", "mcp", "scheduler"] }).execute("fixture");
     }
   } finally { restore(); }
+});
+
+test("native agent gives the model the report language policy from the output locale", async () => {
+  const { calls, streamer } = scriptStreamer([() => textTurn("done")]);
+  const restore = setModelTurnStreamerForTest(streamer);
+  try {
+    await createNativeAgent({
+      ...workspace(),
+      outputLanguage: "zh-CN",
+    } as NativeAgentOptions).execute("Write a brief.");
+    assert.equal(calls.length, 1);
+    const prompt = calls[0]!.systemPrompt;
+    assert.match(prompt, /Output language policy:/);
+    assert.match(prompt, /Simplified Chinese \(zh-CN\), the interface language for this run/);
+    assert.match(prompt, /state the output language and its basis/);
+  } finally {
+    restore();
+  }
 });
 
 test("a native Specialist sends the platform base and its role to the model", async () => {
@@ -565,6 +584,40 @@ test("shadow context mode runs native assembly but sends byte-compatible legacy 
   }
 });
 
+test("shadow context rejection still delivers live review feedback on the legacy request", async () => {
+  const feedback = "Audit audit-task-1: Reviewer findings stay on the wire.";
+  const delivered: string[] = [];
+  let contributed = 0;
+  const { calls, streamer } = scriptStreamer([() => textTurn("done")]);
+  const restore = setModelTurnStreamerForTest(streamer);
+  try {
+    const agent = createNativeAgent({
+      ...workspace(),
+      contextAssemblyMode: "shadow",
+      contextContributorFactories: [{
+        id: "shadow.reject",
+        create: ({ scope }) => ({
+          id: "shadow.reject",
+          scopes: [scope],
+          async contribute() {
+            contributed += 1;
+            throw new Error("dynamic assembly failed");
+          },
+        }),
+      }],
+      takeReviewFeedback: () => feedback,
+      reviewFeedbackDelivered: (value) => { delivered.push(value); },
+    } as NativeAgentOptions);
+    await agent.execute("inspect");
+    assert.equal(contributed, 1, "dynamic assembly must have been attempted");
+    assert.equal(calls.length, 1, "the shadow fallback sends exactly one legacy request");
+    assert.ok(JSON.stringify(calls[0]!.history).includes(feedback));
+    assert.deepEqual(delivered, [feedback]);
+  } finally {
+    restore();
+  }
+});
+
 test("dynamic context keeps one Skill body and adds a durable lower-authority reference", async () => {
   const { calls, streamer } = scriptStreamer([
     () => toolTurn("read_skill", { skillId: "literature-review" }),
@@ -655,7 +708,8 @@ test("dynamic capability assembly follows deferred tool promotion on the next tu
     await agent.execute("find literature");
     assert.equal(calls[0]!.tools.some((tool) => tool.name === "mcp__biomed__search"), false);
     assert.equal(calls[1]!.tools.some((tool) => tool.name === "mcp__biomed__search"), true);
-    assert.match(calls[1]!.systemPrompt, /mcp__biomed__search/u);
+    assert.match(calls[0]!.systemPrompt, /<available-deferred-tools>[\s\S]*mcp__biomed__search/u);
+    assert.doesNotMatch(calls[1]!.systemPrompt, /mcp__biomed__search/u);
   } finally {
     restore();
   }
@@ -892,6 +946,19 @@ test("beginExternalWait pauses both deadlines until released", async () => {
   }
 });
 
+test("beginExternalWait reports the idle deadline as paused until its last hold releases", () => {
+  const changes: boolean[] = [];
+  const agent = createNativeAgent({
+    ...workspace(), onIdleDeadlinePaused: (paused: boolean) => { changes.push(paused); },
+  } as NativeAgentOptions);
+  const first = agent.beginExternalWait();
+  const second = agent.beginExternalWait();
+  first();
+  assert.deepEqual(changes, [true]);
+  second();
+  assert.deepEqual(changes, [true, false]);
+});
+
 test("gateway progress cannot re-arm idle while an external wait is active", async () => {
   let finish!: () => void;
   let markProgress!: () => void;
@@ -1090,6 +1157,42 @@ test("history over the trigger compacts into a summary checkpoint", async () => 
     restore();
   }
 });
+
+for (const contextAssemblyMode of ["dynamic", "legacy"] as const) {
+  test(`idle watchdog aborts a stalled compaction stream (${contextAssemblyMode})`, async () => {
+    const longHistory: AgentHistoryMessage[] = [];
+    for (let index = 0; index < 60; index += 1) {
+      longHistory.push({ role: index % 2 ? "assistant" : "user", content: `message ${index}` });
+    }
+    let compactionStarted!: () => void;
+    const started = new Promise<void>((resolve) => { compactionStarted = resolve; });
+    const streamer: ModelTurnStreamer = (_endpoint, _prompt, _history, tools, _policy, signal) => {
+      // The compactor's summary request binds no tools; the main loop's does.
+      if (tools.length > 0) return Promise.reject(new Error("compaction did not start: a tool-bound model call was issued"));
+      compactionStarted();
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    };
+    const restore = setModelTurnStreamerForTest(streamer);
+    try {
+      const agent = createNativeAgent({
+        ...workspace(),
+        contextAssemblyMode,
+        gatewayHistory: longHistory,
+        // The hard deadline must outlive the idle one: if the idle watchdog is
+        // suspended across compaction, this fires and the error says timeout.
+        runIdleTimeoutMs: 120,
+        runTimeoutMs: 600,
+      } as NativeAgentOptions);
+      const outcome = agent.execute("continue");
+      await started;
+      await assert.rejects(() => outcome, /Agent run stalled: no gateway progress/);
+    } finally {
+      restore();
+    }
+  });
+}
 
 test("remote tool results are neutralized before reaching history or the UI", async () => {
   // A fetched page forges a framework authority block and an input boundary.
@@ -1410,4 +1513,90 @@ test("native Agent exposes network consent and returns its blocked decision with
   ]).streamer);
   try { await createNativeAgent(options).execute("Ask for network consent before retrieval."); assert.equal(requests, 1); }
   finally { restore(); }
+});
+
+
+test("idle watchdog pauses while a state provider captures context", { timeout: 10_000 }, async () => {
+  let captures = 0;
+  const restore = setModelTurnStreamerForTest(scriptStreamer([() => textTurn("Done.")]).streamer);
+  try {
+    await createNativeAgent({
+      ...workspace(),
+      runIdleTimeoutMs: 100,
+      runTimeoutMs: 0,
+      stateProviders: [{
+        id: "slow-state",
+        capture: async (signal) => {
+          captures += 1;
+          await delay(300, signal);
+          return { id: "slow-state", schemaVersion: 1, revision: "slow-1", value: { ready: true }, fidelity: "captured" };
+        },
+      }],
+    }).execute("Wait for state capture.");
+    assert.ok(captures >= 1, "the slow provider must run during context assembly");
+  } finally { restore(); }
+});
+
+test("idle watchdog pauses while the turn state commit records its event", { timeout: 30_000 }, async () => {
+  let committed = 0;
+  const base = workspace();
+  const dataDir = mkdtempSync(join(tmpdir(), "native-agent-versioning-"));
+  const restore = setModelTurnStreamerForTest(scriptStreamer([() => textTurn("Done.")]).streamer);
+  try {
+    await createNativeAgent({
+      ...base,
+      config: { ...base.config, dataDir },
+      versioning: {
+        agentId: "main",
+        trajectoryId: "trajectory",
+        requestExecutionId: "execution",
+        recordEvent: async (event) => {
+          if (event.type === "agent.record" && event.name === "state.committed") {
+            committed += 1;
+            await delay(300);
+          }
+        },
+      },
+      runIdleTimeoutMs: 100,
+      runTimeoutMs: 0,
+    }).execute("Commit a state event.");
+    assert.equal(committed, 1, "the slow state.committed record must run");
+  } finally { restore(); }
+});
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error("aborted")); return; }
+    const abort = () => { clearTimeout(timer); reject(signal?.reason ?? new Error("aborted")); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+test("native model input observations describe the actual client input", async () => {
+  const { calls, streamer } = scriptStreamer([() => textTurn("Done.")]);
+  const restore = setModelTurnStreamerForTest(streamer);
+  try {
+    const agent = createNativeAgent(workspace());
+    const events: AgentEvent[] = [];
+    agent.subscribe(event => events.push(event));
+    await agent.execute("Reply briefly.");
+    const metrics = events.flatMap(event => event.type === "model_input" ? [event.metrics] : []);
+    assert.equal(metrics.length, calls.length);
+    assert.equal(metrics[0]?.toolsSchemaBytes, Buffer.byteLength(JSON.stringify(calls[0]?.tools), "utf8"));
+    assert.equal(metrics[0]?.systemPromptBytes, Buffer.byteLength(calls[0]?.systemPrompt ?? "", "utf8"));
+    assert.equal(metrics[0]?.selectedSkillCount, 0);
+  } finally { restore(); }
+});
+
+test("review feedback appends a text part without flattening image parts", () => {
+  const image = { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } };
+  const feedback = "Audit audit-task-1: Reviewer findings stay on the wire.";
+  const history: AgentHistoryMessage[] = [
+    { role: "user", content: "First turn" },
+    { role: "user", content: [image] },
+  ];
+  const next = appendReviewFeedbackToLastUser(history, feedback);
+  assert.deepEqual(next[1]!.content, [image, { type: "text", text: feedback }]);
+  assert.deepEqual(history[1]!.content, [image], "the input history is not mutated");
 });

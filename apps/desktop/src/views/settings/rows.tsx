@@ -20,11 +20,14 @@ import { TEXT } from "../../text.js";
 /** A titled block inside one settings page. Every page is a stack of these.
  *  The heading is the whole introduction: a sentence under it described the
  *  section to someone already looking at it, and every page opened with one. */
-export function Group({ children, heading, actions }: {
+export function Group({ children, heading, actions, className }: {
   children: ReactNode; heading?: string; actions?: ReactNode;
+  /** Extra classes for the section; `is-row-panel` opts it into the shared
+   *  one-panel-per-group style (issue #2401). */
+  className?: string;
 }) {
   return (
-    <section className="settings-section">
+    <section className={`settings-section${className ? ` ${className}` : ""}`}>
       {actions ? <div className="settings-list-heading">
         {heading ? <h3>{heading}</h3> : null}
         <div className="row-inline-control">{actions}</div>
@@ -47,6 +50,7 @@ export function Group({ children, heading, actions }: {
  * must never decide how wide the control is.
  */
 export function Row({
+  after,
   children,
   hint,
   hintVisible,
@@ -54,6 +58,11 @@ export function Row({
   title,
   tone,
 }: {
+  /** Something that belongs to the label itself and reads on from it — a value
+   *  the row is about, printed right after the title in the same muted colour
+   *  as a hint. Only the row whose label *is* a named value has one (设置 › 关于
+   *  › 当前版本 v0.4.1); every other row has no reason to. */
+  after?: ReactNode;
   children: ReactNode;
   hint?: string;
   /** Keeps the explanation visible instead of behind the "!" affordance.
@@ -74,6 +83,7 @@ export function Row({
       <div className="row-title">
         <div>
           <strong>{title}</strong>
+          {after === undefined ? null : <span className="row-after">{after}</span>}
           {hint === undefined ? null : hintVisible === true || tone === "status"
             ? <small>{hint}</small>
             : <HintAffordance hint={hint} title={title} />}
@@ -347,7 +357,7 @@ export function Select({
   disabled?: boolean;
   label: string;
   onChange: (next: string) => void;
-  options: { label: string; value: string }[];
+  options: { disabled?: boolean; label: string; value: string }[];
   value: string;
 }) {
   return (
@@ -359,7 +369,7 @@ export function Select({
       value={value}
     >
       {options.map((option) => (
-        <option key={option.value} value={option.value}>
+        <option disabled={option.disabled} key={option.value} value={option.value}>
           {option.label}
         </option>
       ))}

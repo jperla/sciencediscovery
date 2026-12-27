@@ -4,12 +4,13 @@
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 const { test, describe, before, after } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import type { Server, ServerResponse } from "node:http";
 import { resolve } from "node:path";
 
 import type { ServerConfig } from "./bootstrap/config.js";
-import { createApiServer, specialistErrorStatus } from "./http/index.js";
+import { closeApiServer, createApiServer, specialistErrorStatus } from "./http/index.js";
+import { cleanupTempDir } from "./testing/temp-dir.js";
 
 type Reply = { status: number; body: { error?: string } & Record<string, unknown> };
 
@@ -37,8 +38,8 @@ describe("the Specialist routes answer a rejected input as a client error", () =
     server = createApiServer(config);
     await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
     cleanups.push(async () => {
-      await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
-      await rm(root, { force: true, recursive: true });
+      await closeApiServer(server);
+      await cleanupTempDir(root, { label: "specialists-http dataDir" });
     });
     const address = server.address();
     if (address === null || typeof address === "string") {
@@ -80,6 +81,15 @@ describe("the Specialist routes answer a rejected input as a client error", () =
     const response = await request("PUT", "/api/specialists/builtin-assessment-screener", { name: "assessment-screener renamed" });
     assert.equal(response.status, 400);
     assert.equal(response.body.error, "Built-in specialists are read-only; only their enabled flag can be toggled");
+  });
+
+  test("changing the Reviewer feedback policy is a 400 that says it is read-only", async () => {
+    const response = await request("PUT", "/api/reviewer-specialist/settings", { enabled: true, feedbackPolicy: "repair" });
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, "Reviewer Specialist feedback policy is read-only; completed reviews always use record and the field cannot be changed");
+    const current = await request("GET", "/api/reviewer-specialist/settings");
+    assert.equal(current.status, 200);
+    assert.deepEqual(current.body, { enabled: true, feedbackPolicy: "record" });
   });
 
   test("toggling a built-in Specialist's enabled flag still answers 200 and flips it", async () => {
@@ -373,6 +383,8 @@ test("every rejection the Specialist store raises is still a client error", () =
     "Specialist description must be 1-500 characters",
     "Specialist instructions must be 1-20000 characters",
     "Specialist prompt examples must contain at most 10 nonempty strings of 1-1000 characters",
+    "Specialist allowedTools must contain at most 128 exact tool names",
+    "Specialist allowedTools requires native runtime",
     "Specialist name already exists",
     "Specialist skills are unavailable: nope",
     "Specialist connectors are unavailable: nope",

@@ -39,9 +39,9 @@ JiuwenSwarm checks recovered-call approval at bridge dispatch using the concrete
 
 ### 3.2 Model visibility (native loop)
 
-Deferred-tool registration lives in `packages/tools/src/deferred-tools.ts` and `registry.ts`; see [Agent backend](agent-backend.md) §6. In the native loop, a catalog adds synthetic `tool_search` and a name-only `<available-deferred-tools>` prompt section. Unpromoted schemas stay out of the model's tool table; direct calls to them return a retryable search-first error. Promotions are run-scoped, and keyword `prefer` routing can promote the three highest-priority matches before the first model call.
+Deferred-tool registration lives in `packages/tools/src/deferred-tools.ts` and `registry.ts`; see [Agent backend](agent-backend.md) §6. In the native loop, a catalog adds synthetic `tool_search` and a name-only `<available-deferred-tools>` prompt section (kept names-only to avoid growing fixed system-prompt bytes). Unpromoted schemas stay out of the model's tool table; direct calls to them return a retryable search-first error. Promotions are run-scoped, and keyword `prefer` routing can promote the three highest-priority matches before the first model call.
 
-JiuwenSwarm fixes its tool list when a run starts, so `jiuwenswarm-agent.ts` promotes every deferred tool before handing the table to Swarm. It keeps `tool_search` available, but MCP schemas are already in the model's table rather than being revealed later. In either executor, catalog availability and Session enablement still gate which MCP tools exist.
+JiuwenSwarm keeps SDK `progressive_tool_enabled: false` and filters model-bound tools through `registry.visibleSpecs()` inside its model gateway, so deferred schemas stay hidden until promoted by `tool_search` or routing hints. Hyperbot owns its own native `tool_search` and receives the full permitted catalog with `discover: true` on deferred tools; mounted MCP connectors stay first-turn visible there because mounting already expressed the choice. In every executor, catalog availability and Session enablement still gate which MCP tools exist.
 
 ## 4. Initial sources
 
@@ -51,9 +51,10 @@ Literature: PubMed, arXiv, Europe PMC, bioRxiv, medRxiv. Databases: UniProt, PDB
 
 `llm-wiki` reads an LLM Wiki knowledge base of any domain through the bundled stdio MCP bridge.
 Its source kind is `knowledge-base`, with no preset discipline, page categories, or domain labels; the service must conform to the HTTP interface below.
-Enablement has two layers: `mcpServers.llm-wiki.enabled` in `extensions_config.json` (default `true`, like other built-in MCPs) only controls whether the bridge process is spawned — set it to `false` to avoid spawning it at all; the session data-source switch is off by default (`enabledByDefault: false`), and the Agent can call the tools only after **LLM Wiki** is enabled in the session.
-Set `SCIENCE_AGENT_LLM_WIKI_URL` in the API process environment (default `http://127.0.0.1:8100`, origin only, without `/api/v1`); if the service requires Bearer authentication, also set `SCIENCE_AGENT_LLM_WIKI_TOKEN`.
+Enablement has two layers: `mcpServers.llm-wiki.enabled` in `extensions_config.json` (default `true`, like other built-in MCPs) allows the bridge process to start. The session data-source switch is off by default (`enabledByDefault: false`), and the Agent can call the tools only after **LLM Wiki** is enabled in the session.
+LLM Wiki needs an LLM Wiki HTTP service running on this machine: with no origin configured the probe targets `http://127.0.0.1:8100`; while that service is not running the source shows "Waiting for local service" and its tools are unavailable, and it becomes connected automatically once the service answers. The current Desktop client exposes no LLM Wiki URL/token editor. Set `SCIENCE_AGENT_LLM_WIKI_URL` (the HTTP origin, for example `http://127.0.0.1:8100`, without `/api/v1`) and optional `SCIENCE_AGENT_LLM_WIKI_TOKEN` in the API environment, or write the same settings through authenticated `PUT /api/mcp/llm-wiki/settings` with `{"url": "...", "token": "..."}` (`GET` returns `{url, hasToken}`; saving does not test the search endpoint). Values saved through the API take precedence over the environment; setting `url` to `""` removes that override and restores the deployment values.
 The URL variable is used by both Node citation generation and Python HTTP requests, so keep the `$SCIENCE_AGENT_LLM_WIKI_URL` mapping in the config file. The service address must be reachable from the machine hosting the API/bridge process; `127.0.0.1` inside a container points at the container itself.
+Docker Compose forwards both variables. The Wiki origin must be reachable from inside the container.
 
 Three read-only tools:
 

@@ -32,7 +32,15 @@ import type {
   ModelProvider,
   ModelProviderPreset,
   RuntimeSettingsOverrides,
+  Session as SchemaSession,
 } from "@sciencediscovery/schema";
+
+import type { SessionBackgroundSummary } from "./background-tasks.js";
+
+/** The schema's Session plus the per-session background summary the session
+ *  list route adds to each row, so the sidebar can draw every session's
+ *  background state without one request per row. */
+export type Session = SchemaSession & { background?: SessionBackgroundSummary };
 
 export type {
   CreateEnvironmentRequest,
@@ -40,6 +48,7 @@ export type {
   Environment,
   EnvironmentInstallStatus,
   EnvironmentPackageManager,
+  ExternalEnvironmentValidationResult,
   InstallEnvironmentRequest,
   ResolvedProxy,
   ScientificEnvironmentSetup,
@@ -58,6 +67,7 @@ export type {
   ArtifactReviewRun,
   ArtifactVersionProvenance,
   ChatMessage,
+  ClientTurnOrigin,
   ComposerReference,
   ComposerReferenceKind,
   ConnectorManifest,
@@ -86,7 +96,10 @@ export type {
   GitSkillImportJobItem,
   GitSkillImportJobStatus,
   GitSkillRepositoryInspection,
+  GithubAccessSettings,
   StartGitSkillImportJobRequest,
+  UpdateGithubAccessSettingsRequest,
+  UpdateGithubAccessSettingsResult,
   IdeaTreeSettingsDetails,
   ImportSkillFromGitRequest,
   InspectGitSkillRepositoryRequest,
@@ -108,7 +121,9 @@ export type {
   MemoryGraphSettingsDetails,
   MemoryGraphTraceResult,
   MemorySubgraph,
+  ModelConnectivityTestRecord,
   ModelConnectivityTestResult,
+  ModelInputMetrics,
   ModelProfile,
   ModelProvider,
   ModelProviderPreset,
@@ -128,6 +143,7 @@ export type {
   PermissionGrant,
   PermissionGrantScope,
   PermissionRequest,
+  PlanSnapshot,
   ProviderModelEntry,
   PaidSearchProvider,
   ProviderModelList,
@@ -168,7 +184,7 @@ export type {
   ScientificArtifactKind,
   ScientificArtifactVersion,
   SendMessageRequest,
-  Session,
+  SessionActiveRun,
   SessionReviewerSpecialistSettings,
   SessionArtifactOutput,
   SessionDetail,
@@ -176,6 +192,7 @@ export type {
   SessionFileDiff,
   SessionListState,
   SessionRun,
+  SessionEnvironmentSelection,
   SessionRunBlockedReason,
   SessionRunEndedOn,
   SessionRunEvent,

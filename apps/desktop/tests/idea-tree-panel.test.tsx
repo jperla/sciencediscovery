@@ -7,11 +7,12 @@ const { test } = createTest(import.meta.url, {
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import React from "react";
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 
 import { ApiRequestError, type ApiClient } from "../src/api/client.js";
-import type { IdeaResearchView } from "@sciencediscovery/schema";
+import type { IdeaResearchView, IdeaTreeNode } from "@sciencediscovery/schema";
 import { IdeaResearchPanel } from "../src/views/idea/IdeaResearchPanel.js";
+import { IdeaTreeView } from "../src/views/idea/IdeaTree.js";
 import { TEXT } from "../src/text.js";
 
 const t = TEXT.ideaTree;
@@ -98,19 +99,23 @@ test("the progress line localizes every engine phase and assessor id, never the 
   }
 });
 
-test("the panel header shows the whole objective the transcript card shortened", async () => {
+function openOverviewTab(panel: ReactTestRenderer) {
+  const tab = panel.root.findAll((node) => node.type === "button" && node.props.role === "tab" && renderedText(node).includes(t.tabs.overview))[0]!;
+  return act(async () => { tab.props.onClick(); });
+}
+
+test("the overview tab shows the whole objective the transcript card shortened, without repeating it on the tree tab", async () => {
   const objective = "评估不同预处理工艺对水处理膜通量衰减的影响并给出最优参数组合与运行条件";
   const api = fakeClient({ objective });
   let panel!: ReactTestRenderer;
   await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, sessionId: "s1", researchId: "research-1" })); });
   await act(async () => { await flush(); });
-  // The description is a paragraph now, not the bold heading it used to be; the
-  // point of this case is unchanged: the panel shows the text in full, not the
-  // shortened title the transcript card folds it into.
-  const blocks = panel.root.findAll((node) =>
-    typeof node.type === "string"
-    && String(node.props?.className ?? "").split(" ").includes("idea-panel-objective"));
-  assert.equal(blocks.length, 1, "one description block");
+  // On the default tree tab, the objective paragraph is not duplicated above the tree.
+  assert.equal(objectiveParagraphs(panel).length, 0, "no duplicate objective strip on the tree tab");
+  // Switching to 任务概述 shows the full objective paragraph.
+  await openOverviewTab(panel);
+  const blocks = objectiveParagraphs(panel);
+  assert.equal(blocks.length, 1, "one description block on the overview tab");
   assert.equal(String(blocks[0]!.props.children), objective);
   panel.unmount();
 });
@@ -272,6 +277,91 @@ test("a user pause still offers 继续", async () => {
   const text = JSON.stringify(panel.toJSON());
   assert.match(text, /已暂停/);
   assert.ok(panel.root.findAll((node) => node.type === "button" && JSON.stringify(node.props.children).includes(t.resume)).length > 0, "a paused research is still resumable");
+  panel.unmount();
+});
+
+test("a spent round budget hides 继续 and keeps the ideate failure localized", async () => {
+  const failure = "ideate: invalid model result after one correction: empty or truncated model output; stage cannot continue";
+  for (const status of ["paused", "interrupted"]) {
+    const api = fakeClient({ status, researchPatch: { round: 3, reason: failure } });
+    const panel = await renderPanel(api);
+    assert.equal(
+      panel.root.findAll((node) => node.type === "button" && JSON.stringify(node.props.children).includes(t.resume)).length,
+      0,
+      `${status} at round 3/3 has no action the engine would refuse`,
+    );
+    const summaries = panel.root.findAll((node) => node.type === "p" && node.props.className === "idea-panel-reason");
+    assert.equal(summaries.length, 2, `${status} shows both the budget and the stage explanation`);
+    assert.ok(JSON.stringify(summaries[0]!.children).includes(t.roundBudgetSpent(3, 3)), `${status} explains the spent round budget`);
+    assert.match(JSON.stringify(summaries[1]!.children), /构想阶段没有产出可用假设/, `${status} localizes the preserved ideate reason`);
+    const details = panel.root.findAll((node) => node.type === "p" && node.props.className === "idea-panel-reason-detail");
+    assert.equal(details.length, 1, `${status} keeps the engine sentence as secondary detail`);
+    assert.equal(JSON.stringify(details[0]!.children), JSON.stringify([failure]));
+    panel.unmount();
+  }
+});
+
+test("a known reason other than the engine refusal stays localized at the boundary", async () => {
+  const api = fakeClient({ status: "paused", researchPatch: { round: 3, reason: "Paused by user" } });
+  const panel = await renderPanel(api);
+  const summaries = panel.root.findAll((node) => node.type === "p" && node.props.className === "idea-panel-reason");
+  assert.equal(
+    panel.root.findAll((node) => node.type === "button" && JSON.stringify(node.props.children).includes(t.resume)).length,
+    0,
+    "the spent boundary still hides 继续",
+  );
+  assert.ok(JSON.stringify(summaries[0]!.children).includes(t.roundBudgetSpent(3, 3)), "the budget is explained");
+  assert.match(JSON.stringify(summaries[1]!.children), /用户已暂停/, "the preserved pause reason is localized, not dropped");
+  panel.unmount();
+});
+
+test("a spent boundary does not print an unrecognized engine reason", async () => {
+  const refusal = "Research has spent its round budget (3 of 3 rounds) with no pending batch; start a new research";
+  const api = fakeClient({ status: "interrupted", researchPatch: { round: 3, reason: refusal } });
+  const panel = await renderPanel(api);
+  const text = JSON.stringify(panel.toJSON());
+  assert.ok(text.includes(t.roundBudgetSpent(3, 3)), "the boundary still explains the budget");
+  assert.equal(text.includes(refusal), false, "the engine's English refusal is not echoed at the boundary");
+  panel.unmount();
+});
+
+test("a spent-round refusal from the API is localized on the error bar", async () => {
+  const refusal = "Research has spent its round budget (3 of 3 rounds) with no pending batch; start a new research";
+  const api = recordingClient({
+    control: () => new ApiRequestError(refusal, 409, "IDEA_RESEARCH_ROUND_BUDGET_SPENT", { maxRounds: 3, round: 3 }),
+    readView: () => view("interrupted", "提升膜通量", { round: 2, reason: null }),
+  });
+  const panel = await renderPanel(api);
+  await act(async () => { buttonWith(panel, t.resume).props.onClick(); });
+  await act(async () => { await flush(); });
+
+  const text = JSON.stringify(panel.toJSON());
+  assert.ok(text.includes(t.roundBudgetSpent(3, 3)), "the backstop refusal uses the same localized copy");
+  assert.equal(text.includes(refusal), false, "the raw English refusal is not shown");
+  panel.unmount();
+});
+
+test("a research with rounds left or a pending batch still offers 继续", async () => {
+  for (const patch of [{ round: 2, batch: [] }, { round: 3, batch: ["node-1"] }] as const) {
+    const api = fakeClient({ status: "interrupted", researchPatch: { ...patch } });
+    const panel = await renderPanel(api);
+    assert.ok(buttonWith(panel, t.resume), `${patch.round} rounds and ${patch.batch.length} pending still has work to resume`);
+    panel.unmount();
+  }
+});
+
+test("an ideate failure is summarized in Chinese and keeps the engine sentence as detail", async () => {
+  const failure = "ideate: invalid model result after one correction: empty or truncated model output; stage cannot continue";
+  const api = fakeClient({ status: "interrupted", researchPatch: { round: 2, reason: failure } });
+  const panel = await renderPanel(api);
+  const summaries = panel.root.findAll((node) => node.type === "p" && node.props.className === "idea-panel-reason");
+  assert.equal(summaries.length, 1);
+  const summary = JSON.stringify(summaries[0]!.children);
+  assert.match(summary, /构想阶段没有产出可用假设/, "the interrupted card leads with localized copy");
+  assert.equal(summary.includes(failure), false, "the raw English sentence is not the primary explanation");
+  const details = panel.root.findAll((node) => node.type === "p" && node.props.className === "idea-panel-reason-detail");
+  assert.equal(details.length, 1, "the engine's sentence stays available as secondary detail");
+  assert.equal(JSON.stringify(details[0]!.children), JSON.stringify([failure]));
   panel.unmount();
 });
 
@@ -511,6 +601,7 @@ test("the objective reads as body text and keeps the lines its author wrote", as
   let panel!: ReactTestRenderer;
   await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, sessionId: "s1", researchId: "research-1" })); });
   await act(async () => { await flush(); });
+  await openOverviewTab(panel);
 
   const blocks = objectiveParagraphs(panel);
   assert.equal(blocks.length, 1, "the description is drawn as a paragraph, not a heading");
@@ -556,6 +647,7 @@ async function mountPanel(objective: string, box: { createNodeMock: (element: { 
     );
   });
   await act(async () => { await flush(); });
+  await openOverviewTab(panel);
   return panel;
 }
 
@@ -680,17 +772,24 @@ test("the panel goes full screen and comes back, staying mounted", async () => {
 
   const section = () => panel.root.findAll((node) => typeof node.type === "string" && String(node.props?.className ?? "").startsWith("idea-panel"))[0]!;
   const control = () => panel.root.findAll((node) => node.type === "button" && node.props["aria-pressed"] !== undefined)[0]!;
+  const treeFitMode = () => {
+    const tree = panel.root.findAll((node) => node.type === IdeaTreeView)[0]!;
+    return tree.props.fitMode;
+  };
 
   assert.equal(control().props["aria-pressed"], false, "it starts in the column");
   assert.equal(String(section().props.className).includes("is-fullscreen"), false);
+  assert.equal(treeFitMode(), "width", "the column fits by width only");
 
   await act(async () => { control().props.onClick(); });
   assert.equal(control().props["aria-pressed"], true, "the control reports the mode");
   assert.match(String(section().props.className), /is-fullscreen/u, "and the column takes the mode");
+  assert.equal(treeFitMode(), "contain", "full screen also fits to the height");
 
   await act(async () => { control().props.onClick(); });
   assert.equal(control().props["aria-pressed"], false, "and it steps back out");
   assert.equal(String(section().props.className).includes("is-fullscreen"), false);
+  assert.equal(treeFitMode(), "width", "leaving full screen returns to width-only fitting");
   panel.unmount();
 });
 
@@ -782,4 +881,644 @@ test("the full-screen sheet lets the drawing take the height the column gained",
   assert.match(ruleBody(".idea-task-fullscreen"), /color:\s*var\(--text-secondary\)/u, "the label takes the muted token");
   const tokens = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "utf8");
   assert.match(tokens, /--text-secondary:\s*#4d4d4d/u, "which is the same colour Evolve's button uses");
+});
+
+/** Two nodes so the detail can move between them. */
+function treeNode(patch: Partial<IdeaTreeNode> & { id: string }): IdeaTreeNode {
+  return {
+    activeExecutionId: null, artifactRefs: [], attemptCount: 0, childrenIds: [], completedResultHandle: null,
+    createdAt: "2026-11-18T00:00:00Z", depth: 0, hypothesis: "假设", id: patch.id, insight: null,
+    lastExecutionId: null, parentId: null, priority: 0, pruneReason: null, result: null, score: null,
+    searchStatus: "active", status: "pending", updatedAt: "2026-11-18T00:00:00Z", ...patch,
+  };
+}
+
+/** The panel's own read, answered with the given tree; a paused research never
+ *  opens a stream, so an empty one is never read. */
+function treeClient(
+  nodes: IdeaTreeNode[],
+  researchPatch: Partial<IdeaResearchView["research"]> = {},
+): ApiClient {
+  const base = view("paused", "提升膜通量", researchPatch);
+  return {
+    fetchStream: async () => new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }),
+    request: async () => ({ ...base, graph: { ...base.graph, nodes } }),
+  } as unknown as ApiClient;
+}
+
+/** A paused research with recorded calls and an optional held control response. */
+function nodeClient(
+  nodes: IdeaTreeNode[],
+  hold?: (operation: string) => Promise<void> | undefined,
+): ApiClient & { calls: Array<{ operation?: string }> } {
+  const calls: Array<{ operation?: string }> = [];
+  const base = view("paused");
+  const api = {
+    calls,
+    fetchStream: async () => new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }),
+    request: async (_path: string, init?: { method?: string; body?: string }) => {
+      const body = init?.body ? JSON.parse(init.body) as { operation?: string } : {};
+      calls.push({ operation: body.operation });
+      if (body.operation === "continue" && hold !== undefined) await hold(body.operation);
+      return { ...base, graph: { ...base.graph, nodes } };
+    },
+  };
+  return api as unknown as ApiClient & { calls: typeof calls };
+}
+
+/** The rendered text of a test instance, so a node button is found by its idea. */
+function renderedText(item: ReactTestInstance): string {
+  return item.findAll(() => true)
+    .flatMap((child) => child.children.filter((value): value is string => typeof value === "string"))
+    .join(" ");
+}
+
+async function mountTree(
+  nodes: IdeaTreeNode[],
+  researchPatch: Partial<IdeaResearchView["research"]> = {},
+): Promise<ReactTestRenderer> {
+  let panel!: ReactTestRenderer;
+  await act(async () => {
+    panel = create(React.createElement(IdeaResearchPanel, {
+      client: treeClient(nodes, researchPatch),
+      researchId: "research-1",
+      sessionId: "s1",
+    }));
+  });
+  await act(async () => { await flush(); });
+  return panel;
+}
+
+function nodeButton(panel: ReactTestRenderer, idea: string): ReactTestInstance {
+  return panel.root.findAll((item) => item.type === "button"
+    && String(item.props.className ?? "").includes("idea-tree-node-button")
+    && (renderedText(item).includes(idea) || item.props.title === idea))[0]!;
+}
+
+const detailSections = (panel: ReactTestRenderer): ReactTestInstance[] =>
+  panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-node-detail"));
+
+function metricCell(panel: ReactTestRenderer, label: string): ReactTestInstance | undefined {
+  return panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-metric-cell"))
+    .find((cell) => renderedText(cell).includes(label));
+}
+
+function metricValue(panel: ReactTestRenderer, label: string): string {
+  const cell = metricCell(panel, label);
+  assert.ok(cell, `metric ${label} is rendered`);
+  const value = cell.findAll((item) => String(item.props.className ?? "").includes("idea-metric-value"))[0]!;
+  return value.children
+    .map((child) => (typeof child === "string" || typeof child === "number" ? String(child) : renderedText(child as ReactTestInstance)))
+    .join("");
+}
+
+function panelTab(panel: ReactTestRenderer, label: string): ReactTestInstance {
+  return panel.root.findAll((item) => item.type === "button"
+    && item.props.role === "tab"
+    && renderedText(item).includes(label))[0]!;
+}
+
+function drawerButton(panel: ReactTestRenderer, selector: string): ReactTestInstance {
+  return panel.root.findAll((item) => item.type === "button"
+    && String(item.props.className ?? "").includes(selector))[0]!;
+}
+
+const branch = (): IdeaTreeNode[] => [
+  treeNode({ childrenIds: ["n2"], hypothesis: "根假设", id: "n1", kind: "direction" }),
+  treeNode({ depth: 1, hypothesis: "子假设", id: "n2", parentId: "n1", kind: "candidate", status: "done", score: 8.5 }),
+];
+
+test("a second press on the selected node closes its detail (#2429)", async () => {
+  const panel = await mountTree(branch());
+  try {
+    assert.equal(detailSections(panel).length, 0, "nothing is open at first");
+    assert.equal(nodeButton(panel, "根假设").props["aria-pressed"], false);
+
+    await act(async () => { nodeButton(panel, "根假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 1, "the first press opens the detail");
+    assert.equal(nodeButton(panel, "根假设").props["aria-pressed"], true, "and the node reads as selected");
+
+    await act(async () => { nodeButton(panel, "根假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 0, "the second press closes it");
+    assert.equal(nodeButton(panel, "根假设").props["aria-pressed"], false, "and the node stops reading as selected");
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("pressing another node moves the detail instead of opening a second one (#2429)", async () => {
+  const panel = await mountTree(branch());
+  try {
+    await act(async () => { nodeButton(panel, "根假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 1);
+    assert.match(renderedText(detailSections(panel)[0]!), /根假设/u);
+
+    await act(async () => { nodeButton(panel, "子假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 1, "one detail at a time");
+    assert.match(renderedText(detailSections(panel)[0]!), /子假设/u);
+    assert.equal(nodeButton(panel, "根假设").props["aria-pressed"], false, "the old node is no longer selected");
+    assert.equal(nodeButton(panel, "子假设").props["aria-pressed"], true);
+
+    await act(async () => { nodeButton(panel, "子假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 0, "and the same toggle closes the moved detail");
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("the node drawer stays below the panel header and above footer controls so both remain clickable", async () => {
+  const panel = await mountTree(branch());
+  try {
+    await act(async () => { nodeButton(panel, "根假设").props.onClick(); });
+    const section = panel.root.findAll((item) => typeof item.type === "string"
+      && String(item.props.className ?? "").includes("idea-panel"))[0]!;
+    const overlay = panel.root.findAll((item) => String(item.props.className ?? "") === "idea-drawer-overlay")[0]!;
+    const actions = panel.root.findAll((item) => String(item.props.className ?? "") === "idea-panel-actions")[0]!;
+    assert.match(String(section.props.className), /has-footer-actions/u, "resumable research marks footer actions present");
+    assert.equal(actions.findAll((item) => item === overlay).length, 0, "the footer is not inside the drawer subtree");
+
+    const drawer = ruleBody(".idea-drawer-overlay");
+    assert.match(drawer, /position:\s*fixed/u, "the drawer spans the viewport height across the panel content");
+    assert.match(drawer, /top:\s*calc\(var\(--d-head,\s*68px\)\s*\+\s*58px\)/u, "when docked, the drawer starts below the workspace and panel headers");
+    assert.match(drawer, /bottom:\s*0/u, "the drawer reaches the bottom when no footer actions are rendered");
+
+    const fullscreenDrawer = ruleBody(".idea-panel.is-fullscreen .idea-drawer-overlay");
+    assert.match(fullscreenDrawer, /top:\s*52px/u, "in fullscreen mode, the drawer starts directly below the 52px panel header");
+
+    const headerCss = ruleBody(".idea-panel-header");
+    assert.match(headerCss, /z-index:\s*396/u, "header controls (全屏 / 关闭) sit above the drawer z-index");
+
+    const withFooter = ruleBody(".idea-panel.has-footer-actions .idea-drawer-overlay");
+    assert.match(withFooter, /bottom:\s*\d+px/u, "when footer buttons exist, the drawer stops above them");
+    const footerCss = ruleBody(".idea-panel-actions");
+    assert.match(footerCss, /z-index:\s*396/u, "footer controls sit above the drawer z-index");
+  } finally {
+    panel.unmount();
+  }
+
+  // Completed research has no footer controls, so the drawer extends all the way to bottom: 0.
+  const completed = await mountTree(branch(), { status: "completed" });
+  try {
+    const section = completed.root.findAll((item) => typeof item.type === "string"
+      && String(item.props.className ?? "").includes("idea-panel"))[0]!;
+    assert.doesNotMatch(String(section.props.className), /has-footer-actions/u, "completed research lets the drawer span down to the bottom edge");
+  } finally {
+    completed.unmount();
+  }
+});
+
+test("an interrupted candidate still marked running is shown as failed with its activity/research reason", async () => {
+  const nodes = [
+    treeNode({ childrenIds: ["c1"], hypothesis: "根方向", id: "d1", kind: "direction", status: "done" }),
+    treeNode({ depth: 1, hypothesis: "模型报错候选", id: "c1", kind: "candidate", parentId: "d1", status: "running", pruneReason: null }),
+  ];
+  const panel = await mountTree(nodes, {
+    status: "interrupted",
+    currentNodeId: "c1",
+    reason: "research interrupted",
+    activities: [
+      {
+        role: "design",
+        nodeId: "c1",
+        round: 1,
+        status: "failed",
+        startedAt: "2026-12-17T08:00:00Z",
+        finishedAt: "2026-12-17T08:00:05Z",
+        error: "Rate limit exceeded (429)",
+      },
+    ],
+  });
+  try {
+    const card = nodeButton(panel, "模型报错候选");
+    assert.match(String(card.props.className), /is-failed-card/u, "the interrupted running candidate renders as failed");
+    assert.ok(renderedText(card).includes(t.detail.retryTag), "the candidate card shows the retry tag");
+
+    await act(async () => { card.props.onClick(); });
+    const banner = panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-drawer-error-banner"))[0]!;
+    assert.equal(banner.props.role, "alert");
+    assert.ok(
+      renderedText(banner).includes("Rate limit exceeded (429)"),
+      "the drawer error banner surfaces the failed activity error",
+    );
+    assert.ok(
+      renderedText(detailSections(panel)[0]!).includes(t.detail.status.failed),
+      "the drawer status subtitle shows failed rather than running",
+    );
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("a completed research status strip does not repeat 已完成 three times while keeping live phase labels", async () => {
+  const completed = await mountTree(branch(), { status: "completed", phase: "complete", round: 3, tokens: 957655, usageKnown: true });
+  try {
+    const strip = completed.root.findAll((item) => String(item.props.className ?? "").includes("idea-panel-status-strip"))[0]!;
+    assert.equal(strip.props["data-research-status"], "completed", "exposes stable status data attribute");
+    assert.equal(strip.findAll((item) => String(item.props.className ?? "").includes("sr-only")).length, 0, "does not rely on hidden sr-only status text");
+    const pills = strip.findAll((item) => String(item.props.className ?? "").includes("idea-progress-pill"));
+    assert.equal(pills.some((pill) => renderedText(pill).includes(t.status.completed)), false, "no redundant status/phase 已完成 pills");
+    assert.ok(renderedText(strip).includes(t.panelStatus.completed), "keeps the single heading 研究已完成");
+    assert.ok(renderedText(strip).includes(t.round(3)), "keeps round info");
+  } finally {
+    completed.unmount();
+  }
+
+  const running = await mountTree(branch(), { status: "running", phase: "design", round: 1 });
+  try {
+    const strip = running.root.findAll((item) => String(item.props.className ?? "").includes("idea-panel-status-strip"))[0]!;
+    assert.equal(strip.props["data-research-status"], "running");
+    const pills = strip.findAll((item) => String(item.props.className ?? "").includes("idea-progress-pill"));
+    assert.equal(pills.some((pill) => renderedText(pill).includes(t.role.design)), true, "active phase pill stays visible while running");
+    assert.equal(pills.some((pill) => String(pill.props.className ?? "").includes("is-status")), false, "no separate status pill duplicates the heading");
+  } finally {
+    running.unmount();
+  }
+});
+
+test("an interrupted research whose currentNodeId is a done candidate with a failed propagate activity keeps it completed", async () => {
+  const nodes = [
+    treeNode({ childrenIds: ["c-done"], hypothesis: "根方向", id: "d1", kind: "direction", status: "done" }),
+    treeNode({ depth: 1, hypothesis: "已完成高分候选", id: "c-done", kind: "candidate", parentId: "d1", status: "done", score: 8.75 }),
+  ];
+  const panel = await mountTree(nodes, {
+    status: "interrupted",
+    currentNodeId: "c-done",
+    reason: "propagate: model timed out",
+    activities: [
+      {
+        role: "propagate",
+        nodeId: "c-done",
+        round: 1,
+        status: "failed",
+        startedAt: "2026-12-17T08:00:00Z",
+        finishedAt: "2026-12-17T08:00:05Z",
+        error: "propagate failed",
+      },
+    ],
+  });
+  try {
+    const card = nodeButton(panel, "已完成高分候选");
+    assert.doesNotMatch(String(card.props.className), /is-failed-card/u, "done candidate is not mislabeled as failed");
+    assert.match(String(card.props.className), /is-recommended/u, "done high-score candidate keeps its recommended badge");
+    assert.equal(renderedText(card).includes(t.detail.retryTag), false, "done candidate does not show retry tag");
+
+    await act(async () => { card.props.onClick(); });
+    assert.equal(
+      panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-drawer-error-banner")).length,
+      0,
+      "done candidate drawer shows no false failure banner",
+    );
+    assert.ok(
+      renderedText(detailSections(panel)[0]!).includes(t.detail.status.done),
+      "drawer status stays completed",
+    );
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("an interrupted candidate without activity error falls back to research.reason", async () => {
+  const nodes = [
+    treeNode({ hypothesis: "中断候选", id: "c2", kind: "candidate", status: "running", pruneReason: null }),
+  ];
+  const panel = await mountTree(nodes, {
+    status: "interrupted",
+    currentNodeId: "c2",
+    reason: "Model service unavailable",
+    activities: [],
+  });
+  try {
+    await act(async () => { nodeButton(panel, "中断候选").props.onClick(); });
+    const banner = panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-drawer-error-banner"))[0]!;
+    assert.ok(renderedText(banner).includes("Model service unavailable"));
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("the same toggle holds while the panel is full screen (#2429)", async () => {
+  const panel = await mountTree(branch());
+  try {
+    const fullscreenButton = panel.root.findAll((item) => item.type === "button"
+      && item.props["aria-label"] === t.fullscreen)[0]!;
+    await act(async () => { fullscreenButton.props.onClick(); });
+    const section = panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-panel"))[0]!;
+    assert.match(String(section.props.className), /is-fullscreen/u, "the mode is on");
+
+    await act(async () => { nodeButton(panel, "根假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 1, "a press opens the detail in full screen too");
+    await act(async () => { nodeButton(panel, "根假设").props.onClick(); });
+    assert.equal(detailSections(panel).length, 0, "and the second press closes it there");
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("a startup 503 retries automatically and clears the panel notice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reads = 0;
+  const api = {
+    request: async () => {
+      reads += 1;
+      if (reads === 1) throw new ApiRequestError("Evolve is not initialized or unavailable", 503);
+      return view("paused", "提升膜通量");
+    },
+    fetchStream: async () => new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }),
+  } as unknown as ApiClient;
+  let panel!: ReactTestRenderer;
+  try {
+    await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, sessionId: "s1", researchId: "research-1" })); });
+    await act(async () => { await flush(); });
+    assert.match(JSON.stringify(panel.toJSON()), /尚未就绪/);
+    assert.equal(reads, 1);
+
+    await act(async () => { t.mock.timers.tick(1_000); await flush(); });
+    assert.equal(reads, 2, "the panel re-read on its own");
+    const text = JSON.stringify(panel.toJSON());
+    assert.equal(text.includes("尚未就绪"), false, "the notice clears once the read answers");
+    assert.match(text, /提升膜通量/);
+  } finally {
+    panel?.unmount();
+    t.mock.timers.reset();
+  }
+});
+
+test("an Evolve ready transition re-reads a panel that hit the startup 503", async () => {
+  let reads = 0;
+  const api = {
+    request: async () => {
+      reads += 1;
+      if (reads === 1) throw new ApiRequestError("Evolve is not initialized or unavailable", 503);
+      return view("paused", "提升膜通量");
+    },
+    fetchStream: async () => new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }),
+  } as unknown as ApiClient;
+  let panel!: ReactTestRenderer;
+  await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, evolveReady: false, sessionId: "s1", researchId: "research-1" })); });
+  await act(async () => { await flush(); });
+  assert.match(JSON.stringify(panel.toJSON()), /尚未就绪/);
+  assert.equal(reads, 1);
+
+  await act(async () => { panel.update(React.createElement(IdeaResearchPanel, { client: api, evolveReady: true, sessionId: "s1", researchId: "research-1" })); });
+  await act(async () => { await flush(); });
+  assert.equal(reads, 2);
+  const text = JSON.stringify(panel.toJSON());
+  assert.equal(text.includes("尚未就绪"), false);
+  assert.match(text, /提升膜通量/);
+  panel.unmount();
+});
+
+test("a 503 on the live stream retries, re-reads and reconnects", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reads = 0;
+  let streams = 0;
+  const stopped = {
+    ...view("completed"),
+    research: { ...view("running").research, status: "completed", usageKnown: true, tokens: 900 },
+    // The first frame of a stream is the whole tree; later frames are deltas.
+    graph: { ...view("completed").graph, full: true, removed: [] },
+  };
+  const api = {
+    request: async () => {
+      reads += 1;
+      return view("running");
+    },
+    fetchStream: async () => {
+      streams += 1;
+      if (streams === 1) throw new ApiRequestError("Evolve is not initialized or unavailable", 503);
+      return new Response(`data: ${JSON.stringify(stopped)}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+    },
+  } as unknown as ApiClient;
+  let panel!: ReactTestRenderer;
+  try {
+    await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, sessionId: "s1", researchId: "research-1" })); });
+    await act(async () => { await flush(); });
+    assert.match(JSON.stringify(panel.toJSON()), /尚未就绪/);
+    assert.equal(reads, 1);
+    assert.equal(streams, 1);
+
+    await act(async () => { t.mock.timers.tick(1_000); await flush(30); });
+    assert.equal(reads, 2, "the panel re-read the research before reconnecting");
+    assert.equal(streams, 2, "the stream was resubscribed after recovery");
+    const text = JSON.stringify(panel.toJSON());
+    assert.equal(text.includes("尚未就绪"), false);
+    assert.match(text, /已完成/, "the reconnected stream's frame replaced the unavailable notice");
+  } finally {
+    panel?.unmount();
+    t.mock.timers.reset();
+  }
+});
+
+test("a ready transition while the panel read is in flight queues one follow-up read", async () => {
+  let reads = 0;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const api = {
+    request: async () => {
+      reads += 1;
+      if (reads === 1) {
+        await held;
+        throw new ApiRequestError("Evolve is not initialized or unavailable", 503);
+      }
+      return view("paused", "提升膜通量");
+    },
+    fetchStream: async () => new Response("", { status: 200, headers: { "content-type": "text/event-stream" } }),
+  } as unknown as ApiClient;
+  let panel!: ReactTestRenderer;
+  await act(async () => { panel = create(React.createElement(IdeaResearchPanel, { client: api, evolveReady: false, sessionId: "s1", researchId: "research-1" })); });
+  await act(async () => { await flush(); });
+  assert.equal(reads, 1);
+
+  await act(async () => { panel.update(React.createElement(IdeaResearchPanel, { client: api, evolveReady: true, sessionId: "s1", researchId: "research-1" })); });
+  await act(async () => { await flush(); });
+  assert.equal(reads, 1, "no second read overlaps the in-flight one");
+
+  await act(async () => { release(); await flush(); });
+  assert.equal(reads, 2, "the follow-up read runs after the first settles");
+  assert.equal(JSON.stringify(panel.toJSON()).includes("尚未就绪"), false);
+  panel.unmount();
+});
+
+test("the overview tab shows the whole-precision best score and the graph metrics", async () => {
+  const nodes = [
+    treeNode({
+      childrenIds: ["n2", "n3", "n4"],
+      hypothesis: "根方向",
+      id: "n1",
+      kind: "direction",
+      status: "done",
+    }),
+    treeNode({ depth: 1, hypothesis: "高分候选", id: "n2", kind: "candidate", parentId: "n1", score: 0.8125, status: "done" }),
+    treeNode({ depth: 1, hypothesis: "次优候选", id: "n3", kind: "candidate", parentId: "n1", score: 0.4567, status: "done" }),
+    treeNode({ depth: 1, hypothesis: "待执行候选", id: "n4", kind: "candidate", parentId: "n1", status: "pending" }),
+  ];
+  const panel = await mountTree(nodes, { tokens: 9000, usageKnown: true });
+  try {
+    assert.equal(panelTab(panel, t.tabs.tree).props["aria-selected"], true, "the tree tab is the default");
+    assert.equal(panelTab(panel, t.tabs.overview).props["aria-selected"], false);
+    assert.equal(panel.root.findAllByType(IdeaTreeView).length, 1);
+    assert.equal(metricCell(panel, t.metrics.bestScore), undefined, "the best score is an overview metric");
+    assert.equal(panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-panel-legend")).length, 1);
+
+    await act(async () => { panelTab(panel, t.tabs.overview).props.onClick(); });
+
+    assert.equal(panelTab(panel, t.tabs.tree).props["aria-selected"], false);
+    assert.equal(panelTab(panel, t.tabs.overview).props["aria-selected"], true);
+    assert.equal(panel.root.findAllByType(IdeaTreeView).length, 0, "the overview replaces the canvas");
+    assert.equal(panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-panel-legend")).length, 0);
+    assert.equal(panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-overview-pane")).length, 1);
+    const overviewText = JSON.stringify(panel.toJSON());
+    assert.match(overviewText, new RegExp(t.overview.title), "the overview names the task section");
+    assert.match(overviewText, new RegExp(t.overview.taskHeading));
+    assert.match(overviewText, /提升膜通量/u, "the objective stays readable in the overview");
+    assert.equal(metricValue(panel, t.metrics.bestScore), "0.8125", "full precision, not 0.81");
+    assert.equal(metricValue(panel, t.metrics.recommendedCount), "1");
+    assert.equal(metricValue(panel, t.metrics.validNodes), "3/4");
+    assert.equal(metricValue(panel, t.metrics.depth), "2");
+    assert.equal(metricValue(panel, t.metrics.tokens), "9.0K");
+
+    await act(async () => { panelTab(panel, t.tabs.tree).props.onClick(); });
+    assert.equal(panel.root.findAllByType(IdeaTreeView).length, 1, "the tree comes back");
+    assert.equal(panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-panel-legend")).length, 1);
+    assert.equal(metricCell(panel, t.metrics.bestScore), undefined);
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("the recommended candidate is badged and selecting it highlights only its lineage", async () => {
+  const nodes = [
+    treeNode({ childrenIds: ["n2", "n3"], hypothesis: "根方向", id: "n1", kind: "direction", status: "done" }),
+    treeNode({ depth: 1, hypothesis: "推荐候选", id: "n2", kind: "candidate", parentId: "n1", score: 0.8125, status: "done" }),
+    treeNode({ depth: 1, hypothesis: "普通候选", id: "n3", kind: "candidate", parentId: "n1", score: 0.4567, status: "done" }),
+  ];
+  const panel = await mountTree(nodes);
+  try {
+    const recommended = nodeButton(panel, "推荐候选");
+    const normal = nodeButton(panel, "普通候选");
+    assert.match(String(recommended.props.className), /is-recommended/u);
+    assert.ok(renderedText(recommended).includes(t.detail.recommended), "the badge says 推荐");
+    assert.doesNotMatch(String(normal.props.className), /is-recommended/u);
+
+    await act(async () => { nodeButton(panel, "推荐候选").props.onClick(); });
+    assert.match(String(nodeButton(panel, "根方向").props.className), /is-on-path/u, "the ancestor is on the selected path");
+    assert.match(String(nodeButton(panel, "推荐候选").props.className), /is-on-path/u, "the selected node is on its own path");
+    assert.match(String(nodeButton(panel, "普通候选").props.className), /is-dimmed/u, "the sibling is dimmed");
+    const drawerBadge = panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-drawer-recommended"))[0]!;
+    assert.ok(renderedText(drawerBadge).includes(t.detail.recommended), "the drawer repeats the recommendation");
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("failed and pending cards stay distinct and the drawer retries or closes", async () => {
+  const nodes = [
+    treeNode({ hypothesis: "失败候选", id: "f1", kind: "candidate", pruneReason: "模型超时", status: "failed" }),
+    treeNode({ hypothesis: "排队候选", id: "p1", kind: "candidate", status: "pending" }),
+  ];
+  const panel = await mountTree(nodes);
+  try {
+    const failedCard = nodeButton(panel, "失败候选");
+    const pendingCard = nodeButton(panel, "排队候选");
+    assert.match(String(failedCard.props.className), /is-failed-card/u);
+    assert.ok(renderedText(failedCard).includes(t.detail.retryTag), "the failed card carries the retry tag");
+    assert.match(String(pendingCard.props.className), /is-pending-card/u);
+    assert.ok(renderedText(pendingCard).includes(t.detail.pendingHint), "the pending card says it is queued");
+
+    await act(async () => { nodeButton(panel, "失败候选").props.onClick(); });
+    const banner = panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-drawer-error-banner"))[0]!;
+    assert.equal(banner.props.role, "alert");
+    assert.ok(renderedText(banner).includes(t.detail.failedBanner("模型超时")));
+    const retry = drawerButton(panel, "idea-drawer-retry-btn");
+    assert.ok(renderedText(retry).includes(TEXT.ideaTree.clickRetry), "the drawer offers the retry action");
+    const close = drawerButton(panel, "idea-drawer-close");
+    assert.equal(close.props["aria-label"], t.detail.close);
+    await act(async () => { close.props.onClick(); });
+    assert.equal(detailSections(panel).length, 0, "closing puts the drawer away");
+
+    await act(async () => { nodeButton(panel, "排队候选").props.onClick(); });
+    assert.equal(detailSections(panel).length, 1);
+    assert.ok(renderedText(detailSections(panel)[0]!).includes(t.detail.search.queued));
+    assert.equal(panel.root.findAll((item) => String(item.props.className ?? "").includes("idea-drawer-error-banner")).length, 0);
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("moving the drawer to another node resets its stage sections", async () => {
+  const nodes = [
+    treeNode({ childrenIds: ["n2", "n3"], hypothesis: "根方向", id: "n1", kind: "direction", status: "done" }),
+    treeNode({
+      depth: 1,
+      hypothesis: "带汇总",
+      id: "n2",
+      kind: "candidate",
+      parentId: "n1",
+      stages: { aggregate: { score: 0.8125, text: "新汇总" } },
+      status: "done",
+    }),
+    treeNode({ depth: 1, hypothesis: "无汇总", id: "n3", kind: "candidate", parentId: "n1", status: "done" }),
+  ];
+  const stageHead = (title: string) => panel.root.findAll((item) => item.type === "button"
+    && String(item.props.className ?? "").includes("idea-drawer-section-head")
+    && renderedText(item).includes(title))[0]!;
+  const panel = await mountTree(nodes);
+  try {
+    await act(async () => { nodeButton(panel, "带汇总").props.onClick(); });
+    assert.equal(stageHead(t.detail.aggregate).props["aria-expanded"], true, "a node with an aggregate opens that section");
+    assert.ok(renderedText(detailSections(panel)[0]!).includes("新汇总"));
+
+    await act(async () => { nodeButton(panel, "无汇总").props.onClick(); });
+    assert.ok(renderedText(detailSections(panel)[0]!).includes("无汇总"));
+    assert.equal(stageHead(t.detail.aggregate).props["aria-expanded"], false, "the next node does not inherit the open section");
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("a drawer retry while continue is in flight sends one request and re-enables on return", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const api = nodeClient(
+    [treeNode({ hypothesis: "失败候选", id: "f1", kind: "candidate", pruneReason: "模型超时", status: "failed" })],
+    async () => { await gate; },
+  );
+  const panel = await renderPanel(api);
+  try {
+    await act(async () => { nodeButton(panel, "失败候选").props.onClick(); });
+    const retry = () => drawerButton(panel, "idea-drawer-retry-btn");
+    await act(async () => { retry().props.onClick(); retry().props.onClick(); });
+    assert.equal(api.calls.filter((call) => call.operation === "continue").length, 1, "the second press is ignored while busy");
+    assert.equal(retry().props.disabled, true, "the retry button is disabled while busy");
+    await act(async () => { retry().props.onClick(); });
+    assert.equal(api.calls.filter((call) => call.operation === "continue").length, 1);
+
+    await act(async () => { release(); await flush(); });
+    assert.equal(api.calls.filter((call) => call.operation === "continue").length, 1);
+    assert.equal(retry().props.disabled, false, "the retry button recovers after the control returns");
+  } finally {
+    panel.unmount();
+  }
+});
+
+test("the footer resume while continue is in flight sends one request and re-enables on return", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const api = nodeClient(branch(), async () => { await gate; });
+  const panel = await renderPanel(api);
+  try {
+    const resume = () => panel.root.findAll((item) => item.type === "button"
+      && renderedText(item).includes(t.resume))[0]!;
+    await act(async () => { resume().props.onClick(); resume().props.onClick(); });
+    assert.equal(api.calls.filter((call) => call.operation === "continue").length, 1, "the second press is ignored while busy");
+    assert.equal(resume().props.disabled, true, "the footer button is disabled while busy");
+    await act(async () => { resume().props.onClick(); });
+    assert.equal(api.calls.filter((call) => call.operation === "continue").length, 1);
+
+    await act(async () => { release(); await flush(); });
+    assert.equal(api.calls.filter((call) => call.operation === "continue").length, 1);
+    assert.equal(resume().props.disabled, false, "the footer button recovers after the control returns");
+  } finally {
+    panel.unmount();
+  }
 });

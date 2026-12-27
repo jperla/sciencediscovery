@@ -23,18 +23,29 @@ const COMMAND_TIMEOUT_MS = 15_000;
 const RECOVERY_READ_MS = 5_000;
 
 /** A refusal the engine itself answered: it did not start anything. */
-class CommandRefused extends Error {
+export class CommandRefused extends Error {
   /** The status it answered with. A 404 is how it says it knows no such research. */
   readonly status: number;
-  constructor(message: string, status: number) {
+  /** Numbers the engine spelled out only in prose, so the HTTP layer can answer
+   *  with a machine-readable code instead of flattening the refusal. */
+  readonly details?: Record<string, unknown>;
+  constructor(message: string, status: number, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.details = details;
   }
 }
 
 /** The research states a stream stays open for; anything else is terminal. */
 function terminal(status: unknown): boolean {
   return typeof status === "string" && status !== "running" && status !== "pausing";
+}
+
+/** A state the Agent should be woken for. Paused, interrupted and a user
+ *  `end` are resting/stopped states, not background completions. */
+function finalStatus(status: unknown): status is string {
+  return status === "completed" || status === "succeeded" || status === "failed"
+    || status === "error" || status === "budget_exhausted";
 }
 
 /**
@@ -78,8 +89,10 @@ export function createIdeaResearchClient(options: {
   /** Give back the grant a command issued, if it issued one. */
   function withdraw(issued: string | undefined) {
     if (!issued) return;
+    const grant = grants.get(issued);
     options.tokens.revoke(issued);
     grants.delete(issued);
+    if (grant) options.store.clearIdeaBackgroundTarget?.(grant.sessionId, issued);
   }
   /**
    * What the research is doing now, and whether the engine answered at all.
@@ -94,6 +107,23 @@ export function createIdeaResearchClient(options: {
     } catch (error) {
       return { reached: error instanceof CommandRefused };
     }
+  }
+  function sessionAllowsBackground(sessionId: string): boolean {
+    const session = options.store.getSession(sessionId);
+    return session !== undefined && !session.archivedAt;
+  }
+  function recordBackgroundTarget(sessionId: string, researchId: string) {
+    if (!sessionAllowsBackground(sessionId)) {
+      options.store.clearIdeaBackgroundTarget?.(sessionId, researchId);
+      return;
+    }
+    options.store.recordIdeaBackgroundTarget?.(sessionId, researchId);
+  }
+  function notifyBackground(sessionId: string, researchId: string, message: string) {
+    if (sessionAllowsBackground(sessionId)) {
+      options.store.notifications?.background({ sessionId, agentId: "main" }, researchId, message);
+    }
+    options.store.clearIdeaBackgroundTarget?.(sessionId, researchId);
   }
   async function invoke(sessionId: string, operation: string, input: Record<string, unknown> = {}, timeoutMs = COMMAND_TIMEOUT_MS, internal = false): Promise<any> {
     const target = await connection();
@@ -136,6 +166,9 @@ export function createIdeaResearchClient(options: {
       const token = options.tokens.issue(researchId, sessionId, model.id);
       grants.set(researchId, { sessionId, token });
       issued = researchId;
+      // Record the target before sending: the engine may start the run even when
+      // its answer is lost, and a restart must still deliver the completion.
+      recordBackgroundTarget(sessionId, researchId);
       payload = { ...payload, researchId, modelId: model.id,
         // The Session's own parameters come first: this is where a research is
         // created, and the card promises the next research here uses them.
@@ -162,7 +195,16 @@ export function createIdeaResearchClient(options: {
         // before it builds its answer, so an error while producing that answer
         // arrives with the run already going — the same case as a lost answer, and
         // it takes the read-back below.
-        if (response.status < 500) throw new CommandRefused(message, response.status);
+        if (response.status < 500) {
+          // The spent-round refusal is the one 4xx whose numbers the engine states
+          // only in its message; attach them while the state it was decided from is
+          // still at hand, so the route can return a stable code and details.
+          const spentRoundBudget = response.status === 409 && operation === "continue"
+            && message.includes("spent its round budget") && beforeState
+            && beforeState.batch.length === 0 && beforeState.round >= beforeState.settings.maxRounds
+            ? { maxRounds: beforeState.settings.maxRounds, round: beforeState.round } : undefined;
+          throw new CommandRefused(message, response.status, spentRoundBudget);
+        }
         throw new Error(message);
       }
       if (body === undefined) throw new Error(`The answer to the ${operation} command could not be read.`);
@@ -170,7 +212,30 @@ export function createIdeaResearchClient(options: {
       // command that can carry a terminal status answers a view.
       const views: IdeaResearchView[] = operation === "revisions" ? [] : body.items ?? (body.research ? [body] : []);
       for (const view of views) {
-        if (terminal(view.research.status) && grants.has(view.research.id) && grants.get(view.research.id) === observedGrants.get(view.research.id)) retire(view.research.id);
+        const researchId = view.research.id;
+        const status = view.research.status;
+        if (operation === "create" || operation === "continue") {
+          if (status === "running" || status === "pausing") {
+            recordBackgroundTarget(sessionId, researchId);
+          } else if (finalStatus(status)) {
+            notifyBackground(sessionId, researchId,
+              `Background task Idea Tree research ${researchId} finished with status ${status}. Read it with get_idea_research and report to the user.`);
+          } else if (terminal(status)) {
+            options.store.clearIdeaBackgroundTarget?.(sessionId, researchId);
+          }
+        } else if (operation === "end") {
+          // A user stop is not a completion and must not wake the Agent.
+          options.store.clearIdeaBackgroundTarget?.(sessionId, researchId);
+        } else if (finalStatus(status) && options.store.isIdeaBackgroundTarget?.(sessionId, researchId)) {
+          notifyBackground(sessionId, researchId,
+            `Background task Idea Tree research ${researchId} finished with status ${status}. Read it with get_idea_research and report to the user.`);
+        } else if (terminal(status) && options.store.isIdeaBackgroundTarget?.(sessionId, researchId)) {
+          // Paused, interrupted and user-ended research is resting, not finished;
+          // drop the tracked target without waking the Agent. `continue` records
+          // it again when the user resumes.
+          options.store.clearIdeaBackgroundTarget?.(sessionId, researchId);
+        }
+        if (terminal(status) && grants.has(researchId) && grants.get(researchId) === observedGrants.get(researchId)) retire(researchId);
       }
       return body;
     } catch (error) {
@@ -191,6 +256,7 @@ export function createIdeaResearchClient(options: {
         if (status === "running" || status === "pausing") {
           // The command took effect. The grant stays, and the caller is handed the
           // state the engine reports instead of an error about a lost answer.
+          recordBackgroundTarget(sessionId, issued);
           return known.view;
         }
         if (operation === "create" || status !== before || movedPast(beforeState, known.view.research)) {
@@ -199,6 +265,12 @@ export function createIdeaResearchClient(options: {
           // that same state carrying the mark of a run that started and stopped
           // again. Retire the grant and report the view: telling the caller it
           // failed would invite a retry, and a retried create makes a second one.
+          if (finalStatus(status)) {
+            notifyBackground(sessionId, issued,
+              `Background task Idea Tree research ${issued} finished with status ${status}. Read it with get_idea_research and report to the user.`);
+          } else if (terminal(status)) {
+            options.store.clearIdeaBackgroundTarget?.(sessionId, issued);
+          }
           retire(issued);
           return known.view;
         }
@@ -240,7 +312,30 @@ export function createIdeaResearchClient(options: {
         // its read-back both failed before it existed. No terminal state is ever
         // coming for it, so this 404 is the only chance to release the grant —
         // otherwise it is read every five seconds until `close()`.
-        if (error instanceof CommandRefused && error.status === 404) retire(researchId);
+        if (error instanceof CommandRefused && error.status === 404) {
+          if (sessionAllowsBackground(sessionId)) {
+            options.store.notifications?.background({ sessionId, agentId: "main" }, researchId,
+              `Background task Idea Tree research ${researchId} no longer exists. Report this to the user; do not retry.`);
+          }
+          retire(researchId);
+        }
+      });
+    }
+    // A persisted target has no in-memory grant after an API restart, but the
+    // out-of-process engine may still finish. Re-read it until a final state.
+    for (const target of options.store.listIdeaBackgroundTargets?.() ?? []) {
+      if (grants.has(target.researchId) || watchers.has(target.researchId)) continue;
+      const session = options.store.getSession(target.sessionId);
+      if (!session || session.archivedAt) { options.store.clearIdeaBackgroundTarget?.(target.sessionId, target.researchId); continue; }
+      if (pending.has(target.sessionId)) continue;
+      void command(target.sessionId, "get", { researchId: target.researchId }).catch((error: unknown) => {
+        if (error instanceof CommandRefused && error.status === 404) {
+          if (sessionAllowsBackground(target.sessionId)) {
+            options.store.notifications?.background({ sessionId: target.sessionId, agentId: "main" }, target.researchId,
+              `Background task Idea Tree research ${target.researchId} no longer exists. Report this to the user; do not retry.`);
+          }
+          options.store.clearIdeaBackgroundTarget?.(target.sessionId, target.researchId);
+        }
       });
     }
   }, RETIRE_SWEEP_MS);
@@ -297,7 +392,7 @@ export function createIdeaResearchClient(options: {
    * one of those would kill the run the user just resumed. The token captured
    * here is the same generation check `invoke` makes of the grant it saw.
    */
-  function follow(body: ReadableStream<Uint8Array>, researchId: string, signal: AbortSignal) {
+  function follow(body: ReadableStream<Uint8Array>, sessionId: string, researchId: string, signal: AbortSignal) {
     watchers.set(researchId, (watchers.get(researchId) ?? 0) + 1);
     const generation = grants.get(researchId)?.token;
     let left = false;
@@ -325,7 +420,15 @@ export function createIdeaResearchClient(options: {
           if (!line.startsWith("data: ")) continue;
           try {
             const parsed = JSON.parse(line.slice(6)) as { research?: { status?: string } };
-            if (terminal(parsed.research?.status)) settle();
+            if (terminal(parsed.research?.status)) {
+              if (finalStatus(parsed.research?.status) && options.store.isIdeaBackgroundTarget?.(sessionId, researchId)) {
+                notifyBackground(sessionId, researchId,
+                  `Background task Idea Tree research ${researchId} finished with status ${parsed.research.status}. Read it with get_idea_research and report to the user.`);
+              } else if (options.store.isIdeaBackgroundTarget?.(sessionId, researchId)) {
+                options.store.clearIdeaBackgroundTarget?.(sessionId, researchId);
+              }
+              settle();
+            }
           } catch {
             // A frame we cannot read is not a terminal state.
           }
@@ -350,7 +453,7 @@ export function createIdeaResearchClient(options: {
       body: JSON.stringify({operation: "get", projectId: session.projectId, sessionId, researchId}), signal,
     });
     if (!response.ok || !response.body) throw new Error(`Research stream failed: HTTP ${response.status}`);
-    return follow(response.body, researchId, signal);
+    return follow(response.body, sessionId, researchId, signal);
   }
   async function summary(sessionId: string, researchId?: string) {
     // The list is a summary projection now, so it only supplies the newest id.
@@ -363,9 +466,25 @@ export function createIdeaResearchClient(options: {
       if (!identifier) return {message: "This session has no Idea Tree research yet."};
     }
     const view: IdeaResearchView = await command(sessionId, "get", {researchId: identifier});
+    if (terminal(view.research.status)) {
+      // The Agent just read the terminal view through its own tool. The retained
+      // notice must not wake it again to report the same result.
+      options.store.notifications?.markRead({ sessionId, agentId: "main" }, "background", identifier);
+    }
     return { ...view.research, candidates: view.graph.nodes.filter(n => n.kind === "candidate").map(n => ({
       id: n.id, hypothesis: n.hypothesis, status: n.status, score: n.score, insight: n.insight,
     })), insight: view.graph.nodes.find(n => n.id === "ROOT")?.insight };
   }
-  return { command, restore, cleanup, events, summary, close() { clearInterval(timer); for (const id of [...grants.keys()]) retire(id); } };
+  async function targetStatus(sessionId: string, researchId: string) {
+    try {
+      const view: IdeaResearchView = await command(sessionId, "get", { researchId });
+      return { status: view.research.status, terminal: terminal(view.research.status), title: view.research.objective };
+    } catch (error) {
+      if (error instanceof CommandRefused && error.status === 404) {
+        return { status: "missing", terminal: true, missing: true };
+      }
+      throw error;
+    }
+  }
+  return { command, restore, cleanup, events, summary, targetStatus, close() { clearInterval(timer); for (const id of [...grants.keys()]) retire(id); } };
 }

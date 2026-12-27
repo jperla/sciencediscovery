@@ -90,16 +90,18 @@ globalThis.fetch = async (input: RequestInfo | URL, init: RequestInit = {}) => {
   else if (path === "/api/settings") result = { ...settings, overrides: {} };
   else if (path === "/api/evolve/status") result = { state: "ready", canInitialize: false };
   else if (path === "/api/evolve/runs") result = [];
+  else if (method === "GET" && /^\/api\/sessions\/[^/]+\/background-tasks$/u.test(path)) result = { tasks: [], counts: { active: 0, blocked: 0, paused: 0, completed: 0 } };
   else if (path === "/api/inbox" && method === "POST") result = inbox;
   else if (path === "/api/inbox") result = inbox;
   else if (path === "/api/projects") result = [inbox];
   else if (/^\/api\/projects\/[^/]+\/settings$/u.test(path)) result = settings;
   else if (/^\/api\/projects\/[^/]+\/sessions$/u.test(path) && method === "GET") result = [session];
-  else if (/^\/api\/sessions\/[^/]+\/(artifact-outputs|execution-runs|files|runs)$/u.test(path)) {
+  else if (/^\/api\/sessions\/[^/]+\/(artifact-directory|artifact-outputs|artifacts|execution-runs|files|runs)$/u.test(path)) {
     result = path.endsWith("/runs") ? queued : [];
   } else if (method === "GET" && /^\/api\/sessions\/[^/]+\/idea-tree\/research$/u.test(path)) result = { items: [] };
   else if (method === "GET" && /^\/api\/sessions\/[^/]+\/idea-tree\/graph$/u.test(path)) result = { graph: null, hasIdeaTreeRun: false, treeIds: [] };
   else if (/^\/api\/sessions\/[^/]+\/usage$/u.test(path)) result = { sessionId, totals: null, byRun: [], byModel: [], byInvocationKind: [], invocations: [] };
+  else if (method === "GET" && /^\/api\/sessions\/[^/]+\/schedules$/u.test(path)) result = { schedules: [], total: 0 };
   else if (method === "GET" && /^\/api\/sessions\/[^/]+\/configuration-requests$/u.test(path)) result = { items: [] };
   else if (/^\/api\/sessions\/[^/]+\/(artifact-reviews|reviewer-audit-tasks)$/u.test(path)) result = [];
   else if (path === "/api/reviewer-specialist/settings") result = { enabled: true, feedbackPolicy: "auto" };
@@ -121,7 +123,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init: RequestInit = {}) => {
 let renderer: ReturnType<typeof create> | undefined;
 function root() { assert.ok(renderer); return renderer.root; }
 function seat(): ReactTestInstance {
-  const frames = root().findAllByType("div").filter(node => String(node.props.className).split(" ").includes("queue-card-frame"));
+  const frames = root().findAllByType("div").filter(node => String(node.props.className).split(" ").includes("queue-seat"));
   const seats = root().findAllByType("div").filter(node => String(node.props.className).split(" ").includes("composer-seat"));
   const found = [...frames, ...seats];
   assert.equal(found.length, 1, "exactly one composer seat");
@@ -158,8 +160,8 @@ try {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)); });
   }
 
-  // With queued rows the seat is the gray card frame.
-  assert.ok(String(seat().props.className).includes("queue-card-frame"), "queued rows seat the composer in the card");
+  // With queued rows the seat stacks the card above the composer.
+  assert.ok(String(seat().props.className).includes("queue-seat"), "queued rows stack the card over the composer");
   assert.equal(root().findAllByType("textarea").length, 1);
 
   // The reader types the next message into the card's composer.

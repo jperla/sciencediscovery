@@ -15,17 +15,18 @@
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "os:macos", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { TestContext } from "node:test";
 
 import { SYSTEM_SHELL_ENVIRONMENT_REVISION_ID, type PermissionEpoch, type RunnerExecutionCapability } from "@sciencediscovery/schema";
 
+import { createCanonicalFolder } from "../../../test/support/external-workspace.fixture.js";
 import { EgressGatewayRegistry } from "./egress-gateway.js";
 import type { EnvironmentRuntime, EnvironmentStore } from "./environment-store.js";
-import { executeShell } from "./executor.js";
+import { assertExternalWorkspaceGrant, effectiveWorkspaceQuota, EXTERNAL_WORKSPACE_QUOTA_BYTES, executePython, executeShell } from "./executor.js";
 import { condaActivationPaths } from "./platform/index.js";
 import { RunnerReadiness, hostShellCapability } from "./readiness.js";
 import { loadRunnerConfig, startRunnerServer } from "./server.js";
@@ -111,6 +112,52 @@ test("none-provider run_shell runs the host /bin/bash with the managed environme
   assert.equal(result.kernelMode, "ephemeral");
 });
 
+test("an authorized external Project root runs above the data-dir workspace quota", async (context) => {
+  const { dataDir } = await workspace(context);
+  // Not `os.tmpdir()`: on macOS the grant would fail on the temp directory's
+  // own `/private` symlink rather than on the rule this case is about.
+  const external = await createCanonicalFolder(context, "sd-external-workspace-");
+  // The folder already holds more than the configured workspace quota, as a
+  // real repository or dataset does. An external root is the user's directory,
+  // not an allocated workspace, so the quota must not refuse the run.
+  await writeFile(resolve(external, "existing.bin"), Buffer.alloc(4096));
+  const request = {
+    agentId: "main",
+    code: "printf 'EXT_OK' > analyst-output.txt",
+    executionId: "shell-external-workspace",
+    permissionEpoch: epoch(),
+    workspaceExternalRoot: external,
+    workspaceRoot: external,
+  };
+  const result = await executeShell(
+    { ...noneConfig(dataDir), maxWorkspaceBytes: 1024 },
+    request,
+    undefined, undefined, gatewaysFor(context, dataDir),
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.ok(result.createdFiles.includes("analyst-output.txt"), result.createdFiles.join(","));
+  assert.equal(await readFile(resolve(external, "analyst-output.txt"), "utf8"), "EXT_OK");
+
+  // The same folder without the control plane's authorization is still refused:
+  // the grant is per request, not a Runner-wide setting.
+  await assert.rejects(
+    executeShell({ ...noneConfig(dataDir), maxWorkspaceBytes: 1024 },
+      { ...request, workspaceExternalRoot: undefined, executionId: "shell-external-unapproved" },
+      undefined, undefined, gatewaysFor(context, dataDir)),
+    /workspace must be inside/i,
+  );
+
+  // Managed workspaces keep the quota: the exemption is not a global relaxation.
+  const managed = resolve(dataDir, "projects", "project", "sessions", "session", "workspace");
+  await writeFile(resolve(managed, "existing.bin"), Buffer.alloc(4096));
+  await assert.rejects(
+    executeShell({ ...noneConfig(dataDir), maxWorkspaceBytes: 1024 },
+      { ...request, executionId: "shell-managed-quota", workspaceExternalRoot: undefined, workspaceRoot: managed },
+      undefined, undefined, gatewaysFor(context, dataDir)),
+    /quota/i,
+  );
+});
+
 test("none-provider run_shell needs no managed environment at all", async (context) => {
   const { dataDir, workspaceRoot } = await workspace(context);
   const result = await executeShell(
@@ -132,6 +179,116 @@ test("none-provider run_shell needs no managed environment at all", async (conte
   assert.equal(result.environmentRevisionId, SYSTEM_SHELL_ENVIRONMENT_REVISION_ID);
 });
 
+test("none-provider run_shell injects Runner-owned Skill roots and ignores env-profile overrides", async (context) => {
+  const { dataDir, workspaceRoot } = await workspace(context);
+  const skillPackagesRoot = resolve(dirname(workspaceRoot), "skill-snapshots", "shell-posix");
+  const packageRoot = resolve(skillPackagesRoot, "selected-skill");
+  await mkdir(resolve(packageRoot, "scripts"), { recursive: true });
+  await writeFile(resolve(packageRoot, "SKILL.md"), "Frozen instructions\n");
+  await writeFile(resolve(packageRoot, "scripts", "check.sh"), "printf 'checked %s\\n' \"$1\"\nexit 7\n");
+  const extensionsRoot = resolve(workspaceRoot, ".sciencediscovery", "skill-extensions");
+  const profile = {
+    cwd: workspaceRoot,
+    updatedAt: new Date().toISOString(),
+    variables: {
+      SCIENCEDISCOVERY_SKILLS_DIR: resolve(dataDir, "profile-override-skills"),
+      SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR: resolve(dataDir, "profile-override-extensions"),
+      SD_PROFILE_VALUE: "from-profile",
+    },
+  };
+  const result = await executeShell(
+    noneConfig(dataDir),
+    {
+      agentId: "main",
+      code: [
+        "printf 'SKILLS=%s\\n' \"$SCIENCEDISCOVERY_SKILLS_DIR\"",
+        "printf 'EXT=%s\\n' \"$SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR\"",
+        "printf 'PROFILE=%s\\n' \"$SD_PROFILE_VALUE\"",
+        "if [ -f \"$SCIENCEDISCOVERY_SKILLS_DIR/selected-skill/SKILL.md\" ]; then echo SKILL_FILE=ok; else echo SKILL_FILE=missing; fi",
+        "sh \"$SCIENCEDISCOVERY_SKILLS_DIR/selected-skill/scripts/check.sh\" sample || printf 'SCRIPT_EXIT=%s\\n' \"$?\"",
+      ].join("\n"),
+      executionId: "shell-skill-roots-posix",
+      permissionEpoch: epoch(),
+      skillPackagesRoot,
+      workspaceRoot,
+    },
+    undefined, profile, gatewaysFor(context, dataDir),
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.ok(result.stdout.includes(`SKILLS=${skillPackagesRoot}`), result.stdout);
+  assert.ok(result.stdout.includes(`EXT=${extensionsRoot}`), result.stdout);
+  assert.ok(result.stdout.includes("PROFILE=from-profile"), result.stdout);
+  assert.ok(result.stdout.includes("SKILL_FILE=ok"), result.stdout);
+  assert.ok(result.stdout.includes("checked sample"), result.stdout);
+  assert.ok(result.stdout.includes("SCRIPT_EXIT=7"), result.stdout);
+  assert.equal(result.environmentVariables.SCIENCEDISCOVERY_SKILLS_DIR, skillPackagesRoot);
+  assert.equal(result.environmentVariables.SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR, extensionsRoot);
+  assert.equal(result.environmentVariables.SD_PROFILE_VALUE, "from-profile");
+});
+
+test("none-provider Python execution injects Runner-owned Skill roots and ignores env-profile overrides", async (context) => {
+  const { dataDir, workspaceRoot } = await workspace(context);
+  const prefix = resolve(dataDir, "managed-env");
+  await mkdir(resolve(prefix, "bin"), { recursive: true });
+  // The managed interpreter receives the same launch env as Python; a shell
+  // stand-in keeps this case independent of a host Python install.
+  const interpreter = resolve(prefix, "bin", "python");
+  await writeFile(interpreter, [
+    "#!/bin/sh",
+    "printf 'SKILLS=%s\\n' \"$SCIENCEDISCOVERY_SKILLS_DIR\"",
+    "printf 'EXT=%s\\n' \"$SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR\"",
+    "printf 'PROFILE=%s\\n' \"$SD_PROFILE_VALUE\"",
+    "if [ -f \"$SCIENCEDISCOVERY_SKILLS_DIR/selected-skill/SKILL.md\" ]; then echo SKILL_FILE=ok; else echo SKILL_FILE=missing; fi",
+    "printf future > \"$SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR/proposal.txt\" && echo EXT_WRITE=ok",
+    "",
+  ].join("\n"));
+  await chmod(interpreter, 0o755);
+  const store = {
+    capability: { available: true },
+    resolveRuntime: () => ({ interpreterPath: interpreter, prefixPath: prefix, revision: { id: "rev-managed" } }),
+  } as unknown as EnvironmentStore;
+  const skillPackagesRoot = resolve(dirname(workspaceRoot), "skill-snapshots", "python-posix");
+  const packageRoot = resolve(skillPackagesRoot, "selected-skill");
+  await mkdir(packageRoot, { recursive: true });
+  await writeFile(resolve(packageRoot, "SKILL.md"), "Frozen instructions\n");
+  const extensionsRoot = resolve(workspaceRoot, ".sciencediscovery", "skill-extensions");
+  const profile = {
+    cwd: workspaceRoot,
+    updatedAt: new Date().toISOString(),
+    variables: {
+      SCIENCEDISCOVERY_SKILLS_DIR: resolve(dataDir, "profile-override-skills"),
+      SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR: resolve(dataDir, "profile-override-extensions"),
+      SD_PROFILE_VALUE: "from-profile",
+    },
+  };
+  const result = await executePython(
+    noneConfig(dataDir),
+    {
+      agentId: "main",
+      code: "print('real python passes this code')",
+      executionId: "python-skill-roots-posix",
+      language: "python",
+      permissionEpoch: epoch(),
+      skillPackagesRoot,
+      workspaceRoot,
+    },
+    undefined,
+    store,
+    profile,
+    gatewaysFor(context, dataDir),
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.ok(result.stdout.includes(`SKILLS=${skillPackagesRoot}`), result.stdout);
+  assert.ok(result.stdout.includes(`EXT=${extensionsRoot}`), result.stdout);
+  assert.ok(result.stdout.includes("PROFILE=from-profile"), result.stdout);
+  assert.ok(result.stdout.includes("SKILL_FILE=ok"), result.stdout);
+  assert.ok(result.stdout.includes("EXT_WRITE=ok"), result.stdout);
+  assert.equal(await readFile(resolve(extensionsRoot, "proposal.txt"), "utf8"), "future");
+  assert.equal(result.environmentVariables.SCIENCEDISCOVERY_SKILLS_DIR, skillPackagesRoot);
+  assert.equal(result.environmentVariables.SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR, extensionsRoot);
+  assert.equal(result.environmentVariables.SD_PROFILE_VALUE, "from-profile");
+});
+
 test("none-provider run_shell keeps the sandboxed shell's errexit and pipefail contract", async (context) => {
   const { dataDir, workspaceRoot } = await workspace(context);
   const result = await executeShell(
@@ -149,6 +306,26 @@ test("none-provider run_shell keeps the sandboxed shell's errexit and pipefail c
   // the trailing `exit 0` would swallow the failure and report success.
   assert.notEqual(result.exitCode, 0);
   assert.doesNotMatch(result.stdout, /SHOULD_NOT_RUN/);
+});
+
+test("none-provider run_shell reports an unset Bash variable with its name", async (context) => {
+  const { dataDir, workspaceRoot } = await workspace(context);
+  const result = await executeShell(
+    noneConfig(dataDir),
+    {
+      agentId: "main",
+      code: 'echo "$MISSING_VAR"',
+      executionId: "shell-none-unbound",
+      permissionEpoch: epoch(),
+      workspaceRoot,
+    },
+    undefined, undefined, gatewaysFor(context, dataDir),
+  );
+  assert.notEqual(result.exitCode, 0);
+  assert.equal(result.diagnostic?.code, "SHELL_UNBOUND_VARIABLE");
+  assert.equal(result.diagnostic?.command, "MISSING_VAR");
+  assert.match(result.diagnostic?.instruction ?? "", /missing environment input/u);
+  assert.match(result.stderr, /MISSING_VAR: unbound variable/u);
 });
 
 test("none-provider readiness reports the host shell it will actually run", async () => {
@@ -189,4 +366,16 @@ test("a none-provider Runner advertises the host Shell it will run", async (cont
   assert.equal(capability.shell?.name, "bash");
   assert.equal(capability.shell?.available, true);
   assert.deepEqual(capability.readyFor, { python: true, shell: true });
+});
+
+test("the Runner re-validates a granted external root instead of trusting the request", async (context) => {
+  const { dataDir } = await workspace(context);
+  const external = await createCanonicalFolder(context, "sd-granted-external-");
+  await assertExternalWorkspaceGrant(dataDir, external);
+  for (const rejected of ["/", "/etc", homedir(), dataDir]) {
+    await assert.rejects(assertExternalWorkspaceGrant(dataDir, rejected), /External workspace/i, rejected);
+  }
+  // The grant is a finite backstop, not an unlimited quota.
+  assert.equal(effectiveWorkspaceQuota(1024, { workspaceExternalRoot: external }), EXTERNAL_WORKSPACE_QUOTA_BYTES);
+  assert.equal(effectiveWorkspaceQuota(1024, {}), 1024);
 });

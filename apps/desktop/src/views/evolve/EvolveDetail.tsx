@@ -27,7 +27,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { isEvolveRunActive, type EvolveRun } from "@sciencediscovery/schema";
+import { isEvolveRunActive, type EvolveEventRecord, type EvolveRun } from "@sciencediscovery/schema";
 
 import type { ApiClient } from "../../api/client.js";
 import { stopEvolveRun, subscribeEvolveEvents } from "../../api/evolve.js";
@@ -40,24 +40,17 @@ import {
   formatScore,
   headlineScore,
   isPlaceholderGoal,
-  reduceEvolveRecord,
+  reduceEvolveRecords,
   type EvolveRunView,
 } from "../../evolve/model.js";
 import { evolveFailureLabel } from "../../evolve/status.js";
 import { getLanguage, TEXT } from "../../text.js";
+import { decideResume } from "../../evolve/resume-policy.js";
 import { claimsEscape, enterDialog, isTopDialog, leaveDialog } from "../dialog-escape.js";
 import { CandidateInspector } from "./CandidateInspector.js";
 import { EvolveNodeList } from "./EvolveNodeList.js";
 import { EvolveTree } from "./EvolveTree.js";
 import { ScoreChart } from "./ScoreChart.js";
-
-/** How many times a dropped event stream is reopened from the last sequence
- *  that arrived. The server replays the log, so a resume costs one request and
- *  folds only what the panel missed. */
-const RESUME_ATTEMPTS = 3;
-
-/** Between resumes: long enough for a restarting server to listen again. */
-const RESUME_DELAY_MS = 2_000;
 
 export interface EvolveDetailProps {
   client: ApiClient;
@@ -101,29 +94,53 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
 
     const connect = () => {
       let received = 0;
+      let folded = cursor;
+      const pending = new Map<number, EvolveEventRecord>();
+      const flush = (records: EvolveEventRecord[]) => {
+        if (records.length) setView(current => reduceEvolveRecords(current, records));
+      };
       void subscribeEvolveEvents(client, run.id, cursor, (record) => {
         received += 1;
         if (record.sequence > cursor) cursor = record.sequence;
-        setView((current) => reduceEvolveRecord(current, record));
+        if (record.sequence <= folded) return;
+        // Keep a later event pending while an earlier frame can still arrive on this stream.
+        pending.set(record.sequence, record);
+        const ready: EvolveEventRecord[] = [];
+        for (let next = pending.get(folded + 1); next; next = pending.get(folded + 1)) {
+          ready.push(next);
+          pending.delete(next.sequence);
+          folded = next.sequence;
+        }
+        flush(ready);
       }, controller.signal)
         .then(() => {
+          if (disposed) return;
+          flush([...pending.values()]);
           // Re-read the record however the stream ended: a run whose sidecar
           // died settles without an event, and only the record's status says so.
           callbacks.current.onRunChanged();
-          // A close that delivered nothing is the server saying the log is
-          // complete, so it is not retried.
-          if (disposed || received === 0 || resumes >= RESUME_ATTEMPTS) return;
-          resumes += 1;
-          connect();
+          if (disposed) return;
+          const decision = decideResume({ kind: "closed", received }, resumes);
+          if (decision.kind === "resume") {
+            resumes = decision.resumes;
+            connect();
+          } else if (decision.kind === "error") {
+            callbacks.current.onError(decision.message);
+          }
         })
         .catch((reason: unknown) => {
           if (controller.signal.aborted || disposed) return;
-          if (resumes >= RESUME_ATTEMPTS) {
-            callbacks.current.onError(reason instanceof Error ? reason.message : String(reason));
-            return;
+          flush([...pending.values()]);
+          const decision = decideResume(
+            { kind: "failed", reason: reason instanceof Error ? reason.message : String(reason) },
+            resumes,
+          );
+          if (decision.kind === "resume") {
+            resumes = decision.resumes;
+            timer = setTimeout(connect, decision.delayMs);
+          } else if (decision.kind === "error") {
+            callbacks.current.onError(decision.message);
           }
-          resumes += 1;
-          timer = setTimeout(connect, RESUME_DELAY_MS);
         });
     };
     connect();
@@ -192,9 +209,9 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
   const elapsed = elapsedSeconds(run);
   const title = evolveShortTitle(run.goal.statement);
   // Every failed run gets the translated category here, including records
-  // written before the structured field existed. The producer's sentence is
-  // kept only in English, where it is the diagnostic detail rather than an
-  // untranslated line in a Chinese panel.
+  // written before the structured field existed. The producer's own sentence is
+  // shown beside it in both locales now: it is the diagnostic detail, and the
+  // panel no longer treats it as an English-only line.
   const failure = evolveFailureLabel(run);
   const failureDetail = run.status === "failed" ? run.failure?.message ?? run.error : undefined;
   const truncated = title !== run.goal.statement.trim();
@@ -281,11 +298,16 @@ export function EvolveDetail({ client, onError, onRunChanged, run }: EvolveDetai
         </p> : null}
         {failure ? <p className="evolve-notice is-error">
           {failure}
-          {getLanguage() === "en" && failureDetail
+          {failureDetail
             ? <span className="evolve-notice-detail"> — {failureDetail}</span>
             : null}
         </p>
           : run.error ? <p className="evolve-notice is-error">{run.error}</p> : null}
+        {run.droppedReasons?.length ? <div className="evolve-notice-detail">
+          <ul className="evolve-dropped-reasons">
+            {run.droppedReasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}
+          </ul>
+        </div> : null}
       </div>
 
       <section className="evolve-overview">

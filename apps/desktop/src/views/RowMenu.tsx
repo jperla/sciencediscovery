@@ -80,6 +80,19 @@ export interface MenuState {
   items: MenuItem[];
   /** Sentence shown under the items, for a consequence the label cannot hold. */
   note?: string;
+  /** Hang the panel above `y` rather than below it, for a trigger near the
+   *  bottom edge whose menu has to open upward. */
+  above?: boolean;
+  /** Extra class on the panel, for a menu that has its own surface treatment. */
+  className?: string;
+  /** Exact panel width in pixels, for a menu that has to share its trigger's
+   *  outline edge for edge instead of growing past a longer label. */
+  width?: number;
+  /** Open as a keyboard-navigable button popup: an entry takes focus on open,
+   *  arrows/Home/End cycle the entries, and Escape closes back to `anchor`. */
+  keyboard?: boolean;
+  /** Which entry takes focus when `keyboard` opens the panel; first by default. */
+  initialFocus?: "first" | "last";
   x: number;
   y: number;
 }
@@ -92,13 +105,12 @@ export interface MenuState {
  * `document` runs *before* the item's own `onClick` can be delivered, and
  * `stopPropagation` on the item cannot stop a listener that already ran. The
  * menu would unmount on the way down and every entry would be dead — delete
- * included. So the test is containment, exactly as `apps/web`'s menus do it.
+ * included. So the test is containment, with the same containment rule used by this menu.
  *
  * A submenu panel is a descendant of the menu, so a press inside it is kept
  * alive by the same rule.
  *
- * Only pointer and scroll targets reach this, and both are Nodes, so the cast
- * inside `contains` is the real shape of the argument.
+ * Callers pass a DOM node or null to this containment check.
  */
 export function leavesMenu(
   target: EventTarget | null,
@@ -112,6 +124,12 @@ export function leavesMenu(
   if (anchor != null && anchor.contains(target as Node)) return false;
   if (menu === null) return true;
   return !menu.contains(target as Node);
+}
+
+/** A scroll outside the menu matters only if it can move the trigger, when
+ *  the menu has one. Context menus without a trigger close on outside scroll. */
+export function scrollDismissesMenu(target: Node, menu: Element | null, anchor?: Element | null): boolean {
+  return leavesMenu(target, menu, anchor) && (anchor == null || target.contains(anchor));
 }
 
 /** How long the pointer rests on a row before its submenu opens. Resting is
@@ -182,34 +200,39 @@ export function RowMenu({ menu, onClose }: { menu?: MenuState; onClose: () => vo
     // Nothing to listen to where there is no document — the same case the portal
     // below already branches on.
     if (typeof document === "undefined") return;
-    const dismiss = (event: Event) => {
+    const dismissOnPointerDown = (event: PointerEvent) => {
       if (leavesMenu(event.target, ref.current, menu.anchor)) onClose();
+    };
+    const dismissOnScroll = ({ target }: Event) => {
+      if (target === window || target === document ||
+          (target instanceof Node && scrollDismissesMenu(target, ref.current, menu.anchor))) {
+        onClose();
+      }
     };
     // Capture phase: a pointerdown that also activates something underneath
     // would otherwise leave the menu open on top of the new screen. `leavesMenu`
     // is what keeps this from eating the menu's own items.
-    document.addEventListener("pointerdown", dismiss, true);
-    // A resize reports the window as its target, which is not a Node — the one
-    // case that closes without asking.
+    document.addEventListener("pointerdown", dismissOnPointerDown, true);
     window.addEventListener("resize", onClose);
-    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("scroll", dismissOnScroll, true);
     return () => {
-      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("pointerdown", dismissOnPointerDown, true);
       window.removeEventListener("resize", onClose);
-      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("scroll", dismissOnScroll, true);
     };
   }, [menu, onClose]);
 
   useLayoutEffect(() => {
     const node = ref.current;
     if (!menu || !node) return;
-    node.style.left = `${menu.x}px`;
-    node.style.top = `${menu.y}px`;
     const box = node.getBoundingClientRect();
+    const top = menu.above ? menu.y - box.height : menu.y;
+    node.style.left = `${menu.x}px`;
+    node.style.top = `${top}px`;
     const overflowX = menu.x + box.width - (window.innerWidth - 8);
-    const overflowY = menu.y + box.height - (window.innerHeight - 8);
+    const overflowY = top + box.height - (window.innerHeight - 8);
     if (overflowX > 0) node.style.left = `${Math.max(8, menu.x - box.width)}px`;
-    if (overflowY > 0) node.style.top = `${Math.max(8, menu.y - box.height)}px`;
+    if (overflowY > 0) node.style.top = `${Math.max(8, top - box.height)}px`;
     // `hinted` is in the dependencies so the reset above runs again when the
     // menu's own box has not moved: the hint is drawn over the page, and this
     // keeps a re-clamp from stacking on a previous one.
@@ -240,6 +263,38 @@ export function RowMenu({ menu, onClose }: { menu?: MenuState; onClose: () => vo
     const box = node.getBoundingClientRect();
     setSubmenuPlace(submenuPlacement(row, box, { width: window.innerWidth, height: window.innerHeight }));
   }, [submenu]);
+
+  // A keyboard menu hands the focus to its first (or last) entry on open, so
+  // Enter/Space/Arrow on the trigger does not leave the user tabbing through the
+  // page while the portal sits at the end of body.
+  useEffect(() => {
+    if (!menu?.keyboard) return;
+    const node = ref.current;
+    if (!node) return;
+    const entries = [...node.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not([disabled])')];
+    if (entries.length === 0) return;
+    entries[menu.initialFocus === "last" ? entries.length - 1 : 0]?.focus();
+  }, [menu]);
+
+  const handleMenuKeyDown = (event: { key: string; preventDefault: () => void; stopPropagation: () => void }) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      menu?.anchor?.focus();
+      return;
+    }
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "Home" && event.key !== "End") return;
+    event.preventDefault();
+    const entries = [...(ref.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not([disabled])') ?? [])];
+    if (entries.length === 0) return;
+    const at = entries.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === "Home" ? 0
+      : event.key === "End" ? entries.length - 1
+        : at < 0 ? (event.key === "ArrowUp" ? entries.length - 1 : 0)
+          : (at + (event.key === "ArrowDown" ? 1 : -1) + entries.length) % entries.length;
+    entries[next]?.focus();
+  };
 
   if (!menu) return null;
 
@@ -378,7 +433,17 @@ export function RowMenu({ menu, onClose }: { menu?: MenuState; onClose: () => vo
   };
 
   const list = (
-    <div className="ctx-menu" ref={ref} role="menu" style={{ left: menu.x, top: menu.y }}>
+    <div
+      className={menu.className === undefined ? "ctx-menu" : `ctx-menu ${menu.className}`}
+      onKeyDown={menu.keyboard ? handleMenuKeyDown : undefined}
+      ref={ref}
+      role="menu"
+      style={{
+        left: menu.x,
+        top: menu.y,
+        ...(menu.width === undefined ? {} : { width: menu.width, minWidth: 0 }),
+      }}
+    >
       {menu.items.map((item, index) => renderEntry(item, index))}
       {menu.note ? <div className="ctx-note">{menu.note}</div> : null}
     </div>

@@ -64,7 +64,11 @@ test("each chosen file is a card above the input, with its type and size", async
   const cards = page.locator(".attach-card");
   await expect(cards).toHaveCount(3);
   await expect(cards.locator(".attach-name")).toHaveText(["data.csv", "报告.pdf", "截图.png"]);
-  await expect(cards.locator(".attach-meta")).toHaveText(["CSV 8B", "PDF 8B", "PNG 8B"]);
+  // An image can be read, so its card's line of type and size ends in the button
+  // that reads it; the button is checked by its own name.
+  await expect(cards.locator(".attach-meta")).toHaveText([/^CSV 8B$/u, /^PDF 8B$/u, /^PNG 8B/u]);
+  await expect(cards.nth(0).getByRole("button", { name: /^识别 / })).toHaveCount(0);
+  await expect(cards.nth(2).getByRole("button", { name: "识别 截图.png 中的手写或图" })).toBeVisible();
   // Above the input, and inside the composer: the tray is part of what the turn
   // will carry rather than a list somewhere else on the page.
   const trayAboveInput = await page.evaluate(() => {
@@ -178,17 +182,35 @@ test("a selection over the ceiling says so and keeps the first 20", async ({ pag
   await expect(page.locator(".attach-card").last().locator(".attach-name")).toHaveText("file-20.csv");
 });
 
-test("sending the turn clears the cards, and only the cards", async ({ page }) => {
+test("sending a turn includes its workspace attachment and clears the tray", async ({ page }) => {
   const mock = await installMockApi(page, { sessions: [] });
   await page.goto("/");
 
-  await choose(page, ["data.csv"]);
-  await expect(page.locator(".attach-card.is-uploaded")).toHaveCount(1);
+  await test.step("Upload files and keep only the image attached to the turn", async () => {
+    await choose(page, ["截图.png", "data.csv"]);
+    await expect(page.locator(".attach-card.is-uploaded")).toHaveCount(2);
+    await page.getByRole("button", { name: "移除 data.csv" }).click();
+  });
 
-  await page.locator("#composer-textarea").fill("用这份数据画一张图");
-  await page.locator("#composer-textarea").press("Enter");
+  await test.step("Send a question that refers to the image without naming it", async () => {
+    const request = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/messages"));
+    await page.locator("#composer-textarea").fill("这个呢？");
+    await page.locator("#composer-textarea").press("Enter");
+    expect((await request).postDataJSON()).toEqual({
+      content: "这个呢？",
+      references: [{ id: "截图.png", kind: "workspace_file", label: "截图.png" }],
+      uiLocale: "zh-CN",
+    });
+    await expect(page.locator(".message.user")).toContainText("这个呢？");
+    await expect(page.locator(".attach-card")).toHaveCount(0);
+    expect(mock.state.files).toHaveLength(2);
+  });
 
-  await expect(page.locator(".message.user")).toContainText("用这份数据画一张图");
-  await expect(page.locator(".attach-card")).toHaveCount(0);
-  expect(mock.state.files).toHaveLength(1);
+  await test.step("Send a follow-up with no attachments in the tray", async () => {
+    const request = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/messages"));
+    await page.locator("#composer-textarea").fill("继续");
+    await page.locator("#composer-textarea").press("Enter");
+    expect((await request).postDataJSON()).toEqual({ content: "继续", uiLocale: "zh-CN" });
+    await expect(page.locator(".message.user").last()).toContainText("继续");
+  });
 });

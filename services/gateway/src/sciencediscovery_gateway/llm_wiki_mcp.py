@@ -25,7 +25,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from .http_errors import attach_tool_failure_envelopes, describe_transport_failure
+from .http_errors import attach_tool_failure_envelopes, describe_transport_failure, raise_for_status
 
 SERVER = FastMCP("llm-wiki")
 
@@ -65,13 +65,29 @@ async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=55, follow_redirects=False, headers=headers) as client:
         try:
             async with client.stream(method, url, **kwargs) as response:
-                response.raise_for_status()
+                if response.is_redirect:
+                    raise ValueError(f"Invalid LLM Wiki response: unexpected redirect HTTP {response.status_code}")
+                if response.status_code >= 400:
+                    if response.status_code == 406:
+                        # The shared helper classifies a 406 from a bounded body
+                        # prefix (edge rejection vs request error). Read only
+                        # that prefix: never buffer the whole error body.
+                        prefix = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            prefix.extend(chunk)
+                            if len(prefix) >= 8192:
+                                break
+                        raise_for_status(response, body_text=bytes(prefix[:8192]).decode("utf-8", "replace"))
+                    raise_for_status(response)
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body.extend(chunk)
                     if len(body) > MAX_RESPONSE_BYTES:
                         raise ValueError("RESPONSE_TOO_LARGE: LLM Wiki response exceeds 2 MB")
-                return json.loads(body)
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"Invalid LLM Wiki JSON response: {error.msg}") from error
         except httpx.TransportError as error:
             raise describe_transport_failure(error, method=method, url=url, timeout=55) from error
 

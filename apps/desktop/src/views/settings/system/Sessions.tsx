@@ -35,6 +35,7 @@ import type { Project, Session } from "../../../api/types.js";
 import { sessionTitle } from "../../../app/session-title.js";
 import type { WorkspaceActions } from "../../../app/use-workspace.js";
 import { TEXT } from "../../../text.js";
+import { ListSelect } from "../ListSelect.js";
 import "../../../styles/export-history.css";
 import "../../../styles/session-management.css";
 
@@ -119,11 +120,16 @@ export function ArchivedSessionList({
               {t.restore}
             </button>
             <button
-              className="session-management-button is-destructive"
+              aria-label={t.remove}
+              className="session-management-button is-destructive is-icon"
               onClick={() => onRemove(row.session)}
+              title={t.remove}
               type="button"
             >
-              {t.remove}
+              <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round"
+                strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="14">
+                <path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13" />
+              </svg>
             </button>
           </span>
         </li>
@@ -272,14 +278,16 @@ export function SessionManagementSettings({
           the scope control on the left and the search field on the right, the
           same order 导出记录 uses. */}
       <div className="export-history-filters">
-        <select aria-label={t.allProjects} onChange={(event) => setProject(event.target.value)} value={project}>
-          <option value="all">{t.allProjects}</option>
-          {/* The inbox is a Project here too: it is where a first conversation
-              lands, and its archived Sessions have to be scoped like any other. */}
-          {(inbox ? [...projects, inbox] : projects).map((entry) => (
-            <option key={entry.id} value={entry.id}>{projectLabel(entry, inbox)}</option>
-          ))}
-        </select>
+        <ListSelect caption={false} label={t.allProjects} value={project} onChange={setProject}
+          choices={[
+            { label: t.allProjects, value: "all" },
+            /* The inbox is a Project here too: it is where a first conversation
+                lands, and its archived Sessions have to be scoped like any other. */
+            ...(inbox ? [...projects, inbox] : projects).map((entry) => ({
+              label: projectLabel(entry, inbox),
+              value: entry.id,
+            })),
+          ]} />
         <input
           aria-label={t.searchPlaceholder}
           onChange={(event) => setQuery(event.target.value)}

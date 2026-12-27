@@ -1,12 +1,12 @@
 # REST API 参考
 
-本页记录当前 Web UI 使用的关键 HTTP 接口，内容来自 `services/api/src/http/index.ts` 与 `packages/schema/src/` 的类型。接口当前没有版本前缀或独立稳定性承诺；仓库内路由和共享 schema 是事实源。面向外部集成时，应固定所使用的 ScienceDiscovery 提交或 Release，并在升级时重新核对。
+本页记录当前 Desktop 客户端 使用的关键 HTTP 接口，内容来自 `services/api/src/http/index.ts` 与 `packages/schema/src/` 的类型。接口当前没有版本前缀或独立稳定性承诺；仓库内路由和共享 schema 是事实源。面向外部集成时，应固定所使用的 ScienceDiscovery 提交或 Release，并在升级时重新核对。
 
 ## 地址、认证与通用响应
 
 - 本地模式默认基址与绑定地址：`http://127.0.0.1:4310`。
 - Docker 默认发布地址：`http://127.0.0.1:4310`。
-- 默认 JiuwenSwarm 后端下，`:4310` 是 adapter 对外入口，产品路由转发到 `:4410` 的 API；带令牌的 `GET /agent/info` 可查看 executor 与网关连通性。native 模式下 API 直接占用 `:4310`。详见 [Agent 后端](agent-backends.md)。
+- 使用 JiuwenSwarm 后端时，`:4310` 是 adapter 对外入口，产品路由转发到 `:4410` 的 API；带令牌的 `GET /agent/info` 可查看 executor 与网关连通性。使用 Hyperbot（Docker 与官方 0.4.x 发行包的默认后端）或 native 时，API 直接监听 `:4310`。详见 [Agent 后端](agent-backends.md)。
 - `GET /health` 与 `GET /api/health` 无需认证。
 - MCP OAuth 浏览器回调 `GET /api/mcp/oauth/callback` 不使用本地 bearer token，而是校验待处理的一次性 OAuth state，并通过 PKCE 交换授权码。
 - 其他 `/api/*` 请求必须携带 `Authorization: Bearer <SCIENCE_AGENT_AUTH_TOKEN>`。没有默认 token：该变量未设置时，服务端在首次启动生成本地服务访问令牌，打印 `Open to sign in` 链接与令牌，并保存在 `<数据目录>/secrets/auth-token`。
@@ -96,6 +96,7 @@ curl -X POST http://127.0.0.1:4310/api/projects \
 | `GET /api/sessions/:sessionId/runs/:runId` | 无 | `200`，`SessionRun` |
 | `GET /api/sessions/:sessionId/runs/:runId/events?after=0` | `Accept: application/json` 或 `text/event-stream` | `200`，事件数组或 SSE；`after` 必须是非负数 |
 | `POST /api/sessions/:sessionId/runs/:runId/cancel` | 无 | `200`，取消结果 |
+| `POST /api/sessions/:sessionId/runs/:runId/send-now` | 无 | `200`，该 `SessionRun`；不存在 `404`，只读会话 `409` |
 | `GET /api/sessions/:sessionId/artifacts` | 无 | `200`，Session Artifact 数组 |
 
 最小 Run 请求只要求 `content`：
@@ -106,7 +107,20 @@ curl -X POST http://127.0.0.1:4310/api/projects \
 }
 ```
 
-`SendMessageRequest` 还可包含 `annotationIds`、`references` 和 `webForceRefresh`。`SessionRun.status` 当前可能为 `queued`、`running`、`blocked`、`completed`、`failed`、`cancelled` 或 `interrupted`。
+`SendMessageRequest` 还可包含 `annotationIds`、`references`、`webForceRefresh` 和 `uiLocale`（`"zh-CN"` 或 `"en"`，其他值返回 `400`）。`uiLocale` 是桌面端界面语言，在请求未显式指定报告语言时决定报告语言。`SessionRun.status` 当前可能为 `queued`、`running`、`blocked`、`completed`、`failed`、`cancelled` 或 `interrupted`。
+
+停止（`POST /api/sessions/:sessionId/runs/current/cancel`）只取消当前 `running`/`blocked` 的运行：后面的 `queued` 消息留在队列中保持 `queued`，不会自动开始执行；队列空闲时停止只停住队列（返回 `{ "cancelled": false, "sessionId": "..." }`），不改动任何等待行。停住期间（`SessionDetail.queuePaused === true`）再发一条消息会直接发送并立即执行（该运行标为 `directSend: true`），不排到旧队列后面，旧等待行继续停住。`POST /api/sessions/:sessionId/runs/:runId/send-now` 是桌面端队列行「立即发送」在停住空闲时使用的接口：只把目标等待行标为 `directSend: true` 并立即调度，其余等待行保持停住；对非等待行幂等返回该行。停止与 `send-now` 都不撤回已写进对话的消息，被直接发送的消息只回答一次。队列随会话持久化，重启后停住状态仍生效。
+
+## 手写与草图
+
+输入框的画板使用以下接口；参见[手写与草图](../core/handwriting.md)。
+
+| 方法与路径 | 请求/查询 | 成功 |
+|---|---|---|
+| `GET /api/ink` | 无 | `200`，`InkStatus`：`available`、可选的 `profiles`，以及未安装时说明原因的 `why` |
+| `POST /api/sessions/:sessionId/ink/read` | `InkReadRequest` | `200`，`InkReading`；模型的回答无法读出时为 `ok: false` 并附 `why` |
+
+`InkReadRequest` 为 `{ modelId, profile?, items?, language?, source }`，其中 `language`（`zh-CN` 或 `en`）是描述图和书写条目所用的语言， `source` 是 `{ kind: "strokes", strokes }`（最多 400 笔、每笔 4000 个点、总计 40 000 个点；每个点为 `[x, y, pressure, tiltX, tiltY, dt]`），或 `{ kind: "workspace-file", path }`（Session 工作区内不超过 5 MB 的 PNG 或 JPEG）。所选模型必须标记为可读取图像（`vision`）且已保存密钥。拒绝时附带 `code`：`400 INK_REQUEST_INVALID`；`404 INK_MODEL_NOT_FOUND` 或 `INK_FILE_NOT_FOUND`；`409 INK_MODEL_NOT_VISION`、`INK_MODEL_NO_TOKEN` 或 `INK_BUSY`（每个 Session 同时只识别一项）；`413 INK_IMAGE_TOO_LARGE`；`502 INK_WORKER_FAILED`；`503 INK_UNAVAILABLE`（未安装识别库）；`504 INK_TIMEOUT`（两分钟）。模型消耗记入该 Session 的用量，类型为 `ink-reading`。
 
 ## 演进搜索
 
@@ -122,7 +136,7 @@ curl -X POST http://127.0.0.1:4310/api/projects \
 
 ## 全局搜索
 
-`GET /api/search` 是全库搜索的唯一入口，桌面端侧栏的搜索框和 web 客户端都走它。
+`GET /api/search` 是全库搜索的唯一入口，Desktop 侧栏的搜索框使用此入口。
 
 | 方法与路径 | 请求/查询 | 成功响应 |
 |---|---|---|

@@ -61,18 +61,28 @@ function taskToolCallId(origin: ReviewerAuditTask["origin"], taskId: string, che
  */
 export class ReviewerAuditCoordinator {
   private readonly active = new Map<string, AbortController>();
+  private readonly activeSessions = new Map<string, string>();
   /** One automatic audit for the whole API process; manual review is not throttled here. */
   private automaticTaskId: string | undefined;
   private readonly draining = new Set<string>();
   /** A task admitted while drain is exiting must wake the next drain, not be dropped. */
   private readonly pendingWakeAt = new Map<string, number>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private closed = false;
 
   constructor(
     private readonly store: SessionStore,
     private readonly execution: ReviewerAuditExecution,
     private readonly scheduling: ReviewerAuditScheduling = {},
   ) {}
+
+  /** Stop this process's worker without turning durable work into user cancellation. */
+  close(): void {
+    this.closed = true;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear(); this.pendingWakeAt.clear();
+    for (const controller of this.active.values()) controller.abort();
+  }
 
   async enqueueManual(sessionId: string, messageId: string): Promise<ReviewerAuditTask> {
     if (!this.store.getReviewerSpecialistSettings().enabled) throw new Error("Reviewer Specialist is off");
@@ -140,6 +150,7 @@ export class ReviewerAuditCoordinator {
   }
 
   async resume(): Promise<void> {
+    if (this.closed) return;
     // [F5] No key resolution here. This method is a ready step, so an
     // unconditional `await this.store.ensureSecretKey()` would put the DPAPI
     // unwrap (~5s on Windows) back into the boot window that W33/W34/W37 took
@@ -171,11 +182,21 @@ export class ReviewerAuditCoordinator {
     }
   }
 
-  async cancelSession(sessionId: string): Promise<boolean> {
+  /** Drop this process's scheduled/active Reviewer work for a Session without
+   *  any durable write. Deletion calls this when durable cancellation failed
+   *  and the Session's records are gone, so no timer or worker wakes for it. */
+  discardSession(sessionId: string): void {
     const scheduled = this.timers.get(sessionId);
     if (scheduled) clearTimeout(scheduled);
     this.timers.delete(sessionId);
     this.pendingWakeAt.delete(sessionId);
+    for (const [taskId, controller] of this.active) {
+      if (this.activeSessions.get(taskId) === sessionId) controller.abort();
+    }
+  }
+
+  async cancelSession(sessionId: string): Promise<boolean> {
+    this.discardSession(sessionId);
     const tasks = await this.store.listReviewerAuditTasks(sessionId);
     const activeTaskIds = new Set(tasks
       .filter((item) => item.status === "queued" || item.status === "running")
@@ -219,9 +240,10 @@ export class ReviewerAuditCoordinator {
 
   private latestReportArtifactVersionIds(sessionId: string): string[] {
     return this.store.listArtifacts(sessionId)
-      .filter((artifact) => artifact.createdInSessionId === sessionId)
       .flatMap((artifact) => {
-        const version = this.store.listArtifactVersions(sessionId, artifact.id).at(-1);
+        const version = this.store.listArtifactVersions(sessionId, artifact.id)
+          .filter((candidate) => candidate.sessionId === sessionId)
+          .at(-1);
         return version && isReviewerReportCandidate(artifact, version) ? [version] : [];
       })
       .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt))
@@ -334,13 +356,17 @@ export class ReviewerAuditCoordinator {
 
   private async skipTask(task: ReviewerAuditTask, skipReason: ReviewerSkipReason): Promise<void> {
     await this.publishCheckpoint(task);
-    const settled = await this.store.updateReviewerAuditTask(task.sessionId, task.id, {
+    // Publish the checkpoint before the observable terminal task state, just
+    // like completion. Readers use that state as the durable handoff barrier;
+    // exposing it first lets them observe a skipped task with a running card.
+    await this.settleSkippedCheckpoint({ ...task, skipReason });
+    await this.store.updateReviewerAuditTask(task.sessionId, task.id, {
       finishedAt: new Date().toISOString(), skipReason, status: "skipped",
     });
-    if (settled.status === "skipped") await this.settleSkippedCheckpoint(settled);
   }
 
   private scheduleAt(sessionId: string, dueAt: number): void {
+    if (this.closed) return;
     if (this.draining.has(sessionId)) {
       const pending = this.pendingWakeAt.get(sessionId);
       if (pending === undefined || dueAt < pending) this.pendingWakeAt.set(sessionId, dueAt);
@@ -356,15 +382,15 @@ export class ReviewerAuditCoordinator {
   }
 
   private async drain(sessionId: string): Promise<void> {
-    if (this.draining.has(sessionId)) return;
+    if (this.closed || this.draining.has(sessionId)) return;
     this.draining.add(sessionId);
     let delayedUntil: number | undefined;
     try {
-      while (true) {
+      while (!this.closed) {
         const queued = (await this.store.listReviewerAuditTasks(sessionId))
           .filter((item) => item.status === "queued")
           .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt))[0];
-        if (!queued) return;
+        if (this.closed || !queued) return;
         const ready = (await this.store.listReviewerAuditTasks(sessionId))
           .filter((item) => item.status === "queued" && (!item.notBefore || new Date(item.notBefore).getTime() <= Date.now()))
           // A user-requested audit should never wait behind an automatic one
@@ -464,6 +490,7 @@ export class ReviewerAuditCoordinator {
           }
           controller = new AbortController();
           this.active.set(task.id, controller);
+          this.activeSessions.set(task.id, task.sessionId);
           // [F5] The deep-audit execution reads getModelApiToken synchronously
           // (reviewer credentials reuse the session's main-Agent model), and
           // this drain can be reached with the key unresolved: the resume
@@ -476,7 +503,9 @@ export class ReviewerAuditCoordinator {
           // below: the task fails with the diagnosis, the checkpoint records
           // it, and the rest of the API keeps serving.
           if (task.reviewLevel === "deep") await this.store.ensureSecretKey();
+          if (this.closed) return;
           const outcome = await this.execution.run({ ...running, checkpointPublishedAt: published.checkpointPublishedAt }, controller.signal);
+          if (this.closed) return;
           const settled = await this.store.listReviewerAuditTasks(sessionId);
           const current = settled.find((item) => item.id === task.id);
           if (!current || TERMINAL.has(current.status)) continue;
@@ -500,11 +529,17 @@ export class ReviewerAuditCoordinator {
           // Persist the handoff before declaring the task complete. Otherwise
           // a transient feedback-file failure can leave a completed task with
           // no ready feedback and no retry path.
-          await this.store.appendReviewFeedback(this.feedbackFor(running, reviews));
+          await this.store.appendReviewFeedback(await this.feedbackFor(running, reviews));
+          // The handoff is part of completion. Before it is durable the
+          // checkpoint must remain eligible to settle as failed on an I/O error.
+          await this.store.updateReviewerCheckpointMessage(sessionId, task.checkpointMessageId, {
+            content: reviewerCheckpointPromptContent(reviews), status: "completed",
+          });
           await this.store.updateReviewerAuditTask(sessionId, task.id, {
             finishedAt: new Date().toISOString(), reviewIds, status: "completed",
           });
         } catch (error) {
+          if (this.closed) return;
           const cancelled = Boolean(controller?.signal.aborted) || (error instanceof DOMException && error.name === "AbortError");
           const current = (await this.store.listReviewerAuditTasks(sessionId)).find((item) => item.id === task.id);
           if (!current || TERMINAL.has(current.status)) continue;
@@ -520,11 +555,15 @@ export class ReviewerAuditCoordinator {
             });
           }
         } finally {
-          if (controller) this.active.delete(task.id);
+          if (controller) {
+            this.active.delete(task.id);
+            this.activeSessions.delete(task.id);
+          }
           if (this.automaticTaskId === task.id) this.automaticTaskId = undefined;
         }
       }
     } catch (error) {
+      if (this.closed) return;
       // Session deletion cancels its Reviewer work before removing durable
       // records, but a drain already yielded at an await boundary can resume
       // after that removal. A deleted Session is normal lifecycle churn, not
@@ -572,22 +611,39 @@ export class ReviewerAuditCoordinator {
     return run?.settingsSnapshot.sessionReviewer ?? this.store.getSessionReviewerSpecialistSettings(task.sessionId);
   }
 
-  private feedbackFor(task: ReviewerAuditTask, reviews: ArtifactReviewRun[]): ReviewFeedback {
+  private async feedbackFor(task: ReviewerAuditTask, reviews: ArtifactReviewRun[]): Promise<ReviewFeedback> {
     const findings = reviews.flatMap((review) => review.findings);
     const critical = findings.filter((finding) => finding.severity === "critical").length;
     const warning = findings.filter((finding) => finding.severity === "warning").length;
     const inconclusive = reviews.filter((review) => review.smartStatus === "inconclusive").length;
+    // Keep every finding on the record, critical first so a later consumer
+    // cannot lose the actionable ones to review completion order. The 12-item
+    // budget is applied only when the lead Agent's context is rendered.
+    const orderedFindings = [...findings].sort((left, right) =>
+      (left.severity === "critical" ? 0 : 1) - (right.severity === "critical" ? 0 : 1));
     const feedbackFingerprint = fingerprint({
       artifactVersionIds: task.artifactVersionIds,
       policy: READ_ONLY_FEEDBACK_POLICY,
       reviewIds: reviews.map((review) => review.id),
     });
+    // The source Run may still be live while the review completes. The Run's
+    // model loop polls ready feedback and takes it at the next turn boundary;
+    // otherwise it waits for the next user request's initial snapshot.
+    const sourceRun = task.sourceRunId ? await this.store.getSessionRun(task.sessionId, task.sourceRunId) : undefined;
+    const live = sourceRun?.status === "running";
+    const decidedAt = new Date().toISOString();
     return {
       artifactVersionIds: task.artifactVersionIds,
-      createdAt: new Date().toISOString(),
+      createdAt: decidedAt,
+      delivery: {
+        decidedAt,
+        reason: live ? "live_run_waiting_for_turn_boundary" : "run_not_live",
+        ...(sourceRun ? { runId: sourceRun.id } : {}),
+        status: "deferred",
+      },
       feedbackFingerprint,
       id: randomUUID(),
-      findings: findings.slice(0, 12).map((finding) => ({
+      findings: orderedFindings.map((finding) => ({
         code: finding.code,
         evidenceRefs: finding.evidenceRefs.slice(0, 8),
         message: finding.message.slice(0, 500),
@@ -597,7 +653,7 @@ export class ReviewerAuditCoordinator {
       reviewIds: reviews.map((review) => review.id),
       sessionId: task.sessionId,
       // Every completed review is handed to the lead Agent as read-only
-      // evidence at the next user-request boundary.
+      // evidence at the next user-request boundary or the live Run's next turn.
       status: "ready",
       summary: { critical, inconclusive, warning },
       taskId: task.id,

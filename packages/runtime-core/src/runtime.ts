@@ -73,6 +73,34 @@ export interface ContextRecovery {
   reason: "model-input-overflow" | "output-limit" | "preamble";
 }
 
+export interface ContextInputBudgetDetails {
+  /** Conservative estimate of the rendered model input. */
+  estimatedInputTokens: number;
+  /** Effective input ceiling after output reservation. */
+  maxInputTokens: number;
+  modelContextTokens?: number;
+  outputReserveTokens?: number;
+  windowTokens?: number;
+}
+
+/**
+ * Raised by a ContextAssembler when its own estimate exceeds the effective
+ * input budget. Carrying structured figures lets the runtime enter the same
+ * one-shot recovery path as a provider-side context-window overflow.
+ */
+export class ContextInputBudgetError extends Error {
+  readonly code = "CONTEXT_INPUT_BUDGET_EXCEEDED";
+  readonly details: ContextInputBudgetDetails;
+
+  constructor(details: ContextInputBudgetDetails) {
+    super(
+      `Required model input needs approximately ${details.estimatedInputTokens} tokens, exceeding the model-aware input budget ${details.maxInputTokens} after output reservation`,
+    );
+    this.name = "ContextInputBudgetError";
+    this.details = details;
+  }
+}
+
 export interface ContextAssembler<TMessage extends RuntimeMessage, TModelInput> {
   assemble(input: {
     history: readonly TMessage[];
@@ -145,6 +173,27 @@ export type AgentLoopPhase =
   | "cancelled"
   | "failed";
 
+/** A tool-level loop guard stopped a repeated call and the run must not continue. */
+interface ToolLoopStop {
+  attempts?: number;
+  message?: string;
+}
+
+function findToolLoopStop(results: readonly ToolDispatchResult<RuntimeMessage>[]): ToolLoopStop | undefined {
+  for (const result of results) {
+    if (!result.isError || typeof result.details !== "object" || result.details === null) continue;
+    const error = (result.details as { error?: unknown }).error;
+    if (typeof error !== "object" || error === null) continue;
+    const record = error as { attempts?: unknown; code?: unknown; message?: unknown };
+    if (record.code !== "TOOL_LOOP_DETECTED") continue;
+    return {
+      ...(typeof record.attempts === "number" ? { attempts: record.attempts } : {}),
+      ...(typeof record.message === "string" ? { message: record.message } : {}),
+    };
+  }
+  return undefined;
+}
+
 export interface AgentLoopState<TMessage extends RuntimeMessage> {
   history: TMessage[];
   phase: AgentLoopPhase;
@@ -197,6 +246,10 @@ export type RunEvent<TUsage> =
   | { call: RuntimeToolCall; type: "tool_execution_start" }
   | { call: RuntimeToolCall; content: string; details?: unknown; isError: boolean; type: "tool_execution_end" }
   | { type: "model_usage"; usage: TUsage }
+  /** Messages the reader sent while this run was working entered the history at
+   *  this turn boundary. `count` is how many; the messages themselves are the
+   *  caller's (they were pulled from it), so the event stays a signal. */
+  | { count: number; turn: number; type: "user_message_inserted" }
   | { attempt: number; reason: ContextRecovery["reason"]; turn: number; type: "context_recovery" }
   /** The continuation itself ended on another preamble; no further invocation. */
   | { type: "completed"; preamblePersisted?: boolean; truncated?: boolean; usage?: TUsage };
@@ -299,6 +352,35 @@ export interface AgentLoopOptions<TMessage extends RuntimeMessage, TModelInput, 
   /** Called only after the tool batch and its durable Step have committed. */
   suspendAfterTurn?: (input: { turn: number; history: TMessage[] }) => boolean | Promise<boolean>;
   /**
+   * User messages that arrived while this run was working, to be taken in at
+   * the next turn boundary.
+   *
+   * A message the reader sends "now" — rather than waiting for the head of the
+   * queue — has to enter the conversation the model is already having, not
+   * start a second run beside it. The loop is the only place that can do that:
+   * it owns `state.history`, and a boundary is the only moment where a message
+   * lands between two turns instead of cutting one in half.
+   *
+   * The loop calls this once per turn, after `beforeTurn` has observed the
+   * history and before the assembler reads it, and appends whatever comes back
+   * to `state.history`. Returning nothing is the ordinary case (most turns have
+   * no message waiting) and costs nothing beyond the call.
+   *
+   * It is a pull, not a push, and deliberately so: an external caller must not
+   * be able to reach into `state.history` between turns, because the durable
+   * Step and the assembler both read that array and a write landing between
+   * them would describe a history the model never saw. `beforeTurn` was the
+   * tempting place for this and cannot do it — it receives a clone and returns
+   * `void`, so it can observe a boundary but never cross one.
+   *
+   * These are ordinary user messages: they are not recovery feedback, and the
+   * loop gives them no special treatment after inserting them. Whatever they
+   * turn out to be — a new instruction, a correction, an answer to a question
+   * the model asked — is the caller's business, and the model reads them the
+   * same way it reads anything else the reader typed.
+   */
+  pendingUserMessages?: () => TMessage[];
+  /**
    * How to add one turn's usage to the run's running total.
    *
    * `usage` on the result used to be the last turn's figure, overwritten every
@@ -372,39 +454,78 @@ export class AgentLoop<TMessage extends RuntimeMessage, TModelInput, TUsage> {
         this.raiseForAbort(signal);
         if (this.options.turnLifecycle) await this.options.turnLifecycle.beforeTurn({ turn, history: structuredClone(this.state.history) });
         this.raiseForAbort(signal);
+        // A reader's "send now" lands here, between two turns: the previous
+        // turn's assistant message and tool results are already in the
+        // history, and the assembler below has not looked at it yet. Inserting
+        // before the assembler is what makes the message part of this turn
+        // rather than something the model is told about a turn later.
+        //
+        // The pull is drained, not sampled: two presses in one boundary both
+        // belong to this turn, in the order the reader made them, and leaving
+        // either behind would deliver it against the following turn's history
+        // — a message that reads as an answer to work it never saw.
+        const arriving = this.options.pendingUserMessages?.() ?? [];
+        if (arriving.length > 0) {
+          this.state.history.push(...structuredClone(arriving));
+          this.emit({ type: "user_message_inserted", turn, count: arriving.length });
+        }
         this.transition("assembling_context", turn);
-        let assembly = await this.options.contextAssembler.assemble({
-          history: this.state.history,
-          signal,
-          turn,
-          onProgress,
-        });
-        this.raiseForAbort(signal);
-        this.state.history = [...assembly.history];
-        if (this.options.turnLifecycle) await this.options.turnLifecycle.afterAssembly({ turn, assembly: structuredClone(assembly) });
-        this.raiseForAbort(signal);
-
-        this.transition("calling_model", turn);
+        const assembleForTurn = async (recovery?: ContextRecovery) => {
+          const assembled = await this.options.contextAssembler.assemble({
+            history: this.state.history,
+            ...(recovery ? { recovery } : {}),
+            signal,
+            turn,
+            onProgress,
+          });
+          this.raiseForAbort(signal);
+          this.state.history = [...assembled.history];
+          if (this.options.turnLifecycle) await this.options.turnLifecycle.afterAssembly({ turn, assembly: structuredClone(assembled) });
+          this.raiseForAbort(signal);
+          return assembled;
+        };
+        const isInputOverflow = (error: unknown): boolean =>
+          error instanceof ContextInputBudgetError
+          || Boolean(this.options.modelClient.isInputTooLargeError?.(error));
+        const recoverFromInputOverflow = async (): Promise<ContextAssembly<TMessage, TModelInput>> => {
+          if (this.state.phase !== "assembling_context") this.transition("assembling_context", turn);
+          recoveryAttempt += 1;
+          this.emit({ type: "context_recovery", attempt: recoveryAttempt, reason: "model-input-overflow", turn });
+          const recovered = await assembleForTurn({ attempt: recoveryAttempt, reason: "model-input-overflow" });
+          this.transition("calling_model", turn);
+          return recovered;
+        };
+        // The assembler's own model-aware budget check runs before the provider
+        // call. Treat it like a provider-side overflow: one forced rebuild, then
+        // surface the failure if the rebuilt input still cannot fit.
+        let assembly!: ContextAssembly<TMessage, TModelInput>;
+        let prepared: ContextAssembly<TMessage, TModelInput> | undefined;
+        try {
+          prepared = await this.options.contextAssembler.assemble({
+            history: this.state.history,
+            signal,
+            turn,
+            onProgress,
+          });
+        } catch (error) {
+          if (!isInputOverflow(error) || signal.aborted) throw error;
+          assembly = await recoverFromInputOverflow();
+        }
+        if (prepared) {
+          assembly = prepared;
+          this.raiseForAbort(signal);
+          this.state.history = [...assembly.history];
+          if (this.options.turnLifecycle) await this.options.turnLifecycle.afterAssembly({ turn, assembly: structuredClone(assembly) });
+          this.raiseForAbort(signal);
+          this.transition("calling_model", turn);
+        }
         this.emit({ type: "turn_start", turn });
         let modelTurn: ModelTurn<TMessage, TUsage>;
         try {
           modelTurn = await this.invokeModel(assembly.modelInput, signal, turn, onProgress);
         } catch (error) {
-          if (!this.options.modelClient.isInputTooLargeError?.(error) || signal.aborted) throw error;
-          this.transition("assembling_context", turn);
-          recoveryAttempt += 1;
-          this.emit({ type: "context_recovery", attempt: recoveryAttempt, reason: "model-input-overflow", turn });
-          assembly = await this.options.contextAssembler.assemble({
-            history: this.state.history,
-            recovery: { attempt: recoveryAttempt, reason: "model-input-overflow" },
-            signal,
-            turn,
-            onProgress,
-          });
-          this.state.history = [...assembly.history];
-          if (this.options.turnLifecycle) await this.options.turnLifecycle.afterAssembly({ turn, assembly: structuredClone(assembly) });
-          this.raiseForAbort(signal);
-          this.transition("calling_model", turn);
+          if (!isInputOverflow(error) || signal.aborted) throw error;
+          assembly = await recoverFromInputOverflow();
           modelTurn = await this.invokeModel(assembly.modelInput, signal, turn, onProgress);
         }
         if (modelTurn.usage !== undefined) recordUsage(modelTurn.usage);
@@ -527,6 +648,14 @@ export class AgentLoop<TMessage extends RuntimeMessage, TModelInput, TUsage> {
         this.raiseForAbort(signal);
         if (this.options.turnLifecycle) await this.options.turnLifecycle.afterTurn({ turn, history: structuredClone(this.state.history), modelTurn, results });
         this.raiseForAbort(signal);
+        const loopStop = findToolLoopStop(results);
+        if (loopStop) {
+          const attempts = loopStop.attempts === undefined ? "" : ` after ${loopStop.attempts} identical calls`;
+          throw new Error(
+            `Tool loop detected (TOOL_LOOP_DETECTED)${attempts}; stopping the run before another model turn.`
+            + `${loopStop.message ? ` ${loopStop.message}` : ""}`,
+          );
+        }
         if (await this.options.suspendAfterTurn?.({ turn, history: structuredClone(this.state.history) })) {
           this.raiseForAbort(signal);
           this.transition("suspended", turn);
@@ -600,6 +729,7 @@ export class RuntimeBuilder<TMessage extends RuntimeMessage, TModelInput, TUsage
   private preambleRecovery?: AgentLoopOptions<TMessage, TModelInput, TUsage>["preambleRecovery"];
   private suspendAfterTurn?: AgentLoopOptions<TMessage, TModelInput, TUsage>["suspendAfterTurn"];
   private accumulateUsage?: AgentLoopOptions<TMessage, TModelInput, TUsage>["accumulateUsage"];
+  private pendingUserMessages?: AgentLoopOptions<TMessage, TModelInput, TUsage>["pendingUserMessages"];
 
   withContextAssembler(value: ContextAssembler<TMessage, TModelInput>): this { this.contextAssembler = value; return this; }
   withEventSink(value: RunEventSink<TUsage>): this { this.eventSink = value; return this; }
@@ -613,6 +743,14 @@ export class RuntimeBuilder<TMessage extends RuntimeMessage, TModelInput, TUsage
   withPreambleRecovery(value: AgentLoopOptions<TMessage, TModelInput, TUsage>["preambleRecovery"]): this { this.preambleRecovery = value; return this; }
   withSuspendAfterTurn(value: AgentLoopOptions<TMessage, TModelInput, TUsage>["suspendAfterTurn"]): this { this.suspendAfterTurn = value; return this; }
   withAccumulateUsage(value: AgentLoopOptions<TMessage, TModelInput, TUsage>["accumulateUsage"]): this { this.accumulateUsage = value; return this; }
+  /**
+   * The turn boundary's pull. Spelled out here rather than left to the caller's
+   * object literal because a builder is a closed list: a composition that names
+   * a port the builder does not carry is silently dropped, and the loop then
+   * runs with that port absent — which reads as "the boundary delivered
+   * nothing" rather than as the wiring fault it is.
+   */
+  withPendingUserMessages(value: AgentLoopOptions<TMessage, TModelInput, TUsage>["pendingUserMessages"]): this { this.pendingUserMessages = value; return this; }
 
   build(): AgentLoop<TMessage, TModelInput, TUsage> {
     const missing = [
@@ -635,6 +773,7 @@ export class RuntimeBuilder<TMessage extends RuntimeMessage, TModelInput, TUsage
       ...(this.preambleRecovery ? { preambleRecovery: this.preambleRecovery } : {}),
       ...(this.suspendAfterTurn ? { suspendAfterTurn: this.suspendAfterTurn } : {}),
       ...(this.accumulateUsage ? { accumulateUsage: this.accumulateUsage } : {}),
+      ...(this.pendingUserMessages ? { pendingUserMessages: this.pendingUserMessages } : {}),
     });
   }
 }

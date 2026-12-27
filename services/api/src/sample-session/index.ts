@@ -18,7 +18,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 
-import { CasStore, sha256, sha256File } from "@sciencediscovery/cas";
+import { CasStore, sha256, sha256File, VersionStore } from "@sciencediscovery/cas";
 import type {
   ArtifactOrigin,
   ArtifactOriginMeta,
@@ -78,6 +78,23 @@ interface SampleArtifact {
   version: number;
 }
 
+/** One recorded model-input snapshot, with the compact records the trajectory
+ *  reader needs to attach it to its request. */
+interface SampleContext {
+  /** The `contextRef` digest in the shipped run streams. */
+  recordedDigest: string;
+  /** `main:__SESSION_ID__` or `subagent:<id>`. */
+  agentId: string;
+  /** The model's own run id, used as the state's trajectory id. */
+  runId?: string;
+  turn: number;
+  modelContext: {
+    digest: string;
+    mediaType: string;
+    size: number;
+  };
+}
+
 interface SampleSession {
   /** The workspace's text files, by the path the store reads them from. */
   files: Record<string, string>;
@@ -87,6 +104,9 @@ interface SampleSession {
   encoded: Record<string, string>;
   /** The artifacts the analysis published, oldest version first. */
   artifacts: SampleArtifact[];
+  /** Complete model input snapshots, once per request. Absent on older
+   *  payloads, whose run streams are shipped without them. */
+  contexts?: SampleContext[];
   projectName: string;
   sessionTitle: string;
 }
@@ -187,10 +207,19 @@ function parseStream(text: string): RunStreamEvent[] {
  * question names its input table, and a question that arrives with no card
  * looks like the table was always there.
  */
-const SAMPLE_ATTACHMENTS = ["subspace_score_table.csv"] as const;
+const SAMPLE_ATTACHMENT_CANDIDATES = ["subspace_score_table.csv", "data/subspace_score_table.csv"] as const;
 
 /** When the recorded reader asked their first question, in the recording's
  *  own clock. `undefined` when the payload has no readable transcript. */
+function firstQuestionAtIn(messages: ReadonlyArray<{ createdAt?: unknown; kind?: unknown; role?: unknown }>): string | undefined {
+  // The transcript's own definition of a question: a user row that is a
+  // message, not one of the runtime notices stored under the same role.
+  const question = messages.find((message) => message.role === "user"
+    && (message.kind === undefined || message.kind === "message")
+    && typeof message.createdAt === "string" && !Number.isNaN(Date.parse(message.createdAt)));
+  return typeof question?.createdAt === "string" ? question.createdAt : undefined;
+}
+
 function firstQuestionAt(sample: SampleSession): string | undefined {
   const text = sample.files["messages/__SESSION_ID__.json"];
   if (text === undefined) return undefined;
@@ -200,12 +229,7 @@ function firstQuestionAt(sample: SampleSession): string | undefined {
   } catch {
     return undefined;
   }
-  // The transcript's own definition of a question: a user row that is a
-  // message, not one of the runtime notices stored under the same role.
-  const question = messages.find((message) => message.role === "user"
-    && (message.kind === undefined || message.kind === "message")
-    && typeof message.createdAt === "string" && !Number.isNaN(Date.parse(message.createdAt)));
-  return typeof question?.createdAt === "string" ? question.createdAt : undefined;
+  return firstQuestionAtIn(messages);
 }
 
 /** The bytes the payload ships for one workspace path. The payload names files
@@ -215,6 +239,16 @@ function sampleWorkspaceBytes(sample: SampleSession, path: string): string | und
   const suffix = `/workspace/${path}`;
   const key = Object.keys(sample.files).find((candidate) => candidate.endsWith(suffix));
   return key === undefined ? undefined : sample.files[key];
+}
+
+/** A payload's own copy of the input table, including the layout the other
+ *  payload version shipped, so the byte check still applies during repair. */
+function sampleAttachmentBytes(sample: SampleSession, path: string): string | undefined {
+  const direct = sampleWorkspaceBytes(sample, path);
+  if (direct !== undefined) return direct;
+  const alternate = path === "subspace_score_table.csv" ? "data/subspace_score_table.csv"
+    : path === "data/subspace_score_table.csv" ? "subspace_score_table.csv" : undefined;
+  return alternate === undefined ? undefined : sampleWorkspaceBytes(sample, alternate);
 }
 
 /**
@@ -238,18 +272,18 @@ async function seedAttachments(
   store: SessionStore,
   session: { id: string; projectId: string; title: string },
   sample: SampleSession,
+  askedAt: string | undefined = firstQuestionAt(sample),
 ): Promise<void> {
-  const askedAt = firstQuestionAt(sample);
   if (askedAt === undefined) return;
   const recordedAt = new Date(Date.parse(askedAt) - 1).toISOString();
   const workspaceRoot = store.workspacePath(session.id);
   const snapshots: WorkspaceFileProvenance[] = [];
-  for (const path of SAMPLE_ATTACHMENTS) {
+  for (const path of SAMPLE_ATTACHMENT_CANDIDATES) {
     const target = resolve(workspaceRoot, path);
     if (!existsSync(target)) continue;
     const current = store.getWorkspaceFileProvenance(session.id, path)?.currentRevision;
     if (current !== undefined && current.origin !== "unknown") continue;
-    const expected = sampleWorkspaceBytes(sample, path);
+    const expected = sampleAttachmentBytes(sample, path);
     if (expected !== undefined && await sha256File(target) !== sha256(Buffer.from(expected, "utf8"))) continue;
     const metadata = await stat(target);
     const fileId = randomUUID();
@@ -303,12 +337,22 @@ async function repairSampleAttachments(store: SessionStore, marker: string): Pro
     if (!sessionId) return;
     const session = store.getSession(sessionId);
     if (session === undefined) return;
-    // The common boot after the repair has happened: the first attachment is
-    // already attributed, so decompressing the payload to say so again would
-    // spend the sample's whole cost on a no-op.
-    const current = store.getWorkspaceFileProvenance(session.id, SAMPLE_ATTACHMENTS[0])?.currentRevision;
-    if (current !== undefined && current.origin !== "unknown") return;
-    await seedAttachments(store, session, sampleSession());
+    // The common boot after the repair has happened: the attachment the
+    // payload ships is already attributed, so decompressing the payload to say
+    // so again would spend the sample's whole cost on a no-op.
+    const workspaceRoot = store.workspacePath(session.id);
+    const present = SAMPLE_ATTACHMENT_CANDIDATES.filter((path) => existsSync(resolve(workspaceRoot, path)));
+    if (present.length === 0) return;
+    if (present.every((path) => {
+      const current = store.getWorkspaceFileProvenance(session.id, path)?.currentRevision;
+      return current !== undefined && current.origin !== "unknown";
+    })) return;
+    const sample = sampleSession();
+    // An existing install's transcript keeps its own question time; stamping
+    // the upload with the new payload's question would place it after that
+    // session's only user turn, where the composer never draws it.
+    const storedAskedAt = firstQuestionAtIn(await store.readMessages(session.id));
+    await seedAttachments(store, session, sample, storedAskedAt ?? firstQuestionAt(sample));
   } catch (error) {
     apiLog.warn("sample_attachment_repair_failed", {
       reason: error instanceof Error ? error.message : String(error),
@@ -322,6 +366,47 @@ async function repairSampleAttachments(store: SessionStore, marker: string): Pro
  * Returns whether anything was written. Never throws: a sample that cannot be
  * written is a missing convenience, not a reason to refuse to start.
  */
+/**
+ * Rebuild the CAS records a model-input snapshot hangs from.
+ *
+ * The payload ships the complete ModelContextSnapshot bytes, but not the large
+ * ContextAssemblyRecord/AgentStateSnapshot closure the recording used. For each
+ * request this creates a compact assembly whose state only identifies the new
+ * Session's Agent, plus the recorded model context. The run streams' old
+ * contextRefs are then rewritten to these records, so the trajectory reader can
+ * show the request input without carrying the recording host's full state.
+ */
+async function seedSampleContexts(
+  store: SessionStore,
+  sessionId: string,
+  projectId: string,
+  contexts: readonly SampleContext[] | undefined,
+): Promise<Map<string, { digest: string; size: number }>> {
+  const renames = new Map<string, { digest: string; size: number }>();
+  if (contexts === undefined) return renames;
+  const versions = new VersionStore(store.dataDir);
+  for (const context of contexts) {
+    const agentId = context.agentId.split("__SESSION_ID__").join(sessionId).split("__PROJECT_ID__").join(projectId);
+    const state = await versions.putJsonRecord("AgentStateSnapshot", {
+      agentId,
+      ...(context.runId === undefined ? {} : { trajectoryId: context.runId }),
+      turn: context.turn,
+    });
+    const assembly = await versions.putJsonRecord("ContextAssemblyRecord", {
+      turn: context.turn,
+      state,
+      modelContext: {
+        digest: `sha256:${context.modelContext.digest}`,
+        mediaType: context.modelContext.mediaType,
+        pool: "agent-state",
+        size: context.modelContext.size,
+      },
+    });
+    renames.set(context.recordedDigest, { digest: assembly.digest.replace(/^sha256:/, ""), size: assembly.size });
+  }
+  return renames;
+}
+
 export async function seedSampleSession(store: SessionStore): Promise<boolean> {
   const marker = resolve(store.dataDir, SAMPLE_SESSION_MARKER);
   if (existsSync(marker)) {
@@ -340,29 +425,42 @@ export async function seedSampleSession(store: SessionStore): Promise<boolean> {
   let created: Project | undefined;
   try {
     const sample = sampleSession();
-    // Streams retain their inline transcript, but a recording must not claim
-    // that this install owns state objects the published sample did not ship.
-    // Trajectory readers can then show their existing unavailable-context
-    // warning and export the recorded events without dereferencing absent CAS.
-    const shipped = new Set([...Object.keys(sample.files), ...Object.keys(sample.encoded)]);
-    for (const [path, text] of Object.entries(sample.files)) {
-      if (!path.startsWith("run-events/") || !path.endsWith(".jsonl")) continue;
-      sample.files[path] = text.split("\n").map((line) => line.trim() ? JSON.stringify(JSON.parse(line, (key, value: unknown) => {
-        if (key.endsWith("Ref") && value && typeof value === "object" && "pool" in value && value.pool === "agent-state" && "digest" in value && typeof value.digest === "string") {
-          if (!shipped.has(`versioning/agent-state/blobs/sha256/${value.digest.replace(/^sha256:/, "")}`)) return undefined;
-        }
-        return value;
-      })) : line).join("\n");
-    }
     const project = await store.createProject(sample.projectName);
     created = project;
     const session = await store.createSession(project.id, sample.sessionTitle, {}, {}, {
       allowUnconfiguredModel: true,
     });
     const ids = { dataDir: store.dataDir, projectId: project.id, sessionId: session.id };
+    const contextRenames = await seedSampleContexts(store, session.id, project.id, sample.contexts);
+    // Streams retain their inline transcript, but a recording must not claim
+    // that this install owns state objects the published sample did not ship.
+    // A compact context shim replaces the recording host's assembly/state and
+    // keeps the full model-input snapshot; every other absent ref is stripped.
+    const shipped = new Set([...Object.keys(sample.files), ...Object.keys(sample.encoded)]);
+    for (const [path, text] of Object.entries(sample.files)) {
+      if (!path.startsWith("run-events/") || !path.endsWith(".jsonl")) continue;
+      sample.files[path] = text.split("\n").map((line) => line.trim() ? JSON.stringify(JSON.parse(line, (key, value: unknown) => {
+        if (key.endsWith("Ref") && value && typeof value === "object" && "pool" in value && value.pool === "agent-state" && "digest" in value && typeof value.digest === "string") {
+          const ref = value as { digest: string; size?: number };
+          const digest = ref.digest.replace(/^sha256:/, "");
+          if (key === "contextRef") {
+            const rename = contextRenames.get(digest);
+            if (rename !== undefined) {
+              ref.digest = `sha256:${rename.digest}`;
+              ref.size = rename.size;
+              return ref;
+            }
+          }
+          if (!shipped.has(`versioning/agent-state/blobs/sha256/${digest}`)) return undefined;
+        }
+        return value;
+      })) : line).join("\n");
+    }
     const artifactIds = await seedArtifacts(store, session.id, sample.artifacts);
     for (const [path, text] of Object.entries(sample.files)) {
-      const filled = fillSampleSession(text, ids);
+      // CAS records are hash-addressed and the packer already neutralised
+      // their contents; placeholder rewriting would invalidate their digests.
+      const filled = path.startsWith("versioning/") ? text : fillSampleSession(text, ids);
       // Only the transcript carries chip references. A run stream is a
       // recording of what happened, and its artifact events are snapshots of
       // the ids the run minted — rewriting those would make the recording

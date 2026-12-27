@@ -16,6 +16,8 @@ import { createTest } from "../../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +27,7 @@ import type { LogFields, OperationalLogger } from "@sciencediscovery/operational
 import type { McpInvokeRequest, ResolvedProxy } from "@sciencediscovery/schema";
 
 import { effectiveRouting, loadExtensionsConfig } from "./extensions-config.js";
-import { McpNodeClient, proxyEnvOverlay, readFailureEnvelope, resolveMcpPython, sourceHttpFailure, ToolReportedError } from "./node-client.js";
+import { McpNodeClient, mcpTimeoutBudgetMs, proxyEnvOverlay, readFailureEnvelope, resolveMcpPython, sourceHttpFailure, ToolReportedError } from "./node-client.js";
 
 const SDK_SERVER = import.meta.resolve("@modelcontextprotocol/sdk/server/index.js");
 const SDK_STDIO = import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js");
@@ -68,6 +70,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     statusCode: text === "http429" ? 429 : 406, endpoint: "https://user:password@export.arxiv.org/api/query?token=secret", failureScope: "endpoint", retryAfterMs: 7000,
   }) }] };
   if (text === "explode") return { content: [{ type: "text", text: "synthetic failure" }], isError: true };
+  if (text.startsWith("classify:")) return { content: [{ type: "text", text: text.slice("classify:".length) }], isError: true };
   if (text === "large-error") return { content: [{ type: "text", text: "x".repeat(5_000) }], isError: true };
   if (text === "typed-precedence" || text === "typed-http-code" || text === "typed-http-404") return {
     isError: true,
@@ -411,6 +414,7 @@ test("the already-merged transport marker becomes typed facts", async () => {
     assert.equal(attempt.status, "transport-error");
     assert.equal(attempt.failure?.kind, "transport");
     assert.equal(attempt.failure?.exception, "ConnectError");
+    assert.equal(attempt.failure?.method, "GET", "the marker's method survives the reader");
     assert.equal(attempt.upstream, undefined);
   } finally {
     await client.close();
@@ -439,6 +443,25 @@ test("typed failures control classification, retries and attribution before conf
     assert.equal(http404.attempts[0]?.status, "semantic-error");
     assert.equal(http404.attempts[0]?.failure?.failureKind, "unreachable");
     assert.deepEqual(http404.attempts[0]?.upstream, { statusCode: 404, endpoint: "https://api.example.org", failureScope: "endpoint" });
+  } finally { await client.close(); }
+});
+
+test("a transport envelope the server itself reported does not close the stdio session", async () => {
+  const recorded = recordingLogger();
+  const { client } = fixtureClient(recorded.logger);
+  try {
+    const response = await client.invoke(invokeRequest({ text: "typed-precedence" }));
+    assert.equal(response.attempts.at(-1)?.status, "transport-error");
+    assert.equal(response.attempts.at(-1)?.failure?.failureKind, "unreachable");
+    // The stdio server answered with its own transport envelope (its upstream
+    // is unreachable); the session is healthy and must stay open, or every
+    // poll of a waiting source would respawn the bridge.
+    assert.equal(recorded.events.some((entry) => entry.event === "mcp_connection_closed"
+      && entry.fields.reason === "transport_error"), false);
+    const again = await client.invoke(invokeRequest({ text: "hello" }));
+    assert.equal(again.isError, false);
+    assert.equal(recorded.events.filter((entry) => entry.event === "mcp_connection_started").length, 1,
+      "the session is reused, not reconnected");
   } finally { await client.close(); }
 });
 
@@ -476,6 +499,10 @@ test("failure blocks and envelopes are sanitized without mutating the server pay
   assert.deepEqual({ blocks, structured }, original);
   assert.equal(readFailureEnvelope(structured)?.endpoint, "https://api.example.org");
   assert.equal(readFailureEnvelope({ ...structured, endpoint: "file:///private" })?.endpoint, undefined);
+  // #2114: an HTTP method is copied in a bounded, normalized form and never as
+  // whatever an untrusted producer chose to put in that key.
+  assert.equal(readFailureEnvelope({ ...structured, method: "post" })?.method, "POST");
+  assert.equal(readFailureEnvelope({ ...structured, method: "POST /private" })?.method, undefined);
 });
 
 test("unknown server rejects with a 404-tagged error", async () => {
@@ -821,6 +848,25 @@ test("stdio HTTP failures retain typed status and Retry-After with sanitized end
   } finally { await client.close(); }
 });
 
+test("text failure classification ignores 429 inside URL ports while matching HTTP and colon status forms", async () => {
+  const { client } = fixtureClient();
+  try {
+    for (const [message, expected] of [
+      ["Error: fetch failed for http://127.0.0.1:42913/", "semantic-error"],
+      ["Error: fetch failed for http://127.0.0.1:429/", "semantic-error"],
+      ["Error: HTTP 429 too many requests", "rate-limited"],
+      ['{"status":429}', "rate-limited"],
+      ["status:429", "rate-limited"],
+    ] as const) {
+      const request = invokeRequest({ text: `classify:${message}` });
+      request.execution.retryPolicy.maxAttempts = 1;
+      const response = await client.invoke(request);
+      assert.equal(response.isError, true, message);
+      assert.equal(response.attempts[0]!.status, expected, message);
+    }
+  } finally { await client.close(); }
+});
+
 test("HTTP metadata rejects malformed envelopes and never infers endpoint refusal from prose", () => {
   assert.equal(sourceHttpFailure("HTTP 406 from export.arxiv.org"), undefined);
   for (const value of [null, { statusCode: 406, endpoint: "bad", failureScope: "endpoint" },
@@ -845,4 +891,345 @@ test("endpoint and credential scope is stable across clients and changes when ef
     assert.doesNotMatch(original, /credential-a/);
     await sibling.close();
   } finally { await client.close(); }
+});
+
+/** Local streamable-HTTP MCP server whose `tools/call` can be made to fail. */
+type FaultMode = "ok" | "close" | "delay" | "rpc-error";
+
+async function faultClient(options: {
+  oauth?: unknown;
+  toolCallTimeoutSeconds?: number;
+  url?: (origin: string) => string;
+} = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-node-fault-"));
+  const state = { calls: 0, releases: [] as Array<() => void> };
+  let mode: FaultMode = "ok";
+  const server = createServer(async (request, response) => {
+    if (request.method === "DELETE") { response.writeHead(200); response.end(); return; }
+    if (request.method !== "POST") { response.writeHead(405); response.end(); return; }
+    let raw = "";
+    for await (const part of request) raw += String(part);
+    const rpc = raw ? JSON.parse(raw) as { id?: unknown; method?: string } : {};
+    if (rpc.id === undefined) { response.writeHead(202); response.end(); return; }
+    if (rpc.method === "initialize") {
+      response.writeHead(200, { "content-type": "application/json", "mcp-session-id": "fault-session" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {
+        capabilities: { tools: {} }, protocolVersion: "2025-06-18", serverInfo: { name: "Fault", version: "1" } } }));
+      return;
+    }
+    if (rpc.method === "tools/list") {
+      response.writeHead(200, { "content-type": "application/json", "mcp-session-id": "fault-session" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {
+        tools: [{ inputSchema: { type: "object" }, name: "fault_tool" }] } }));
+      return;
+    }
+    if (rpc.method !== "tools/call") { response.writeHead(400); response.end(); return; }
+    state.calls += 1;
+    if (mode === "close") { request.socket.destroy(); return; }
+    if (mode === "delay") {
+      // Hold the answer past the client's deadline, then answer anyway.
+      await new Promise<void>((release) => { state.releases.push(release); });
+      if (!response.destroyed) { response.writeHead(200, { "content-type": "application/json" }); response.end("{}"); }
+      return;
+    }
+    if (mode === "rpc-error") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32602, message: "invalid params" } }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "done" }] } }));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const configPath = join(dir, "extensions_config.json");
+  writeFileSync(configPath, JSON.stringify({ mcpServers: {
+    fault: {
+      enabled: true,
+      type: "http",
+      url: options.url ? options.url(origin) : `${origin}/mcp`,
+      ...(options.toolCallTimeoutSeconds !== undefined ? { tool_call_timeout: options.toolCallTimeoutSeconds } : {}),
+    },
+  } }));
+  const client = new McpNodeClient(() => loadExtensionsConfig(configPath),
+    options.oauth as never, undefined);
+  const stop = async () => {
+    await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
+  };
+  return {
+    client,
+    origin,
+    state,
+    setMode: (next: FaultMode) => { mode = next; },
+    release: () => { for (const release of state.releases.splice(0)) release(); },
+    stop,
+    cleanup: async () => {
+      await client.close();
+      await stop();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function faultRequest(): McpInvokeRequest {
+  const request = invokeRequest({});
+  request.serverId = "fault";
+  request.toolName = "fault_tool";
+  request.execution.retryPolicy.maxAttempts = 1;
+  return request;
+}
+
+test("#2114: a refused MCP port is a transport failure with a typed envelope", async () => {
+  const fixture = await faultClient();
+  try {
+    await fixture.stop();
+    const response = await fixture.client.invoke(faultRequest());
+    assert.equal(response.isError, true);
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "transport-error", "a refused connection is not a semantic refusal");
+    assert.equal(attempt.errorCode, "TRANSPORT_ERROR");
+    assert.equal(attempt.upstream, undefined, "a transport fault invents no provider status");
+    assert.equal(attempt.failure?.kind, "transport");
+    assert.equal(attempt.failure?.failureKind, "refused");
+    assert.equal(attempt.failure?.exception, "ECONNREFUSED");
+    assert.equal(attempt.failure?.endpoint, fixture.origin, "the envelope carries the origin");
+    assert.equal(attempt.failure?.method, "POST");
+    assert.equal(attempt.failure?.failureScope, "unknown");
+    assert.equal(attempt.failure?.budgetS, undefined, "only a timeout carries a budget");
+    assert.doesNotMatch(JSON.stringify(attempt), /\/mcp|fault-session/,
+      "the configured path never reaches the record");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: a socket dropped during tools/call is a transport failure, not semantic", async () => {
+  const fixture = await faultClient();
+  try {
+    fixture.setMode("close");
+    const response = await fixture.client.invoke(faultRequest());
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "transport-error");
+    assert.equal(attempt.errorCode, "TRANSPORT_ERROR");
+    assert.equal(attempt.failure?.kind, "transport");
+    assert.equal(attempt.failure?.failureKind, "connection");
+    assert.equal(attempt.failure?.endpoint, fixture.origin);
+    assert.equal(attempt.failure?.method, "POST");
+    assert.equal(attempt.failure?.budgetS, undefined);
+    assert.equal(fixture.state.calls, 1, "the call did reach the server");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: a 1 s read timeout keeps its class and its budget in a typed envelope", async () => {
+  const fixture = await faultClient({ toolCallTimeoutSeconds: 1 });
+  try {
+    fixture.setMode("delay");
+    const response = await fixture.client.invoke(faultRequest());
+    fixture.release();
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "timeout");
+    assert.equal(attempt.errorCode, "TIMEOUT");
+    assert.equal(attempt.failure?.kind, "transport");
+    assert.equal(attempt.failure?.failureKind, "timeout");
+    assert.equal(attempt.failure?.budgetS, 1, "the per-call timeout is the recorded budget");
+    assert.equal(attempt.failure?.endpoint, fixture.origin);
+    assert.equal(attempt.failure?.method, "POST");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: a genuine semantic refusal stays semantic and carries no failure", async () => {
+  const fixture = await faultClient();
+  try {
+    fixture.setMode("rpc-error");
+    const response = await fixture.client.invoke(faultRequest());
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "semantic-error");
+    assert.equal(attempt.errorCode, "SEMANTIC_ERROR");
+    assert.equal(attempt.failure, undefined, "a provider JSON-RPC error is not a transport fault");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: a credential-bearing configured URL leaves only its origin in the record", async () => {
+  // Driven for real: the configured URL itself carries userinfo, a private path
+  // and a query token, and the Request constructor quotes that URL in its error.
+  const fixture = await faultClient({
+    url: (origin) => `${origin.replace("http://", "http://user:secret@")}/private/path?token=supersecret`,
+  });
+  try {
+    const response = await fixture.client.invoke(faultRequest());
+    const attempt = response.attempts.at(-1)!;
+    const sentence = response.content
+      .map((block) => block.type === "text" ? block.text : "")
+      .join("\n");
+    const recorded = JSON.stringify({ attempt, sentence });
+    for (const leak of ["user", "secret", "supersecret", "private", "path", "token"]) {
+      assert.ok(!recorded.includes(leak), `the record must not leak '${leak}': ${recorded}`);
+    }
+    assert.ok(attempt.errorMessage?.includes(fixture.origin), "the diagnostic still names the configured origin");
+    assert.ok(sentence.includes(fixture.origin), "the readable sentence names the origin");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: a transport failure for a credential-bearing URL keeps no credentials in its envelope", async () => {
+  // The Request constructor rejects userinfo before a socket exists, so the
+  // authorized fetch is the only way to reach the transport-classification path
+  // with such a URL; the synthesized envelope must still come from server.url.
+  const refused = () => {
+    throw Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9"), { code: "ECONNREFUSED" }),
+    });
+  };
+  const fixture = await faultClient({
+    oauth: { fetchFor: () => refused, prepare: async () => undefined },
+    url: (origin) => `${origin.replace("http://", "http://user:secret@")}/private/path?token=supersecret`,
+  });
+  try {
+    const response = await fixture.client.invoke(faultRequest());
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "transport-error");
+    assert.equal(attempt.failure?.endpoint, fixture.origin, "scheme://host[:port] only");
+    assert.equal(attempt.failure?.method, "POST");
+    const envelope = JSON.stringify(attempt.failure);
+    for (const leak of ["user", "secret", "supersecret", "private", "path", "token"]) {
+      assert.ok(!envelope.includes(leak), `the envelope must not leak '${leak}': ${envelope}`);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: an unresolvable MCP host is a dns transport failure", async () => {
+  // DNS is not hermetic, so the real undici shape is injected: `fetch failed`
+  // with the getaddrinfo code on the cause chain.
+  const resolveFault = () => {
+    throw Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND mcp-fault.invalid"), { code: "ENOTFOUND" }),
+    });
+  };
+  const fixture = await faultClient({
+    oauth: { fetchFor: () => resolveFault, prepare: async () => undefined },
+    url: () => "http://mcp-fault.invalid/mcp",
+  });
+  try {
+    const response = await fixture.client.invoke(faultRequest());
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "transport-error");
+    assert.equal(attempt.errorCode, "TRANSPORT_ERROR");
+    assert.equal(attempt.failure?.kind, "transport");
+    assert.equal(attempt.failure?.failureKind, "dns");
+    assert.equal(attempt.failure?.exception, "ENOTFOUND");
+    assert.equal(attempt.failure?.endpoint, "http://mcp-fault.invalid");
+    assert.equal(attempt.failure?.method, "POST");
+    assert.equal(attempt.failure?.failureScope, "unknown");
+    assert.equal(attempt.failure?.budgetS, undefined);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2114: an aborted MCP transport is a transport failure, not semantic", async () => {
+  const abort = () => {
+    const error = new Error("This operation was aborted");
+    error.name = "AbortError";
+    throw error;
+  };
+  const fixture = await faultClient({
+    oauth: { fetchFor: () => abort, prepare: async () => undefined },
+  });
+  try {
+    const response = await fixture.client.invoke(faultRequest());
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "transport-error");
+    assert.equal(attempt.errorCode, "TRANSPORT_ERROR");
+    assert.equal(attempt.failure?.failureKind, "transport");
+    assert.equal(attempt.failure?.exception, "AbortError");
+    assert.equal(attempt.failure?.endpoint, fixture.origin);
+    assert.equal(attempt.failure?.method, "POST");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2334: the timeout budget is the tighter of the call ceiling and the invocation deadline", () => {
+  // The configured ceiling is the number the per-call timeout enforces; the
+  // invocation deadline is the total the broker handed over. Record whichever
+  // one actually bounded the call, never the deadline minus bookkeeping drift.
+  const ceilingEqualDeadline = mcpTimeoutBudgetMs({ executionTimeoutMs: 1_000, remainingMs: 1_000, toolCallTimeoutSeconds: 1 });
+  assert.deepEqual(ceilingEqualDeadline, { budgetMs: 1_000, timeoutMs: 1_000 },
+    "equal ceiling and deadline record the configured ceiling: 1 s, not 0.999");
+  const deadlineDrifted = mcpTimeoutBudgetMs({ executionTimeoutMs: 1_000, remainingMs: 998, toolCallTimeoutSeconds: 1 });
+  assert.deepEqual(deadlineDrifted, { budgetMs: 1_000, timeoutMs: 998 },
+    "bookkeeping drift before the attempt does not lower the recorded budget");
+  const ceilingTighter = mcpTimeoutBudgetMs({ executionTimeoutMs: 5_000, remainingMs: 4_500, toolCallTimeoutSeconds: 1 });
+  assert.deepEqual(ceilingTighter, { budgetMs: 1_000, timeoutMs: 1_000 },
+    "a two-second deadline under a one-second ceiling records the ceiling");
+  const deadlineTighter = mcpTimeoutBudgetMs({ executionTimeoutMs: 1_000, remainingMs: 1_000, toolCallTimeoutSeconds: 30 });
+  assert.deepEqual(deadlineTighter, { budgetMs: 1_000, timeoutMs: 1_000 },
+    "a tighter deadline records the remaining deadline, never the 30 s ceiling");
+  const noCeiling = mcpTimeoutBudgetMs({ executionTimeoutMs: 5_000, remainingMs: 3_250 });
+  assert.deepEqual(noCeiling, { budgetMs: 3_250, timeoutMs: 3_250 },
+    "without a per-call ceiling the remaining deadline is the budget");
+  const retry = mcpTimeoutBudgetMs({ attemptNumber: 2, executionTimeoutMs: 1_000, remainingMs: 400, toolCallTimeoutSeconds: 1 });
+  assert.deepEqual(retry, { budgetMs: 400, timeoutMs: 400 },
+    "a retry narrowed by the remaining deadline reports the narrowed budget, not the ceiling");
+});
+
+test("#2334: a 1 s ceiling under a 1 s invocation deadline records budgetS 1 in a real timeout", async () => {
+  const fixture = await faultClient({ toolCallTimeoutSeconds: 1 });
+  try {
+    fixture.setMode("delay");
+    const request = faultRequest();
+    request.execution.timeoutMs = 1_000;
+    const response = await fixture.client.invoke(request);
+    fixture.release();
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "timeout");
+    assert.equal(attempt.failure?.budgetS, 1, "the equal ceiling and deadline record 1 s, not the drifted remainder");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2334: a tighter invocation deadline records the remaining budget, not the larger ceiling", async () => {
+  const fixture = await faultClient({ toolCallTimeoutSeconds: 30 });
+  try {
+    fixture.setMode("delay");
+    const request = faultRequest();
+    request.execution.timeoutMs = 1_000;
+    const response = await fixture.client.invoke(request);
+    fixture.release();
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "timeout");
+    const budget = attempt.failure?.budgetS;
+    assert.ok(typeof budget === "number" && budget > 0 && budget <= 1,
+      `the deadline bounded the call, so the budget stays within 1 s and never reports the 30 s ceiling: ${budget}`);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("#2334: without a per-call ceiling the timeout budget stays the remaining deadline", async () => {
+  const fixture = await faultClient();
+  try {
+    fixture.setMode("delay");
+    const request = faultRequest();
+    request.execution.timeoutMs = 1_000;
+    const response = await fixture.client.invoke(request);
+    fixture.release();
+    const attempt = response.attempts.at(-1)!;
+    assert.equal(attempt.status, "timeout");
+    const budget = attempt.failure?.budgetS;
+    assert.ok(typeof budget === "number" && budget > 0 && budget <= 1,
+      `an uncapped server records the remaining deadline as its budget: ${budget}`);
+  } finally {
+    await fixture.cleanup();
+  }
 });

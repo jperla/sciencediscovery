@@ -16,7 +16,7 @@ async function run(env) {
 }
 
 async function runIsolated() {
-  const env = { ...process.env, E2E_MODEL_ID: "" };
+  const env = { ...process.env, CI_DESKTOP_GREP: process.env.CI_DESKTOP_GREP || "@desktop-smoke", E2E_MODEL_ID: "" };
   const modelVariables = ["E2E_LLM_BASE_URL", "E2E_LLM_MODEL", "E2E_LLM_TOKEN"];
   if (env.CI_ALLOW_REAL !== "1" || modelVariables.some(name => !env[name]?.trim())) {
     // Let the normal wrapper produce its BLOCKED summary without starting services.
@@ -52,7 +52,12 @@ async function runIsolated() {
     const remoteToken = token();
     const localPort = await startRunner("api", localToken);
     const remotePort = await startRunner("remote", remoteToken);
+    const usesHyperbot = env.CI_E2E_BACKEND === "hyperbot";
+    const hyperbot = usesHyperbot
+      ? await (await import("../test/helpers/hyperbot-runtime.mjs")).prepareHyperbotRuntime(join(dataDir, "hyperbot"), { tools: true, dataDir: join(dataDir, "api") })
+      : undefined;
     process.env.SCIENCE_AGENT_EXECUTOR = "native";
+    Object.assign(process.env, hyperbot?.env);
     const api = createApiServer(loadServerConfig({
       SCIENCE_AGENT_DATA_DIR: join(dataDir, "api"),
       SCIENCE_AGENT_AUTH_TOKEN: apiToken,
@@ -63,6 +68,11 @@ async function runIsolated() {
     }));
     stop.push(() => closeApiServer(api));
     const origin = `http://127.0.0.1:${await listen(api)}`;
+    if (hyperbot) {
+      const runtime = await hyperbot.start(origin, { url: env.E2E_LLM_BASE_URL, model: env.E2E_LLM_MODEL, token: env.E2E_LLM_TOKEN });
+      stop.push(() => runtime.close());
+      await runtime.checkWorker();
+    }
     const request = async (path, method, body) => {
       const response = await fetch(`${origin}${path}`, {
         method,
@@ -73,6 +83,9 @@ async function runIsolated() {
       if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
       return response.json();
     };
+    if (usesHyperbot && (await request("/api/health", "GET")).agentExecutor !== "hyperbot") {
+      throw new Error("The Desktop real smoke did not start with the Hyperbot executor");
+    }
     const host = await request("/api/runners", "POST", {
       alias: "ci-desktop-remote",
       connectionKind: "direct",

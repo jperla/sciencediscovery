@@ -18,11 +18,11 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { access, chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { connect, createServer as createTcpServer, type AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { delimiter, resolve } from "node:path";
 import type { TestContext } from "node:test";
 
 import { DatabaseSync } from "node:sqlite";
@@ -36,6 +36,7 @@ import { PermissionWaitExpiredError, resolveModelFacts } from "@sciencediscovery
 import type {
   ApiError,
   ArtifactDerivation,
+  ArtifactReviewRun,
   ArtifactVersionProvenance,
   ArtifactVersionDiff,
   ConfirmSkillReviewDraftResult,
@@ -58,6 +59,8 @@ import type {
   ModelProvider,
   ModelProviderPreset,
   McpInvocation,
+  InkReading,
+  InkStatus,
   McpToolResult,
   PaperAcquisition,
   PaperVisionRun,
@@ -72,6 +75,8 @@ import type {
   RunStreamEvent,
   PromptManifest,
   Project,
+  ReviewFeedback,
+  ReviewerAuditTask,
   RuntimeSettingsDetails,
   RuntimeStatus,
   RemoteHostTarget,
@@ -121,6 +126,7 @@ import {
   createDeltaCoalescingSink,
   loadServerConfig,
   prepareSubagentHandoff,
+  MAX_SUBAGENT_HANDOFF_FILE_BYTES,
   publishRunEvent,
   recoverSessionRuns,
   waitForPermissionDecision,
@@ -168,7 +174,7 @@ test("closing an API during startup waits for evolution initialization", async (
     release();
     EvolutionStore.prototype.initialize = originalInitialize;
     if (server) await (closing ?? closeApiServer(server));
-    await rm(root, { force: true, recursive: true });
+    await rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -253,6 +259,7 @@ function rootSseGolden(stream: string): string[] {
       && event.type !== "run.status"
       // Evidence-only records are not chat milestones; checked independently below.
       && event.type !== "agent.record"
+      && event.type !== "model.input"
     )
     .map((event) => event.type);
 }
@@ -527,7 +534,7 @@ async function awaitBootTestBoot(origin: string, options: { connectors?: readonl
             // listed, runs non-empty, files served — appears BEFORE the writes
             // that follow it, so polling any of them races the tail of the
             // seed (run 47013378955: the files assertion read the workspace
-            // before work/sensitivity_summary.md landed). The marker file is
+            // before scripts/da14_analysis.py landed). The marker file is
             // the one wait that subsumes them all.
             if (existsSync(resolve(options.sampleRoot, SAMPLE_SESSION_MARKER))) return;
           } else {
@@ -564,8 +571,26 @@ async function removeTestRoot(root: string): Promise<void> {
         await jsonRequest(`${origin}/api/sessions/${session.id}/run/cancel`, { headers: authorization, method: "POST" });
       }
     }
+    // #2622: a Stop closes the Session gate and leaves the waiting rows behind
+    // it queued (held), so draining a fixture also cancels every non-terminal
+    // run by id — queued rows first or last, repeatedly, because draining a
+    // running turn can still settle a row the stop did not name.
+    const cancelRemainingRuns = async (): Promise<RuntimeStatus["sessions"]> => {
+      const sessions = (await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization })).body.sessions;
+      for (const entry of sessions) {
+        const runs = await jsonRequest<SessionRun[]>(`${origin}/api/sessions/${encodeURIComponent(entry.sessionId)}/runs`, { headers: authorization });
+        for (const run of runs.body) {
+          if (run.status !== "queued" && run.status !== "running" && run.status !== "blocked") continue;
+          await jsonRequest(
+            `${origin}/api/sessions/${encodeURIComponent(entry.sessionId)}/runs/${encodeURIComponent(run.id)}/cancel`,
+            { headers: authorization, method: "POST" },
+          );
+        }
+      }
+      return (await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization })).body.sessions;
+    };
     await waitUntil(
-      async () => (await jsonRequest<RuntimeStatus>(`${origin}/api/runtime-status`, { headers: authorization })).body.sessions,
+      cancelRemainingRuns,
       (sessions) => sessions.length === 0,
       { description: "Fixture teardown draining Agent turns before deleting data", describe: (sessions) => JSON.stringify(sessions) },
     );
@@ -725,6 +750,11 @@ test("a bulk skill switch is one request, one list read and reports each refusal
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // Startup warms the JiuwenSwarm skill catalog, so the adapter may already
+  // have one listing before this case sends anything. Wait for that read, then
+  // count only the reads this case's own requests cause.
+  await waitUntil(() => listings, (count) => count > 0, { description: "the startup skill catalog read" });
+  listings = 0;
   const response = await fetch(`${origin}/api/jiuwenswarm/skills-batch`, {
     method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({
@@ -1172,6 +1202,9 @@ async function startScientificTestApi(
       if (!environment) return send(404, { error: "not found" });
       const failure = installAuthFailure?.();
       if (failure) return send(failure, { error: "Runner credentials rejected" });
+      if ((body.packages as string[] | undefined)?.includes("denied-package")) {
+        return send(400, { code: "ENVIRONMENT_NOT_AUTHORIZED", error: "SENTINEL_SECRET_XYZ" });
+      }
       onInstall?.(body);
       const revision = addRevision(environment.id, environment.language);
       environment.currentRevisionId = revision.id;
@@ -1228,13 +1261,13 @@ test("a first start seeds the sample Session, and a later one does not repeat it
   const files = await jsonRequest<{ path: string; provenance?: { origin?: string } }[]>(`${origin}/api/sessions/${sessions.body[0]!.id}/files`, {
     headers: authorization,
   });
-  assert.ok(files.body.some((file) => file.path === "work/sensitivity_summary.md"));
+  assert.ok(files.body.some((file) => file.path === "scripts/da14_analysis.py"));
   // The analysis's input travels with it, so the trace's steps can be followed.
-  assert.ok(files.body.some((file) => file.path === "subspace_score_table.csv"));
+  assert.ok(files.body.some((file) => file.path === "data/subspace_score_table.csv"));
   // The listing reconciles the workspace against the provenance catalog; the
   // input's uploaded origin has to survive that pass, or the transcript's
   // first question opens without the attachment it was sent with.
-  assert.equal(files.body.find((file) => file.path === "subspace_score_table.csv")?.provenance?.origin, "upload");
+  assert.equal(files.body.find((file) => file.path === "data/subspace_score_table.csv")?.provenance?.origin, "upload");
   // 产物 is served from the catalog, so the seed has to publish the artifacts
   // too — the workspace files alone leave that tab empty.
   const outputs = await jsonRequest<{ artifact: { name: string }; version: { version: number } }[]>(
@@ -1243,10 +1276,33 @@ test("a first start seeds the sample Session, and a later one does not repeat it
   );
   assert.deepEqual(outputs.body.map((output) => output.artifact.name).toSorted(),
     [
-      "app/answer.txt", "app/answer.txt", "app/answer.txt", "app/answer.txt",
-      "app/trace.md", "app/trace.md", "app/trace.md", "app/trace.md",
-      "work/sensitivity_summary.md",
+      "app/answer.txt", "app/trace.md",
+      "figures/heatmap_corr_clustered.png", "literature_sources.json",
+      "references_verified.md", "results/cluster_membership.csv",
+      "results/cluster_summary_k6.csv", "search_log_and_coverage.md",
     ]);
+
+  // The trajectory carries the complete model input of every recorded request,
+  // not just the event envelope: the reader must attach each context and the
+  // input-rows endpoint must return its system prompt and history.
+  const trajectory = await jsonRequest<{ warnings: string[]; entries: Array<{ kind?: string; contextId?: string }> }>(
+    `${origin}/api/sessions/${sessions.body[0]!.id}/trajectory`, { headers: authorization },
+  );
+  assert.ok(!trajectory.body.warnings.some((warning) => warning.includes("No recorded model contexts")));
+  const contextIds = [...new Set(trajectory.body.entries
+    .filter((entry) => entry.kind === "input" && entry.contextId !== undefined)
+    .map((entry) => entry.contextId!))];
+  assert.equal(contextIds.length, 181);
+  const rows = await jsonRequest<{ requests: Array<{ id: string; missing?: boolean; messageCount?: number; rows?: unknown[] }> }>(
+    `${origin}/api/sessions/${sessions.body[0]!.id}/trajectory/input-rows?ids=${contextIds.slice(0, 2).map(encodeURIComponent).join(",")}`,
+    { headers: authorization },
+  );
+  assert.equal(rows.body.requests.length, 2);
+  for (const request of rows.body.requests) {
+    assert.notEqual(request.missing, true);
+    assert.ok((request.messageCount ?? 0) > 0);
+  }
+  assert.ok(rows.body.requests.some((request) => (request.rows?.length ?? 0) > 0));
 
   // The marker is what makes this a one-time gift: the next boot on this
   // directory finds a user's own install, not another empty one.
@@ -1653,6 +1709,56 @@ test("authenticated proxy REST returns complete settings URLs and manages MCP po
   assert.match((await referencedDelete.json() as { error: string }).error, /referenced/);
 });
 
+test("the environment route refuses a change while a run is active", async (context) => {
+  const root = resolve(process.cwd(), ".tmp", `session-environment-active-${Date.now()}-${process.pid}`);
+  await mkdir(resolve(root, "session-runs"), { recursive: true });
+  context.after(() => removeTestRoot(root));
+  const { origin } = await startTestApi(context, root);
+  const model = await createTestModel(origin, { apiVariant: "kimi-k3", model: "custom-k3", name: "Environment guard" });
+  const project = await jsonRequest<{ firstSession: { id: string } }>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "environment guard", settingsOverrides: { modelId: model.id } }),
+    headers: authorization,
+    method: "POST",
+  });
+  assert.equal(project.response.status, 201);
+  const sessionId = project.body.firstSession.id;
+  await writeFile(resolve(root, "session-runs", `${sessionId}.json`), JSON.stringify([{
+    createdAt: new Date().toISOString(),
+    id: "run-active",
+    queueOrder: 1,
+    sessionId,
+    status: "queued",
+    updatedAt: new Date().toISOString(),
+  }]));
+
+  const rejected = await jsonRequest<{ error: string }>(`${origin}/api/sessions/${sessionId}/environment`, {
+    body: JSON.stringify({ mode: "managed" }),
+    headers: authorization,
+    method: "PUT",
+  });
+  assert.equal(rejected.response.status, 409);
+  assert.match(rejected.body.error, /active run/u);
+  const settings = await jsonRequest<RuntimeSettingsDetails>(`${origin}/api/sessions/${sessionId}/settings`, {
+    headers: authorization,
+  });
+  assert.equal(settings.body.effective.externalEnvironmentId, undefined);
+
+  await writeFile(resolve(root, "session-runs", `${sessionId}.json`), "[]");
+  const first = await jsonRequest<RuntimeSettingsDetails>(`${origin}/api/sessions/${sessionId}/environment`, {
+    body: JSON.stringify({ mode: "managed" }),
+    headers: authorization,
+    method: "PUT",
+  });
+  assert.equal(first.response.status, 200);
+  const noop = await jsonRequest<RuntimeSettingsDetails>(`${origin}/api/sessions/${sessionId}/environment`, {
+    body: JSON.stringify({ mode: "managed" }),
+    headers: authorization,
+    method: "PUT",
+  });
+  assert.equal(noop.response.status, 200);
+  assert.equal(noop.body.effective.externalEnvironmentId, null);
+});
+
 test("a Session's thinking controls are those of the model its next run resolves to", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `thinking-controls-api-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -1791,16 +1897,29 @@ async function startSkillCreatorModel(context: TestContext): Promise<{
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-      messages?: Array<{ role?: string }>;
+      messages?: Array<{ role?: string; tool_call_id?: string }>;
       tools?: Array<{ function?: { name?: string } }>;
     };
     toolNames.push(body.tools?.map((tool) => tool.function?.name ?? "") ?? []);
     const toolResultCount = body.messages?.filter((message) => message.role === "tool").length ?? 0;
+    const discover = toolResultCount === 0 && body.tools?.some(tool => tool.function?.name === "tool_search")
+      && !body.tools?.some(tool => tool.function?.name === "read_skill");
+    const discoveryOffset = discover || body.messages?.some(message => message.tool_call_id === "call-discover-skill-creator") ? 1 : 0;
     const completionId = `chatcmpl-skill-creator-${toolResultCount}`;
     // Exercise ScienceDiscovery's public read_skill contract on both executors.
     // SDK-local import aliases depend on which built-in skills its distribution
     // contains; they are not the identity of this platform-owned skill.
-    const delta = toolResultCount === 0
+    const delta = discover
+      ? {
+          role: "assistant",
+          tool_calls: [{
+            function: { arguments: JSON.stringify({ query: "select:read_skill,create_skill" }), name: "tool_search" },
+            id: "call-discover-skill-creator",
+            index: 0,
+            type: "function",
+          }],
+        }
+      : toolResultCount === discoveryOffset
       ? {
           role: "assistant",
           tool_calls: [{
@@ -1810,7 +1929,7 @@ async function startSkillCreatorModel(context: TestContext): Promise<{
             type: "function",
           }],
         }
-      : toolResultCount === 1
+      : toolResultCount === discoveryOffset + 1
         ? {
             role: "assistant",
             tool_calls: [{
@@ -1838,7 +1957,7 @@ async function startSkillCreatorModel(context: TestContext): Promise<{
       object: "chat.completion.chunk",
     };
     const finish = {
-      choices: [{ delta: {}, finish_reason: toolResultCount >= 2 ? "stop" : "tool_calls", index: 0 }],
+      choices: [{ delta: {}, finish_reason: toolResultCount >= discoveryOffset + 2 ? "stop" : "tool_calls", index: 0 }],
       created: 1,
       id: completionId,
       model: "skill-creator-test-model",
@@ -1872,6 +1991,7 @@ async function startSubagentModel(
     pauseSubagent?: boolean;
     requireConcurrentSubagents?: boolean;
     structuredSubagentOutput?: string;
+    structuredSubagentOutputs?: string[];
     structuredSubagentResult?: boolean;
     subagentPythonCode?: string;
     taskTimeoutSeconds?: number;
@@ -1885,7 +2005,7 @@ async function startSubagentModel(
   concurrencyBarrierTimedOut: () => boolean;
   releaseSubagent: () => void;
   requests: Array<{
-    messages?: Array<{ content?: string; role?: string }>;
+    messages?: Array<{ content?: string; role?: string; tool_call_id?: string }>;
     tools?: Array<{ function?: { name?: string } }>;
   }>;
   setSpecialistId: (id: string) => void;
@@ -1916,7 +2036,7 @@ async function startSubagentModel(
   });
   let subagentCompletion = 0;
   const requests: Array<{
-    messages?: Array<{ content?: string; role?: string }>;
+    messages?: Array<{ content?: string; role?: string; tool_call_id?: string }>;
     tools?: Array<{ function?: { name?: string } }>;
   }> = [];
   const modelServer = createHttpServer(async (request, response) => {
@@ -1926,7 +2046,17 @@ async function startSubagentModel(
     requests.push(body);
     const systemPrompt = body.messages?.find((message) => message.role === "system")?.content ?? "";
     const isSubagent = systemPrompt.includes("Applied subagent preset general-purpose");
-    const hasToolResult = body.messages?.some((message) => message.role === "tool") ?? false;
+    const hasToolResult = body.messages?.some((message) => message.role === "tool" && message.tool_call_id !== "call-discover-task") ?? false;
+    if (!isSubagent && !hasToolResult && !body.tools?.some((tool) => tool.function?.name === "task")
+      && body.tools?.some((tool) => tool.function?.name === "tool_search")) {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", tool_calls: [{
+        id: "call-discover-task", index: 0, type: "function",
+        function: { name: "tool_search", arguments: JSON.stringify({ query: "select:task" }) },
+      }] }, finish_reason: "tool_calls", index: 0 }] })}\n\n`);
+      response.end("data: [DONE]\n\n");
+      return;
+    }
     const completionId = isSubagent
       ? `chatcmpl-subagent-${++subagentCompletion}`
       : hasToolResult ? "chatcmpl-parent-result" : "chatcmpl-parent-task";
@@ -1955,7 +2085,7 @@ async function startSubagentModel(
         }]
       : isSubagent && options.structuredSubagentResult
         ? [{
-          choices: [{ delta: { content: options.structuredSubagentOutput ?? "{\"summary\":\"Structured inspection\",\"confidence\":\"high\"}", role: "assistant" }, finish_reason: null, index: 0 }],
+          choices: [{ delta: { content: options.structuredSubagentOutputs?.[Math.min(subagentCompletion - 1, options.structuredSubagentOutputs.length - 1)] ?? options.structuredSubagentOutput ?? "{\"summary\":\"Structured inspection\",\"confidence\":\"high\"}", role: "assistant" }, finish_reason: null, index: 0 }],
           created: 1,
           id: completionId,
           model: "subagent-test-model",
@@ -2092,8 +2222,9 @@ async function startSubagentModel(
 }
 
 async function startTextModel(context: TestContext, delayed = false, fixture?: {
+  observeMessages?: (messages: Array<{ content?: unknown; role?: string }>) => void;
   responseText: string;
-  requests: Array<{ authorization?: string; model?: string }>;
+  requests: Array<{ authorization?: string; messages?: Array<{ content?: unknown; role?: string }>; model?: string }>;
 }): Promise<{
   baseUrl: string;
   requested: Promise<void>;
@@ -2104,10 +2235,18 @@ async function startTextModel(context: TestContext, delayed = false, fixture?: {
   let release: () => void = () => undefined;
   const gate = delayed ? new Promise<void>((resolveGate) => { release = resolveGate; }) : Promise.resolve();
   const modelServer = createHttpServer(async (request, response) => {
-    let body = "";
-    for await (const chunk of request) body += String(chunk);
+    const body: Buffer[] = [];
+    for await (const chunk of request) body.push(Buffer.from(chunk));
     if (fixture) {
-      fixture.requests.push({ authorization: request.headers.authorization, model: JSON.parse(body).model });
+      const parsed = JSON.parse(Buffer.concat(body).toString("utf8")) as {
+        messages?: Array<{ content?: unknown; role?: string }>; model?: string;
+      };
+      // The messages are kept, not just counted: what the model is handed in one
+      // request is the only place a sentence can arrive twice, and the transcript
+      // says nothing about it — a duplicate write and a duplicate read leave the
+      // same one row behind.
+      fixture.requests.push({ authorization: request.headers.authorization, messages: parsed.messages, model: parsed.model });
+      fixture.observeMessages?.(parsed.messages ?? []);
     }
     signalRequested();
     await gate;
@@ -2138,6 +2277,88 @@ async function startTextModel(context: TestContext, delayed = false, fixture?: {
     baseUrl: `http://127.0.0.1:${(modelServer.address() as AddressInfo).port}/v1`,
     requested,
     release,
+  };
+}
+
+/**
+ * A model that makes one tool call and then answers, holding its first request
+ * open until the test releases it.
+ *
+ * Two requests are what makes a turn boundary exist: the loop pulls a pressed
+ * message between the tool result and the second request, so this is the shape
+ * that can show a delivery reaching the model in the middle of an answer.
+ * `list_files` is the call because it reads the workspace and asks for nothing
+ * — no Runner, no permission, no network — leaving the boundary as the only
+ * thing the case turns on. The first request is held so the press can be made
+ * while the answer above it is demonstrably still going.
+ */
+async function startToolThenAnswerModel(context: TestContext): Promise<{
+  baseUrl: string;
+  requested: Promise<void>;
+  release: () => void;
+  requests: Array<Array<{ content?: unknown; role?: string }>>;
+}> {
+  const requests: Array<Array<{ content?: unknown; role?: string }>> = [];
+  let signalRequested: () => void = () => undefined;
+  const requested = new Promise<void>((resolveRequested) => { signalRequested = resolveRequested; });
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  const modelServer = createHttpServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+      messages?: Array<{ content?: unknown; role?: string }>;
+    };
+    const messages = body.messages ?? [];
+    // Kept whole, not counted: what the model is handed in one request is the
+    // only place a sentence can arrive twice, and the transcript says nothing
+    // about it — a duplicate write and a duplicate read leave the same row.
+    requests.push(messages);
+    const toolResultCount = messages.filter((message) => message.role === "tool").length;
+    if (toolResultCount === 0) {
+      signalRequested();
+      await gate;
+    }
+    const completionId = `chatcmpl-pressed-boundary-${toolResultCount}`;
+    const delta = toolResultCount === 0
+      ? {
+          role: "assistant",
+          tool_calls: [{
+            function: { arguments: "{}", name: "list_files" },
+            id: "call-list-files",
+            index: 0,
+            type: "function",
+          }],
+        }
+      : { content: "Listed the workspace and answered both questions.", role: "assistant" };
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({
+      choices: [{ delta, finish_reason: null, index: 0 }],
+      created: 1,
+      id: completionId,
+      model: "pressed-boundary-model",
+      object: "chat.completion.chunk",
+    })}\n\n`);
+    response.write(`data: ${JSON.stringify({
+      choices: [{ delta: {}, finish_reason: toolResultCount === 0 ? "tool_calls" : "stop", index: 0 }],
+      created: 1,
+      id: completionId,
+      model: "pressed-boundary-model",
+      object: "chat.completion.chunk",
+    })}\n\n`);
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise<void>((resolveListen) => modelServer.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => {
+    release();
+    modelServer.close(() => resolveClose());
+    modelServer.closeAllConnections();
+  }));
+  return {
+    baseUrl: `http://127.0.0.1:${(modelServer.address() as AddressInfo).port}/v1`,
+    requested,
+    release,
+    requests,
   };
 }
 
@@ -3565,6 +3786,14 @@ test("timeout settings drive live runs, runtime status, and persistent explainab
     method: "POST",
   });
   assert.equal(cancelledRun.status, 200);
+  // Stop cancels the active run only (#2622): wait for the submitted run to be
+  // running before stopping it, instead of racing its start and having the
+  // Stop find an idle queue.
+  await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${cancelledSession.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.some((run) => run.status === "running"),
+    { description: "the submitted run to start", describe: ({ body }) => JSON.stringify(body.map((run) => run.status)) },
+  );
   const cancellation = await jsonRequest<{ cancelled: true; sessionId: string }>(
     `${origin}/api/sessions/${cancelledSession.body.id}/run/cancel`,
     { headers: authorization, method: "POST" },
@@ -3581,20 +3810,10 @@ test("native MCP literature flow produces an audited cited summary", { tags: ["s
   await mkdir(tempRoot, { recursive: true });
   context.after(() => removeTestRoot(tempRoot));
   const modelServer = await startLiteratureModel(context);
-  const searchSchema = {
-      additionalProperties: false,
-      properties: {
-        // Keep the fixture equal to the server's advertised signature: when the
-        // catalog and the server disagree, readiness omits the tool as degraded
-        // and the model has nothing to call (#1892).
-        from_date: { maxLength: 10, minLength: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$", type: "string" },
-        limit: { default: 5, maximum: 25, minimum: 1, type: "integer" },
-        query: { maxLength: 500, minLength: 1, type: "string" },
-        to_date: { maxLength: 10, minLength: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$", type: "string" },
-      },
-      required: ["query"],
-      type: "object",
-    };
+  // Keep the fixture equal to the server's advertised signature: when the
+  // catalog and the server disagree, readiness omits the tool as degraded
+  // and the model has nothing to call (#1892).
+  const searchSchema = createPublicBiomedSources(["pubmed"])[0]!.manifest.tools.search!.inputSchema;
   const pubmedCatalog = ({
         loadedAt: new Date().toISOString(),
         revision: "pubmed-test-catalog",
@@ -3924,6 +4143,71 @@ test("workbench search and Composer references use authenticated authoritative i
   assert.match(await invalid.text(), /Referenced Project artifact is unavailable/);
 });
 
+test("an uploaded attachment reaches the first model request at its stored path", { tags: ["swarm:required"] }, async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `turn-attachment-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const modelInputs: string[] = [];
+  const modelServer = await startTextModel(context, false, {
+    observeMessages: (messages) => modelInputs.push(messages.filter((message) => message.role === "user")
+      .map(({ content }) => Array.isArray(content) ? content.map((part) => part.text ?? "").join("") : content ?? "")
+      .join("\n")),
+    requests: [],
+    responseText: "The attachment is available.",
+  });
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin, { baseUrl: modelServer.baseUrl });
+  const headers = { ...authorization, "content-type": "application/json" };
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Attachment check" }), headers, method: "POST",
+  });
+  const createSession = (title: string) => jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title }), headers, method: "POST",
+  });
+  const { body: session } = await createSession("With attachment");
+  const { body: sibling } = await createSession("Without attachment");
+  const sessionUrl = `${origin}/api/sessions/${session.id}`;
+  const upload = (content: string) => {
+    const body = new FormData();
+    body.append("files", new Blob([content], { type: "text/plain" }), "notes.txt");
+    return jsonRequest<WorkspaceUploadResult>(`${sessionUrl}/workspace/upload?conflict=rename`, {
+      body, headers: authorization, method: "POST",
+    });
+  };
+  assert.equal((await upload("Older file")).response.status, 201);
+  const { body: uploaded, response: uploadResponse } = await upload("Content of this attachment");
+  assert.equal(uploadResponse.status, 201);
+  const attachment = uploaded.uploaded[0]!;
+  assert.equal(attachment.status, "renamed");
+  assert.equal(attachment.path, "notes-1.txt");
+  const text = "这个呢？";
+  const send = (target: string) => fetch(`${origin}/api/sessions/${target}/messages`, {
+    body: JSON.stringify({
+      content: text,
+      references: [{ id: attachment.path, kind: "workspace_file", label: attachment.originalName }],
+    }), headers, method: "POST",
+  });
+  const rejected = await send(sibling.id);
+  assert.equal(rejected.status, 400);
+  assert.match(await rejected.text(), /Attached file is unavailable in this Session/);
+  const response = await send(session.id);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /The attachment is available/);
+  const firstUserInput = modelInputs[0] ?? "";
+  assert.ok(firstUserInput.includes(text), "the first task request carries the user's question");
+  // JiuwenSwarm can wrap the user turn in a serialized envelope. Ignore the
+  // escaping around this fixture's filename while checking the same path.
+  const attachmentPrompt = firstUserInput.replace(/\\+"/g, '"');
+  assert.ok(attachmentPrompt.includes(`Uploaded workspace file: ${JSON.stringify(attachment.path)}`),
+    "the first task request carries the authoritative attachment path");
+  assert.match(firstUserInput, /pass this exact path to read_file/);
+  assert.ok(!firstUserInput.includes("Content of this attachment"));
+  const { body: detail } = await jsonRequest<SessionDetail>(sessionUrl, { headers: authorization });
+  const message = detail.messages.find((entry) => entry.role === "user");
+  assert.equal(message?.content, text);
+  assert.equal(message?.references?.[0]?.path, attachment.path);
+});
+
 test("GJ-02 reconnects a dropped Run event stream from the last durable event", { id: "gj02-run-sse-resume", tags: ["swarm:required"] }, async (context) => {
   const root = resolve(process.cwd(), ".tmp", `run-sse-resume-${randomUUID()}`);
   await mkdir(root, { recursive: true });
@@ -4064,6 +4348,587 @@ test("running sessions accept queued runs and start them after the active run co
   assert.equal(namedFrame?.run?.userMessageId, queuedMessage.id, "the frame names the persisted question");
 });
 
+test("a pressed queued run whose answer has no tool call ends where it was read, and writes its question once", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `pressed-run-message-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // The first answer is held at the model boundary, which is the state the
+  // press exists for: a queued row the reader wants handed over while the
+  // answer above it is still going.
+  const requests: Array<{ authorization?: string; messages?: Array<{ content?: unknown; role?: string }>; model?: string }> = [];
+  const modelServer = await startTextModel(context, true, { responseText: "Held answer", requests });
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin, { baseUrl: modelServer.baseUrl });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Pressed project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Pressed session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const json = { ...authorization, "content-type": "application/json" };
+
+  const running = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Hold the first answer." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(running.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, running.body.id, "running");
+
+  const pressed = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Deliver this one now." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(pressed.body.status, "queued");
+  const delivery = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs/${pressed.body.id}/deliver`, {
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(delivery.response.status, 200);
+  assert.ok(delivery.body.sendNowRequestedAt, "the press is recorded on the run");
+
+  // The running answer's collector writes the message and names it, and the
+  // status stays `queued` — the run has not started, and that status is how the
+  // scheduler finds the run it is meant to execute. The press mark is spent.
+  const delivered = await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.find((run) => run.id === pressed.body.id)?.userMessageId !== undefined,
+    { description: "the pressed run's message to be written and named", describe: ({ body }) => JSON.stringify(body) },
+  );
+  const handedOver = delivered.body.find((run) => run.id === pressed.body.id)!;
+  assert.equal(handedOver.status, "queued", "written is not started: the scheduler still owns the run");
+  assert.equal(handedOver.sendNowRequestedAt, undefined, "the press is spent once the message exists");
+
+  modelServer.release();
+  await waitForRunStatus(origin, session.body.id, running.body.id, "completed");
+  // The answer had no tool call, so its only boundary was turn 0 — which had
+  // already gone out when the press was made. The message the collector wrote
+  // therefore reached the model through that one request rather than through a
+  // second turn, and the run that carried it is over: it never began, so the
+  // scheduler has nothing to start and must not answer the sentence again.
+  const settled = (await jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }))
+    .body.find((run) => run.id === pressed.body.id)!;
+  assert.equal(settled.status, "cancelled", "a run whose sentence was read has nothing left to do");
+  assert.equal(settled.consumedByRunId, running.body.id, "the record names the answer that read it");
+  assert.equal(settled.startedAt, undefined, "it never began");
+
+  // The message the collector wrote IS this run's question, and it is the only
+  // copy: a second write would put the same sentence in the transcript twice
+  // and hand the model its prompt again.
+  const detail = await jsonRequest<SessionDetail>(`${origin}/api/sessions/${session.body.id}`, { headers: authorization });
+  const asked = detail.body.messages.filter((message) => message.role === "user" && message.content === "Deliver this one now.");
+  assert.equal(asked.length, 1, "one press, one question in the transcript");
+  assert.equal(asked[0]?.id, handedOver.userMessageId, "the one question is the message the delivery named");
+
+  // The transcript above is not the whole of it: the question was written
+  // before this run ended, so it is in the history the answer reads as well as
+  // being its own prompt. Left there twice, the model is handed the same
+  // sentence twice in one request and answers it as though it were asked twice.
+  assert.equal(requests.length, 1, "one answer, and no second run to answer the sentence again");
+  const handedToModel = requests.map((request) =>
+    (request.messages ?? []).filter((message) => message.role === "user" && message.content === "Deliver this one now.").length);
+  assert.deepEqual(handedToModel, [1], "the pressed question reaches the model once, in the answer that read it");
+});
+
+test("a pressed run is answered by the turn that read it, ends there, and closes its own wire", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `pressed-run-boundary-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // The case needs a boundary inside the answer, which a one-request answer
+  // does not have: the first turn is held, the press is made while it is held,
+  // and the tool call that follows it is what opens the second turn.
+  const modelServer = await startToolThenAnswerModel(context);
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin, { baseUrl: modelServer.baseUrl });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Pressed boundary project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Pressed boundary session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const json = { ...authorization, "content-type": "application/json" };
+
+  const running = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Hold the first answer." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(running.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, running.body.id, "running");
+  // The first request is open and unanswered: the answer above the press is
+  // demonstrably still going when the press is made.
+  await modelServer.requested;
+
+  // The queue branch sends through `/messages`, whose response is the wire the
+  // server holds open until the run reaches a terminal state. Not awaited: a
+  // run that never reaches one would leave this request open for as long as
+  // the process lives, which is the failure this case exists to catch.
+  const pressedWire = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Deliver this one now." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(pressedWire.status, 200);
+  assert.ok(pressedWire.body, "the queued submit streams");
+  const pressedStream = pressedWire.text();
+
+  const queued = await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.some((run) => run.prompt === "Deliver this one now."),
+    { description: "the pressed run to be queued", describe: ({ body }) => JSON.stringify(body) },
+  );
+  const pressed = queued.body.find((run) => run.prompt === "Deliver this one now.")!;
+  assert.equal(pressed.status, "queued");
+
+  const delivery = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs/${pressed.id}/deliver`, {
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(delivery.response.status, 200);
+  assert.ok(delivery.body.sendNowRequestedAt, "the press is recorded on the run");
+
+  // The running answer's collector writes the message before the boundary
+  // arrives; that write is what the boundary then hands over.
+  await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.find((run) => run.id === pressed.id)?.userMessageId !== undefined,
+    { description: "the pressed run's message to be written and named", describe: ({ body }) => JSON.stringify(body) },
+  );
+
+  modelServer.release();
+  await waitForRunStatus(origin, session.body.id, running.body.id, "completed");
+
+  // The wire the queued submit holds open ends on the pressed run's terminal
+  // frame. Reading it under a deadline names the failure instead of hanging.
+  const ended = await Promise.race([
+    pressedStream.then((text) => ({ text, ended: true })),
+    delay(30_000).then(() => ({ text: "", ended: false })),
+  ]);
+  assert.ok(ended.ended, "the queued submit's wire closed on the pressed run's terminal frame");
+  const wireEvents = parseSseEvents(ended.text);
+  assert.ok(
+    wireEvents.some((event) => event.type === "run.status" && event.status === "cancelled"),
+    `the wire carries the terminal frame — ${sseDiagnostics(wireEvents)}`,
+  );
+  assert.ok(
+    !wireEvents.some((event) => event.type === "run.started"),
+    `the pressed run never started — ${sseDiagnostics(wireEvents)}`,
+  );
+
+  // The run ends where its sentence was read: it never began, so there is no
+  // execution for the scheduler to leave alone and nothing for it to start.
+  const settled = (await jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }))
+    .body.find((run) => run.id === pressed.id)!;
+  assert.equal(settled.status, "cancelled", "a run whose sentence was read has nothing left to do");
+  assert.equal(settled.consumedByRunId, running.body.id, "the record names the answer that read it");
+  assert.equal(settled.startedAt, undefined, "it never began");
+  assert.ok(settled.finishedAt, "and it is over");
+  assert.ok(settled.userMessageId, "its question is the message the delivery named");
+
+  // What the model was handed, which the transcript cannot show: the sentence
+  // arrives once, in the request made after the boundary, behind the tool
+  // result the first turn produced.
+  assert.equal(modelServer.requests.length, 2, "one request per turn, and no second run");
+  const handed = modelServer.requests.map((messages) =>
+    messages.filter((message) => message.role === "user" && message.content === "Deliver this one now.").length);
+  assert.deepEqual(handed, [0, 1], "the pressed question reaches the model once, in the turn that read it");
+  const second = modelServer.requests[1]!;
+  const toolAt = second.findIndex((message) => message.role === "tool");
+  const pressedAt = second.findIndex((message) => message.role === "user" && message.content === "Deliver this one now.");
+  assert.ok(toolAt >= 0 && pressedAt > toolAt, "it joins the conversation behind the tool result, not before it");
+
+  const detail = await jsonRequest<SessionDetail>(`${origin}/api/sessions/${session.body.id}`, { headers: authorization });
+  const asked = detail.body.messages.filter((message) => message.role === "user" && message.content === "Deliver this one now.");
+  assert.equal(asked.length, 1, "one press, one question in the transcript");
+  assert.equal(asked[0]?.id, settled.userMessageId, "the one question is the message the delivery named");
+
+  // The next turn is where a duplicate would show: the sentence is a row of the
+  // transcript, and the answer that read it carries a `modelContext` that also
+  // held it. Replaying both would hand the model one instruction twice.
+  const followUp = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "And now the next question." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(followUp.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, followUp.body.id, "completed");
+  const third = modelServer.requests.at(-1)!;
+  assert.equal(
+    third.filter((message) => message.role === "user" && message.content === "Deliver this one now.").length,
+    1,
+    "the delivered sentence reaches the next turn's model exactly once",
+  );
+  // Once is not enough: the sentence also has to sit where the conversation
+  // really had it. Its stored row was written the moment it was handed over,
+  // which is above the answer that read it — replaying the row would tell this
+  // turn the sentence came before the tool result, when the model in fact read
+  // it behind that result. Only the context carries the true position.
+  const thirdToolAt = third.findIndex((message) => message.role === "tool");
+  const thirdPressedAt = third.findIndex((message) => message.role === "user" && message.content === "Deliver this one now.");
+  assert.ok(thirdToolAt >= 0, "the tool result the first answer produced is replayed");
+  assert.ok(
+    thirdPressedAt > thirdToolAt,
+    `the delivered sentence follows that tool result on the next turn too — tool at ${thirdToolAt}, sentence at ${thirdPressedAt}`,
+  );
+});
+
+test("a pressed run that carries a composer reference reaches the turn that reads it with that reference, once", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `pressed-run-reference-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  // A queued message can carry what the reader attached in the composer. The
+  // stored row is projected with those references, so the turn that reads the
+  // message has to be handed the same projection: the bare prompt would leave
+  // the running answer without the context the reader pointed it at, and would
+  // make the stored row read as a sentence no context holds — replaying it in
+  // front of the tool work on the next turn.
+  const modelServer = await startToolThenAnswerModel(context);
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin, { baseUrl: modelServer.baseUrl });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Pressed reference project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Pressed reference session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const cited = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Cited session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const json = { ...authorization, "content-type": "application/json" };
+
+  const running = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Hold the first answer." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(running.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, running.body.id, "running");
+  await modelServer.requested;
+
+  const pressed = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({
+      content: "Deliver this one now.",
+      references: [{ id: cited.body.id, kind: "session", label: "Cited session" }],
+    }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(pressed.body.status, "queued");
+  const delivery = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs/${pressed.body.id}/deliver`, {
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(delivery.response.status, 200);
+
+  await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.find((run) => run.id === pressed.body.id)?.userMessageId !== undefined,
+    { description: "the pressed run's message to be written and named", describe: ({ body }) => JSON.stringify(body) },
+  );
+
+  modelServer.release();
+  await waitForRunStatus(origin, session.body.id, running.body.id, "completed");
+
+  // The turn that read the message was told what the reader attached.
+  assert.equal(modelServer.requests.length, 2, "one request per turn, and no second run");
+  const reading = modelServer.requests[1]!;
+  const readSentence = reading.filter((message) => message.role === "user"
+    && typeof message.content === "string" && message.content.includes("Deliver this one now."));
+  assert.equal(readSentence.length, 1, "the turn that read it carries the sentence once");
+  assert.match(
+    String(readSentence[0]!.content),
+    /Structured context references:/,
+    "and it carries the reference the reader attached, not the bare prompt",
+  );
+  assert.match(String(readSentence[0]!.content), /Cited session/, "the reference names what was attached");
+
+  // The next turn is where a duplicate would show: the sentence is a row of
+  // the transcript, and the answer that read it carries a `modelContext` that
+  // also held it. Replaying both would hand the model one instruction twice.
+  const followUp = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "And now the next question." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(followUp.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, followUp.body.id, "completed");
+  const third = modelServer.requests.at(-1)!;
+  assert.equal(
+    third.filter((message) => message.role === "user"
+      && typeof message.content === "string" && message.content.includes("Deliver this one now.")).length,
+    1,
+    "the delivered sentence reaches the next turn's model exactly once",
+  );
+  const thirdToolAt = third.findIndex((message) => message.role === "tool");
+  const thirdPressedAt = third.findIndex((message) => message.role === "user"
+    && typeof message.content === "string" && message.content.includes("Deliver this one now."));
+  assert.ok(thirdToolAt >= 0, "the tool result the first answer produced is replayed");
+  assert.ok(
+    thirdPressedAt > thirdToolAt,
+    `and the sentence still follows it — tool at ${thirdToolAt}, sentence at ${thirdPressedAt}`,
+  );
+});
+
+test("a pressed run with a local_path reference registers the read-only mount before the running turn reads it", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `pressed-run-local-context-${Date.now()}-${process.pid}`);
+  const contextRoot = resolve(process.cwd(), ".tmp", `pressed-run-local-context-file-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  await mkdir(contextRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  context.after(() => removeTestRoot(contextRoot));
+  const contextFile = resolve(contextRoot, "notes.txt");
+  await writeFile(contextFile, "local context for the running turn\n");
+  // A queued send-now message is consumed by the running turn instead of starting
+  // its own run, so it is the delivery path that must extend the Session epoch;
+  // without that the running turn reads a local_path reference the sandbox never
+  // mounts. Hold the first request open so the message is written and named
+  // before the boundary can hand it over.
+  const modelServer = await startToolThenAnswerModel(context);
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin, { baseUrl: modelServer.baseUrl });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Pressed local context project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Pressed local context session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const json = { ...authorization, "content-type": "application/json" };
+
+  const readCurrentEpoch = (): PermissionEpoch | undefined => {
+    const database = new DatabaseSync(resolve(tempRoot, "catalog.sqlite"), { readOnly: true });
+    try {
+      const row = database.prepare("SELECT json FROM catalog_state WHERE id = 1").get() as { json: string };
+      const catalog = JSON.parse(row.json) as {
+        permissionEpochs: PermissionEpoch[];
+        sessions: Array<{ id: string; permissionEpochId?: string }>;
+      };
+      const currentSession = catalog.sessions.find((entry) => entry.id === session.body.id);
+      return catalog.permissionEpochs.find((epoch) => epoch.id === currentSession?.permissionEpochId);
+    } finally {
+      database.close();
+    }
+  };
+
+  const running = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Hold the first answer." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(running.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, running.body.id, "running");
+  await modelServer.requested;
+
+  const pressed = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({
+      content: "Read the attached file now.",
+      references: [{ id: contextFile, kind: "local_path", label: "notes.txt", path: contextFile, pathKind: "file" }],
+    }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(pressed.response.status, 201);
+  assert.equal(pressed.body.status, "queued");
+  const before = readCurrentEpoch();
+  assert.ok(before, "the Session has a current Permission Epoch before delivery");
+  assert.deepEqual(before.directoryMounts ?? [], [], "queueing alone does not mount the selected path");
+
+  const delivery = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs/${pressed.body.id}/deliver`, {
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(delivery.response.status, 200);
+  await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.find((run) => run.id === pressed.body.id)?.userMessageId !== undefined,
+    { description: "the pressed run's message to be written and named", describe: ({ body }) => JSON.stringify(body) },
+  );
+  const mounted = readCurrentEpoch();
+  assert.ok(mounted, "the Session still has a current Permission Epoch after delivery");
+  assert.notEqual(mounted.id, before.id, "delivery creates a new Permission Epoch carrying the mount");
+  assert.deepEqual(
+    mounted.directoryMounts,
+    [{ kind: "file", path: contextFile }],
+    "the pressed local_path is mounted on the Session epoch before the boundary reads the message",
+  );
+
+  modelServer.release();
+  await waitForRunStatus(origin, session.body.id, running.body.id, "completed");
+  const settled = (await jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }))
+    .body.find((run) => run.id === pressed.body.id)!;
+  assert.equal(settled.status, "cancelled", "the pressed run is consumed by the running turn");
+  assert.equal(settled.consumedByRunId, running.body.id);
+  assert.equal(settled.startedAt, undefined);
+
+  assert.equal(modelServer.requests.length, 2, "one request per turn, and no second run");
+  const reading = modelServer.requests[1]!;
+  const readSentence = reading.filter((message) => message.role === "user"
+    && typeof message.content === "string" && message.content.includes("Read the attached file now."));
+  assert.equal(readSentence.length, 1, "the turn that read it carries the sentence once");
+  assert.match(String(readSentence[0]!.content), /Structured context references:/);
+  assert.ok(String(readSentence[0]!.content).includes(contextFile), "the reading turn sees the attached path");
+  assert.deepEqual(readCurrentEpoch()?.directoryMounts, [{ kind: "file", path: contextFile }],
+    "the mount stays on the Session epoch after the turn");
+});
+
+test("a press made while JiuwenSwarm's own sub-agents share the gateway stays queued and writes no message", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `pressed-run-swarm-subagents-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  // The backend is the one that decides. Swarm's own sub-agents make their
+  // model calls through the same gateway as the answer the reader is watching,
+  // so this run withholds the queue's pull and will never read a pressed
+  // sentence. A collector that wrote one anyway — on the strength of "this
+  // backend can carry the pull" rather than of what this run actually wired —
+  // would leave the reader's question in the transcript with nothing to answer
+  // it, and the scheduler would not start a run it believes was answered.
+  const adapterRuns: Array<{ nativeTools?: string[]; prompt?: string }> = [];
+  let signalRunRequested: () => void = () => undefined;
+  const runRequested = new Promise<void>((resolveRequested) => { signalRunRequested = resolveRequested; });
+  let releaseRun: () => void = () => undefined;
+  const gate = new Promise<void>((resolveGate) => { releaseRun = resolveGate; });
+  const adapter = createHttpServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    if (request.url === "/agent/skills") {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(request.method === "GET" ? { skills: [] } : { skills: {} }));
+      return;
+    }
+    if (request.url !== "/agent/runs") {
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end("{}");
+      return;
+    }
+    adapterRuns.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { nativeTools?: string[]; prompt?: string });
+    // Held open, so the answer above the press is demonstrably still going
+    // when the press is made — the state the press exists for.
+    signalRunRequested();
+    await gate;
+    response.writeHead(200, { "content-type": "application/x-ndjson" });
+    response.end(`${JSON.stringify({ done: { finalText: "Swarm answered." } })}\n`);
+  });
+  await new Promise<void>((done) => adapter.listen(0, "127.0.0.1", done));
+  const previous = {
+    adapter: process.env.SCIENCE_AGENT_ADAPTER_URL,
+    executor: process.env.SCIENCE_AGENT_EXECUTOR,
+    subagents: process.env.SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS,
+  };
+  process.env.SCIENCE_AGENT_EXECUTOR = "jiuwenswarm";
+  process.env.SCIENCE_AGENT_ADAPTER_URL = `http://127.0.0.1:${(adapter.address() as AddressInfo).port}`;
+  process.env.SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS = "jiuwenswarm";
+  context.after(() => {
+    if (previous.executor === undefined) delete process.env.SCIENCE_AGENT_EXECUTOR;
+    else process.env.SCIENCE_AGENT_EXECUTOR = previous.executor;
+    if (previous.adapter === undefined) delete process.env.SCIENCE_AGENT_ADAPTER_URL;
+    else process.env.SCIENCE_AGENT_ADAPTER_URL = previous.adapter;
+    if (previous.subagents === undefined) delete process.env.SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS;
+    else process.env.SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS = previous.subagents;
+  });
+  context.after(() => new Promise<void>((done) => {
+    releaseRun();
+    adapter.close(() => done());
+    adapter.closeAllConnections();
+  }));
+  context.after(() => removeTestRoot(tempRoot));
+
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin);
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Swarm subagent press project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Swarm subagent press session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const json = { ...authorization, "content-type": "application/json" };
+
+  const running = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Hold the first answer." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(running.response.status, 201);
+  await waitForRunStatus(origin, session.body.id, running.body.id, "running");
+  // The adapter has the run: the agent has already made its wiring decision,
+  // so what it answers from here on is this run's own, not a default.
+  await runRequested;
+  assert.ok(
+    adapterRuns[0]?.nativeTools?.includes("subagent_spawn"),
+    `this run really is in Swarm's own sub-agent mode — nativeTools ${JSON.stringify(adapterRuns[0]?.nativeTools)}`,
+  );
+
+  const pressed = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs`, {
+    body: JSON.stringify({ content: "Deliver this one now." }),
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(pressed.body.status, "queued");
+  const delivery = await jsonRequest<SessionRun>(`${origin}/api/sessions/${session.body.id}/runs/${pressed.body.id}/deliver`, {
+    headers: json,
+    method: "POST",
+  });
+  assert.equal(delivery.response.status, 200);
+  assert.ok(delivery.body.sendNowRequestedAt, "the press is recorded on the run");
+
+  // Long enough for the collector's own poll to come round several times: the
+  // failure this case guards against is a collector that writes on the
+  // strength of the executor's coarse gate instead of asking the agent.
+  await delay(1_500);
+  const whileRunning = (await jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }))
+    .body.find((run) => run.id === pressed.body.id)!;
+  assert.equal(whileRunning.status, "queued", "the press waits in the queue for a run that can read it");
+  assert.ok(whileRunning.sendNowRequestedAt, "and it keeps its press: nothing has taken it up");
+  assert.equal(whileRunning.userMessageId, undefined, "no message was written for a loop that will never read it");
+  assert.equal(whileRunning.deliveryMessageId, undefined, "and the press was not even claimed");
+  const beforeDetail = await jsonRequest<SessionDetail>(`${origin}/api/sessions/${session.body.id}`, { headers: authorization });
+  assert.equal(
+    beforeDetail.body.messages.filter((message) => message.content === "Deliver this one now.").length,
+    0,
+    "the transcript holds no copy of a sentence no answer read",
+  );
+
+  releaseRun();
+  await waitForRunStatus(origin, session.body.id, running.body.id, "completed");
+
+  // Not lost, only deferred: with the answer above it over, the scheduler
+  // starts the pressed run as a run of its own, which writes its own question.
+  const settled = await waitUntil(
+    () => jsonRequest<SessionRun[]>(`${origin}/api/sessions/${session.body.id}/runs`, { headers: authorization }),
+    ({ body }) => body.find((run) => run.id === pressed.body.id)?.status === "completed",
+    { description: "the pressed run to be answered as its own run", describe: ({ body }) => JSON.stringify(body) },
+  );
+  const answered = settled.body.find((run) => run.id === pressed.body.id)!;
+  assert.ok(answered.userMessageId, "its own run wrote and named its question");
+  assert.equal(answered.consumedByRunId, undefined, "no running answer claimed it");
+  const afterDetail = await jsonRequest<SessionDetail>(`${origin}/api/sessions/${session.body.id}`, { headers: authorization });
+  assert.equal(
+    afterDetail.body.messages.filter((message) => message.role === "user" && message.content === "Deliver this one now.").length,
+    1,
+    "one press, one sentence — written by the run that answered it, not by a collector",
+  );
+});
+
 test("completed runs persist the assistant message identity used by hydrated timeline deduplication", { tags: ["swarm:required"] }, async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `completed-run-message-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -4103,6 +4968,40 @@ test("completed runs persist the assistant message identity used by hydrated tim
   assert.equal(detail.body.messages.some((message) => message.id === runs.body[0]!.assistantMessageId), true);
   const hydratedMessages = detail.body.messages.filter((message) => message.id !== runs.body[0]!.assistantMessageId);
   assert.equal(hydratedMessages.some((message) => message.role === "assistant"), false);
+});
+
+test("run.started publishes the effective idle timeout the executor actually uses", async (context) => {
+  // #1630: the desktop transcript shows elapsed-vs-expected against the
+  // server's own no-progress bound instead of inventing an ETA. That is only
+  // honest if the run stream carries the value the executor was given.
+  const tempRoot = resolve(process.cwd(), ".tmp", `run-idle-budget-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const modelServer = await startTextModel(context);
+  const { origin } = await startTestApi(context, tempRoot, undefined, { gatewayIdleTimeoutMs: 123_000 });
+  const model = await createTestModel(origin, { baseUrl: modelServer.baseUrl });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Idle budget project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: model.id, title: "Idle budget session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const response = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Say hello." }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(response.status, 200);
+  const stream = await response.text();
+  // Reopening a quiet run needs the record's real age, not the replay moment.
+  // Every frame carries it as its own SSE field next to the cursor.
+  assert.match(stream, /\nage: \d+\n/u);
+  const started = parseSseEvents(stream).find((event) => event.type === "run.started");
+  assert.equal(started?.idleTimeoutMs, 123_000);
 });
 
 test("environment setup and mutation routes reject unauthenticated callers", async (context) => {
@@ -4185,6 +5084,15 @@ test("authenticated environment catalog routes proxy create, install, uninstall,
   });
   assert.equal(created.response.status, 201);
   assert.equal(created.body.kind, "task");
+  const denied = await fetch(`${origin}/api/runners/local/environments/${created.body.id}/install`, {
+    body: JSON.stringify({ manager: "pip", packages: ["denied-package"] }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const deniedText = await denied.text();
+  assert.equal(denied.status, 400, deniedText);
+  assert.match(deniedText, /not authorized for this external environment/u);
+  assert.doesNotMatch(deniedText, /SENTINEL_SECRET_XYZ/u);
   const installed = await jsonRequest<EnvironmentInstallStatus>(`${origin}/api/environments/${created.body.id}/install`, {
     body: JSON.stringify({ packages: ["scanpy=1.10"] }),
     headers: { ...authorization, "content-type": "application/json" },
@@ -4351,12 +5259,13 @@ test("the built-in Runner answers setup queries before its scientific environmen
   // A Runner whose environments are not installed yet reports its setup and refuses its
   // catalog: exactly the state the settings page opens in on a first start.
   const catalogReads: string[] = [];
+  const authorizationBodies: unknown[] = [];
   let state: ScientificEnvironmentSetup["state"] = "not-configured";
   const component = (): ScientificEnvironmentSetup["components"]["conda"] => ({
     action: null, completedAt: null, error: null, message: "Waiting for the installation to start",
     phase: state === "ready" ? "complete" : "pending", startedAt: null, state, updatedAt: new Date().toISOString(),
   });
-  const runner = createHttpServer((request, response) => {
+  const runner = createHttpServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://runner.test");
     const send = (status: number, body: unknown) => {
       response.writeHead(status, { "content-type": "application/json" });
@@ -4384,6 +5293,12 @@ test("the built-in Runner answers setup queries before its scientific environmen
         provisionerVersion: null, startedAt: null, starterPackages: { python: ["python=3.12"], r: ["r-base=4.4"] },
         state, updatedAt: new Date().toISOString(),
       } satisfies ScientificEnvironmentSetup);
+    }
+    if (url.pathname === "/environments/starter-python/authorization" && request.method === "PUT") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      authorizationBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      return send(200, environment);
     }
     if (url.pathname === "/environments" || url.pathname === "/environment-revisions") {
       catalogReads.push(url.pathname);
@@ -4433,6 +5348,14 @@ test("the built-in Runner answers setup queries before its scientific environmen
   assert.deepEqual(installed.body.map((item) => item.id), ["starter-python"]);
   const mirrored = await jsonRequest<Environment[]>(`${origin}/api/environments`, { headers: authorization });
   assert.deepEqual(mirrored.body.map((item) => item.id), ["starter-python"]);
+
+  const authorized = await jsonRequest<Environment>(`${origin}/api/runners/local/environments/starter-python/authorization`, {
+    body: JSON.stringify({ authorized: true }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "PUT",
+  });
+  assert.equal(authorized.response.status, 200, JSON.stringify(authorized.body));
+  assert.deepEqual(authorizationBodies, [{ authorized: true }]);
 });
 
 test("an active run keeps its effective settings snapshot while later runs use updates", { timeout: 60_000, tags: ["swarm:required"] }, async (context) => {
@@ -5204,6 +6127,105 @@ test("PDF upload extracts full text and tables into the session workspace", asyn
   assert.doesNotMatch(await readFile(resolve(tempRoot, "catalog.sqlite"), "utf8"), /ephemeral-vision-token/);
 });
 
+test("strokes drawn on the sketchpad are read by a vision model through the ink worker's own grant", async (context) => {
+  // The real worker module and the real loopback grant, with a stand-in for the
+  // reading library that makes one chat-completions call with an image.
+  const python = [process.env.SCIENCE_TEST_PYTHON, resolve(process.cwd(), "../gateway/.venv/bin/python")]
+    .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)));
+  if (!python) {
+    context.skip("no gateway Python on this machine");
+    return;
+  }
+  const tempRoot = resolve(process.cwd(), ".tmp", `ink-read-${randomUUID()}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const previousPythonPath = process.env.PYTHONPATH;
+  process.env.PYTHONPATH = [resolve(process.cwd(), "../../test/fixtures/stevin-ink-standin"), resolve(process.cwd(), "../gateway/src")].join(delimiter);
+  context.after(() => { if (previousPythonPath === undefined) delete process.env.PYTHONPATH; else process.env.PYTHONPATH = previousPythonPath; });
+  const previousGatewayPython = process.env.SCIENCE_AGENT_GATEWAY_PYTHON_PATH;
+  process.env.SCIENCE_AGENT_GATEWAY_PYTHON_PATH = python;
+  context.after(() => {
+    if (previousGatewayPython === undefined) delete process.env.SCIENCE_AGENT_GATEWAY_PYTHON_PATH;
+    else process.env.SCIENCE_AGENT_GATEWAY_PYTHON_PATH = previousGatewayPython;
+  });
+
+  const seen: Array<{ authorization: string; body: { messages?: Array<{ content?: Array<{ type?: string }> }>; model?: string; stream?: boolean } }> = [];
+  const visionServer = createHttpServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as (typeof seen)[number]["body"];
+    seen.push({ authorization: request.headers.authorization ?? "", body });
+    const content = "$\\int_0^1 x\\,dx = \\tfrac12$";
+    if (body.stream) {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null, index: 0 }], created: 1, id: "ink", model: "vision-test", object: "chat.completion.chunk" })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop", index: 0 }], created: 1, id: "ink", model: "vision-test", object: "chat.completion.chunk", usage: { completion_tokens: 9, prompt_tokens: 90, total_tokens: 99 } })}\n\n`);
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content } }], usage: { completion_tokens: 9, prompt_tokens: 90, total_tokens: 99 } }));
+  });
+  await new Promise<void>((resolveListen) => visionServer.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => visionServer.close(() => resolveClose())));
+
+  // The worker dials the API at its configured port, so the API listens on a known one.
+  const probe = createTcpServer();
+  await new Promise<void>((resolveListen) => probe.listen(0, "127.0.0.1", resolveListen));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolveClose) => probe.close(() => resolveClose()));
+  const server = createApiServer({ ...testConfig(tempRoot), port });
+  await new Promise<void>((resolveListen) => server.listen(port, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => { server.close(() => resolveClose()); server.closeAllConnections(); }));
+  const origin = `http://127.0.0.1:${port}`;
+
+  const status = await jsonRequest<InkStatus>(`${origin}/api/ink`, { headers: authorization });
+  assert.equal(status.body.available, true);
+  assert.deepEqual(status.body.profiles.map((profile) => profile.id), ["mathematics"]);
+
+  const textModel = await createTestModel(origin, { name: "Text only" });
+  const visionModel = await createTestModel(origin, {
+    apiToken: "provider-vision-key", baseUrl: `http://127.0.0.1:${(visionServer.address() as AddressInfo).port}/v1`,
+    model: "vision-test", name: "Vision test", vision: true,
+  });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Sketch" }), headers: { ...authorization, "content-type": "application/json" }, method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ modelId: visionModel.id, title: "Sketch" }), headers: { ...authorization, "content-type": "application/json" }, method: "POST",
+  });
+  const stroke = { id: "s1", pointerId: 1, pointerType: "pen", points: [[10, 10, 0.5, 0, 0, 0], [40, 12, 0.6, 0, 0, 16]], t0: Date.now() };
+  const read = (body: unknown) => jsonRequest<InkReading & { code?: string; error?: string }>(`${origin}/api/sessions/${session.body.id}/ink/read`, {
+    body: JSON.stringify(body), headers: { ...authorization, "content-type": "application/json" }, method: "POST",
+  });
+
+  const refused = await read({ modelId: textModel.id, source: { kind: "strokes", strokes: [stroke] } });
+  assert.equal(refused.response.status, 409);
+  assert.equal(refused.body.code, "INK_MODEL_NOT_VISION");
+  assert.equal(seen.length, 0);
+
+  const reading = await read({ items: true, modelId: visionModel.id, source: { kind: "strokes", strokes: [stroke] } });
+  assert.equal(reading.response.status, 200, JSON.stringify(reading.body));
+  assert.equal(reading.body.ok, true);
+  assert.equal(reading.body.text, "$\\int_0^1 x\\,dx = \\tfrac12$");
+  assert.equal(reading.body.modelName, "Vision test");
+  assert.deepEqual(reading.body.items, [{ kind: "claim", text: reading.body.text }]);
+  assert.ok(reading.body.png);
+  // The provider saw its own key and an image; the worker only ever held the grant.
+  assert.equal(seen[0]?.authorization, "Bearer provider-vision-key");
+  assert.equal(seen[0]?.body.model, "vision-test");
+  assert.deepEqual(seen[0]?.body.messages?.[0]?.content?.map((part) => part.type), ["text", "image_url"]);
+
+  // The spend is the session's, under its own kind.
+  const ledger = JSON.parse(await readFile(resolve(tempRoot, "model-usage", `${session.body.id}.json`), "utf8")) as Array<{ invocationKind: string; runId?: string; totalTokens: number | null }>;
+  assert.deepEqual(ledger.map((row) => [row.invocationKind, row.totalTokens]), [["ink-reading", 99]]);
+  // A reading is not a run: with a `runId` the usage page would list each one as a run of its own.
+  assert.equal(ledger.some((row) => "runId" in row), false);
+
+  const outside = await read({ modelId: visionModel.id, source: { kind: "workspace-file", path: "../catalog.sqlite.png" } });
+  assert.equal(outside.response.status, 400);
+});
+
 test("legacy Reviewer does not inject findings or block the main agent", { tags: ["swarm:required"] }, async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `review-loop-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -5572,16 +6594,7 @@ test("API runs one observable subagent through task and keeps nested task denied
         schemaHash: "prepare",
       }, {
         description: "search",
-        inputSchema: {
-          additionalProperties: false,
-          properties: {
-            limit: { default: 5, maximum: 25, minimum: 1, type: "integer" },
-            offset: { default: 0, maximum: 10000, minimum: 0, type: "integer" },
-            query: { maxLength: 500, minLength: 1, type: "string" },
-          },
-          required: ["query"],
-          type: "object",
-        },
+        inputSchema: createPublicBiomedSources(["arxiv"])[0]!.manifest.tools.search!.inputSchema,
         name: "arxiv_search",
         schemaHash: "search",
       }],
@@ -5775,10 +6788,8 @@ test("API runs one observable subagent through task and keeps nested task denied
   assert.ok(subagentToolNames.includes("read_file"), JSON.stringify(subagentToolNames));
   assert.ok(subagentToolNames.includes("tool_search"), JSON.stringify(subagentToolNames));
   if (!onJiuwenSwarm) {
-    // JiuwenSwarm fixes a run's tool list when it starts (nothing can be revealed later), so every deferred
-    // tool, connector MCP tools included, is promoted up front for every run, sub-agents too (see
-    // jiuwenswarm-agent.ts's offerDeferredTools); there is no progressive tool_search disclosure to keep them
-    // behind, unlike the built-in loop, which does not offer a sub-agent its own connector tools by default.
+    // The built-in loop does not offer a sub-agent its own connector tools by default.
+    // JiuwenSwarm additionally routes model inputs through the run's discovery registry.
     assert.equal(subagentToolNames.some((name) => name.startsWith("mcp__")), false);
     assert.equal(subagentToolNames.includes("invoke_connector"), false);
   }
@@ -5999,7 +7010,7 @@ test("subagent handoff skips oversized parent files instead of failing the run s
   const workspaceRoot = store.workspacePath(session.id);
   await mkdir(workspaceRoot, { recursive: true });
   await writeFile(resolve(workspaceRoot, "small.csv"), "value\n1\n");
-  await writeFile(resolve(workspaceRoot, "large.csv"), Buffer.alloc(10_000_001, "x"));
+  await writeFile(resolve(workspaceRoot, "large.csv"), Buffer.alloc(MAX_SUBAGENT_HANDOFF_FILE_BYTES + 1, "x"));
 
   const handoff = await prepareSubagentHandoff(store, session.id, "subagent-limit-test", {
     description: "Inspect declared inputs",
@@ -6119,12 +7130,11 @@ test("subagent handoff keeps both aliases on one committed source despite parent
   const session = await store.createSession(project.id, "Session", {}, {}, { allowUnconfiguredModel: true });
   const parent = store.workspacePath(session.id);
   await writeFile(resolve(parent, "input.txt"), "committed input");
-  const wait = store.transfers.wait.bind(store.transfers);
-  let waited = 0;
-  context.mock.method(store.transfers, "wait", async (...args: Parameters<typeof wait>) => {
-    const result = await wait(...args);
-    if (++waited === 1) await writeFile(resolve(parent, "input.txt"), "a later parent write");
-    return result;
+  const start = store.transfers.start.bind(store.transfers);
+  context.mock.method(store.transfers, "start", (...args: Parameters<typeof start>) => {
+    const transfer = start(...args);
+    writeFileSync(resolve(parent, "input.txt"), "a later parent write");
+    return transfer;
   });
   await prepareSubagentHandoff(store, session.id, "stable-child", { description: "Read input.txt", prompt: "Inspect the delivered input", inputPaths: ["input.txt"] });
   const child = store.agentWorkspacePath(session.id, "stable-child");
@@ -6132,11 +7142,44 @@ test("subagent handoff keeps both aliases on one committed source despite parent
   assert.equal(await readFile(resolve(child, "input.txt"), "utf8"), "committed input");
   assert.equal(await readFile(resolve(parent, "input.txt"), "utf8"), "a later parent write");
   const jobs = store.transfers.list({ sessionId: session.id, agentId: "main" });
-  assert.equal(jobs.length, 2);
-  assert.equal(jobs[0]?.sourceSnapshotId, jobs[1]?.sourceSnapshotId);
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(jobs[0]?.progress.map(({ targetPath, state }) => [targetPath, state]),
+    [["inputs/input.txt", "completed"], ["input.txt", "completed"]]);
   const revision = store.getWorkspaceFileProvenance(session.id, "subagents/stable-child/input.txt")!.currentRevision;
   assert.equal(revision.contentHash, jobs[0]?.progress[0]?.sha256);
   assert.equal(revision.originMeta?.sourceSnapshotId, jobs[0]?.sourceSnapshotId);
+  await writeFile(resolve(child, "input.txt"), "child write");
+  assert.equal(await readFile(resolve(child, "inputs/input.txt"), "utf8"), "committed input");
+});
+
+test("subagent handoff keeps a committed audit copy after a mirror conflict", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-handoff-conflict-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const project = await store.createProject("Handoff conflict");
+  const session = await store.createSession(project.id, "Session", {}, {}, { allowUnconfiguredModel: true });
+  const parent = store.workspacePath(session.id);
+  await mkdir(resolve(parent, "inputs"));
+  await writeFile(resolve(parent, "data.txt"), "first input");
+  await writeFile(resolve(parent, "inputs/data.txt"), "second input");
+  await writeFile(resolve(parent, "later.txt"), "later input");
+
+  const id = "conflict-child";
+  const handoff = await prepareSubagentHandoff(store, session.id, id, {
+    description: "Use inputs", prompt: "Inspect the files", inputPaths: ["data.txt", "inputs/data.txt", "later.txt"],
+  });
+  assert.deepEqual(handoff.inputPaths, ["inputs/data.txt", "inputs/later.txt"]);
+  assert.match(handoff.skippedInputPaths?.[0]?.reason ?? "", /Workspace file already exists/);
+  const root = store.agentWorkspacePath(session.id, id);
+  assert.equal(await readFile(resolve(root, "inputs/data.txt"), "utf8"), "first input");
+  assert.equal(await readFile(resolve(root, "inputs/inputs/data.txt"), "utf8"), "second input");
+  const auditCopy = store.getWorkspaceFileProvenance(session.id, `subagents/${id}/inputs/inputs/data.txt`);
+  const transfer = store.transfers.list({ sessionId: session.id, agentId: "main" }).find(({ state }) => state === "partial");
+  assert.ok(transfer);
+  assert.equal(auditCopy?.currentRevision.originMeta?.transferId, transfer.id);
+  assert.deepEqual(transfer.progress.map(({ state }) => state), ["completed", "failed"]);
 });
 
 test("subagent handoff does not implicitly copy the only parent file", async (context) => {
@@ -6305,6 +7348,51 @@ test("API preserves raw subagent structured output when final JSON parsing fails
     assert.equal(taskResult.status, "failed");
     assert.equal(taskResult.rawStructuredResult, "analysis complete but no final json");
   }
+});
+
+test("API repairs failed subagent structured JSON output in-turn when subsequent response satisfies schema", { tags: ["status:unreviewed"] }, async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `api-subagent-brief-repair-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const { origin } = await startTestApi(context, tempRoot);
+  const fixture = await startSubagentModel(context, {
+    structuredSubagentOutputs: [
+      "Here is prose that breaks raw JSON parsing",
+      "{\"summary\":\"Structured inspection\",\"confidence\":\"high\"}",
+    ],
+    structuredSubagentResult: true,
+  });
+  const model = await createTestModel(origin, {
+    baseUrl: fixture.baseUrl,
+    model: "subagent-brief-repair-model",
+    name: "Subagent Brief repair model",
+  });
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Subagent Brief repair project" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ approvalMode: "always_allow", modelId: model.id, title: "Subagent Brief repair session" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+
+  const run = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    body: JSON.stringify({ content: "Delegate structured workspace inspection." }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(run.status, 200);
+  await run.text();
+  const subagents = await jsonRequest<Subagent[]>(
+    `${origin}/api/sessions/${session.body.id}/subagents`,
+    { headers: authorization },
+  );
+  assert.equal(subagents.body.length, 1);
+  assert.equal(subagents.body[0]?.status, "completed");
+  assert.equal(subagents.body[0]?.resultValidation?.status, "passed");
+  assert.deepEqual(subagents.body[0]?.structuredResult, { confidence: "high", summary: "Structured inspection" });
 });
 
 test("API PATCH endpoint updates a non-running subagent brief and rejects running updates", { tags: ["status:unreviewed"] }, async (context) => {
@@ -7690,10 +8778,13 @@ test("failed subagent tool steps retain raw input and the full error result", { 
   );
   const toolStep = subagents.body[0]?.steps.find((step) => step.kind === "tool");
   assert.equal(toolStep?.input, pythonCommand(subagentPythonCode));
-  const execution = toolStep?.details as { state?: string; exitCode?: number } | undefined;
-  assert.equal(execution?.state, "failed");
+  const execution = toolStep?.details as { state?: string; outcome?: string; exitCode?: number } | undefined;
+  // #2058: the Runner completed the execution, and the command's own exit is
+  // what failed. The lifecycle state says the first, the outcome the second.
+  assert.equal(execution?.state, "completed");
+  assert.equal(execution?.outcome, "command-failed");
   assert.equal(execution?.exitCode, 1);
-  assert.equal(toolStep?.status, "failed", "Failed Shell result must remain failed in the subagent timeline");
+  assert.equal(toolStep?.status, "failed", "A command that exited non-zero must remain a failed step in the subagent timeline");
   assert.ok((toolStep?.content.length ?? 0) > 400);
   assert.match(toolStep?.content ?? "", /RuntimeError/);
   assert.match(toolStep?.content ?? "", /y{650}/);
@@ -8192,6 +9283,93 @@ test("hierarchical settings and Project/Session lifecycle APIs preserve and dele
   await waitForRemoval(resolve(tempRoot, "projects", project.body.id));
 });
 
+test("deleting a Session or Project settles the evolution searches it owns", async (context) => {
+  // A live evolve run is not a conversation run, so the existing 409 guard
+  // never sees it. Deleting its Session must stop it and leave no record
+  // "running" with its owner gone — and a finished record must survive
+  // untouched, or the deletion would rewrite history it did not make.
+  const tempRoot = resolve(process.cwd(), ".tmp", `evolve-deletion-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const seedRun = async (sessionId: string, id: string, status: "running" | "succeeded"): Promise<string> => {
+    const directory = resolve(tempRoot, "evolution", "runs", id);
+    await mkdir(directory, { recursive: true });
+    const file = resolve(directory, "run.json");
+    await writeFile(file, JSON.stringify({
+      algorithm: "puct", candidates: 0, costCents: 0,
+      createdAt: new Date().toISOString(),
+      goal: { algorithm: "puct" }, id, lastSeq: 0, sessionId, status, tokens: 0,
+    }));
+    return file;
+  };
+  const readRun = async (file: string): Promise<{ status: string; finishedAt?: string; error?: string }> =>
+    JSON.parse(await readFile(file, "utf8"));
+
+  const { origin } = await startTestApi(context, tempRoot);
+  const headers = { ...authorization, "content-type": "application/json" };
+
+  // A Project with two Sessions: deleting it must reach the runs of both.
+  const project = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Evolve deletion project" }), headers, method: "POST",
+  });
+  const secondSession = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    body: JSON.stringify({ title: "Second live search" }), headers, method: "POST",
+  });
+  const liveFirst = await seedRun(project.body.firstSession.id, "run-live-first", "running");
+  const liveSecond = await seedRun(secondSession.body.id, "run-live-second", "running");
+  const finished = await seedRun(project.body.firstSession.id, "run-finished", "succeeded");
+
+  const deletedProject = await fetch(`${origin}/api/projects/${project.body.id}`, {
+    body: JSON.stringify({ confirmationId: project.body.id }), headers, method: "DELETE",
+  });
+  assert.equal(deletedProject.status, 200);
+  for (const file of [liveFirst, liveSecond]) {
+    const record = await readRun(file);
+    assert.equal(record.status, "stopped", `${file} was left with a live search after its Project was deleted`);
+    assert.ok(record.finishedAt);
+    assert.equal(record.error, undefined, "a deletion is not a failure and must not render as one");
+  }
+  assert.equal((await readRun(finished)).status, "succeeded");
+
+  // Deleting one Session stops that Session's search only.
+  const soloProject = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Evolve deletion solo" }), headers, method: "POST",
+  });
+  const other = await jsonRequest<Session>(`${origin}/api/projects/${soloProject.body.id}/sessions`, {
+    body: JSON.stringify({ title: "Survives the delete" }), headers, method: "POST",
+  });
+  const soloRun = await seedRun(soloProject.body.firstSession.id, "run-solo", "running");
+  const otherRun = await seedRun(other.body.id, "run-other-session", "running");
+
+  const deletedSession = await fetch(`${origin}/api/sessions/${soloProject.body.firstSession.id}`, {
+    body: JSON.stringify({ confirmationId: soloProject.body.firstSession.id }), headers, method: "DELETE",
+  });
+  assert.equal(deletedSession.status, 200);
+  assert.equal((await readRun(soloRun)).status, "stopped");
+  assert.equal((await readRun(otherRun)).status, "running");
+
+  // A refused delete must not end a search: the confirmation is checked
+  // before the sweep, not left to the store after it.
+  const wrongConfirmation = await fetch(`${origin}/api/sessions/${other.body.id}`, {
+    body: JSON.stringify({ confirmationId: soloProject.body.firstSession.id }), headers, method: "DELETE",
+  });
+  assert.equal(wrongConfirmation.status, 400);
+  assert.equal((await readRun(otherRun)).status, "running");
+
+  // One corrupt evolution record must not make deletion impossible.
+  const corruptProject = await jsonRequest<CreateProjectResponse>(`${origin}/api/projects`, {
+    body: JSON.stringify({ name: "Evolve deletion corrupt" }), headers, method: "POST",
+  });
+  await seedRun(corruptProject.body.firstSession.id, "run-victim", "running");
+  const corrupt = resolve(tempRoot, "evolution", "runs", "run-corrupt");
+  await mkdir(corrupt, { recursive: true });
+  await writeFile(resolve(corrupt, "run.json"), "{ not json");
+  const deletedDespiteCorruption = await fetch(`${origin}/api/sessions/${corruptProject.body.firstSession.id}`, {
+    body: JSON.stringify({ confirmationId: corruptProject.body.firstSession.id }), headers, method: "DELETE",
+  });
+  assert.equal(deletedDespiteCorruption.status, 200);
+});
+
 test("deleting a session/project mirrors the cleanup to the memory-graph sidecar", async (context) => {
   // Verifies the handler wiring: after deleteSession/deleteProject commit on
   // the store, the fire-and-forget sink posts /cleanup/session and
@@ -8438,7 +9616,7 @@ test("model connectivity endpoint uses the encrypted saved credential", async (c
   assert.doesNotMatch(JSON.stringify(tested.body), /encrypted-connectivity-token/);
 });
 
-test("model connectivity test takes its limit from the profile and a request override", async (context) => {
+test("model connectivity test takes its limit from the profile and stores the last result", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `model-connectivity-timeout-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
   context.after(() => removeTestRoot(tempRoot));
@@ -8509,6 +9687,14 @@ test("model connectivity test takes its limit from the profile and a request ove
   });
   assert.equal(timedOut.response.status, 200);
   assert.equal(timedOut.body.category, "timeout");
+  // The failure is stored with the destination and limit it ran under, and the
+  // profile revision stays put so this page may test again.
+  const afterTimeout = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  const timedOutProfile = afterTimeout.body.find((profile) => profile.id === created.body.id)!;
+  assert.equal(timedOutProfile.lastConnectivityTest?.category, "timeout");
+  assert.equal(timedOutProfile.lastConnectivityTest?.timeoutMs, 300);
+  assert.equal(timedOutProfile.lastConnectivityTest?.destination.baseUrl, `${providerOrigin}/v1`);
+  assert.equal(timedOutProfile.updatedAt, created.body.updatedAt, "recording a result must not move the revision");
   // One retry may raise the limit without editing the saved profile.
   const retried = await jsonRequest<ModelConnectivityTestResult>(endpoint, {
     headers: authorization,
@@ -8517,6 +9703,68 @@ test("model connectivity test takes its limit from the profile and a request ove
   });
   assert.equal(retried.response.status, 200);
   assert.equal(retried.body.ok, true);
+  const afterRetry = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  const retriedProfile = afterRetry.body.find((profile) => profile.id === created.body.id)!;
+  assert.equal(retriedProfile.lastConnectivityTest?.ok, true);
+  assert.equal(retriedProfile.lastConnectivityTest?.timeoutMs, 5_000);
+  // 「忽略这次结果」 clears it without running another probe.
+  assert.equal((await fetch(`${origin}/api/models/missing/test-result`, { headers: authorization, method: "DELETE" })).status, 404);
+  const cleared = await fetch(`${origin}/api/models/${created.body.id}/test-result`, { headers: authorization, method: "DELETE" });
+  assert.equal(cleared.status, 200);
+  const afterClear = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  assert.equal(afterClear.body.find((profile) => profile.id === created.body.id)?.lastConnectivityTest, undefined);
+});
+
+test("overlapping tests of one revision keep the limit each run measured", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `model-connectivity-key-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const provider = createHttpServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // Drain the probe body; the delay is the only variable.
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_200));
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }] }));
+  });
+  await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => provider.close(() => resolveClose())));
+  const providerOrigin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
+  const { origin } = await startTestApi(context, tempRoot);
+  const created = await jsonRequest<ModelProfile>(`${origin}/api/models`, {
+    body: JSON.stringify({
+      apiToken: "overlap-token",
+      baseUrl: `${providerOrigin}/v1`,
+      model: "overlap-model",
+      name: "Overlap model",
+      proxyPolicy: "none",
+    }),
+    headers: authorization,
+    method: "POST",
+  });
+  assert.equal(created.response.status, 201);
+  const endpoint = `${origin}/api/models/${created.body.id}/test`;
+  // The short run is in flight when the long one starts. A coordinator key
+  // that leaves the limit out would hand the long run the short run's timeout
+  // and then store its own 5 s deadline beside that result.
+  const shortRun = jsonRequest<ModelConnectivityTestResult>(endpoint, {
+    headers: authorization,
+    body: JSON.stringify({ connectivityTimeoutMs: 300, consent: true }),
+    method: "POST",
+  });
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+  const longRun = jsonRequest<ModelConnectivityTestResult>(endpoint, {
+    headers: authorization,
+    body: JSON.stringify({ connectivityTimeoutMs: 5_000, consent: true }),
+    method: "POST",
+  });
+  const [shortResult, longResult] = await Promise.all([shortRun, longRun]);
+  assert.equal(shortResult.body.category, "timeout");
+  assert.equal(longResult.body.ok, true, "the long run was served the short run's result");
+  const listed = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  const record = listed.body.find((profile) => profile.id === created.body.id)?.lastConnectivityTest;
+  assert.equal(record?.category, "ok");
+  assert.equal(record?.timeoutMs, 5_000, "the stored limit does not belong to the run that produced the result");
 });
 
 test("provider REST discovers models, reports upstream failure, and keeps manual fallback honest", async (context) => {
@@ -8524,7 +9772,7 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
   await mkdir(tempRoot, { recursive: true });
   context.after(() => removeTestRoot(tempRoot));
 
-  let failDiscovery = false;
+  let discoveryFailure: { body: unknown; status: number } | undefined;
   const receivedAuth: Array<string | undefined> = [];
   const upstream = createHttpServer((request, response) => {
     receivedAuth.push(request.headers.authorization);
@@ -8533,9 +9781,9 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
       response.end(JSON.stringify({ error: "not found" }));
       return;
     }
-    if (failDiscovery) {
-      response.writeHead(403, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: { message: "model-list permission denied" } }));
+    if (discoveryFailure) {
+      response.writeHead(discoveryFailure.status, { "content-type": "application/json" });
+      response.end(JSON.stringify(discoveryFailure.body));
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
@@ -8623,20 +9871,68 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
   const afterPreview = await jsonRequest<{ providers: ModelProvider[] }>(`${origin}/api/providers`, { headers: authorization });
   assert.equal(afterPreview.body.providers.length, 1, "a preview never saves a provider");
 
-  failDiscovery = true;
-  const failedPreview = await jsonRequest<{ error: string }>(`${origin}/api/providers/preview-models`, {
+  // A permission failure is honest and has no stable code: only a rejected
+  // credential tells the client to rotate the account session.
+  discoveryFailure = { body: { error: { message: "model-list permission denied" } }, status: 403 };
+  const failedPreview = await jsonRequest<{ code?: string; error: string }>(`${origin}/api/providers/preview-models`, {
     body: previewBody,
     headers: { ...authorization, "content-type": "application/json" },
     method: "POST",
   });
   assert.equal(failedPreview.response.status, 502);
   assert.match(failedPreview.body.error, /403.*model-list permission denied/);
-  const failedRefresh = await jsonRequest<{ error: string }>(
+  assert.equal(failedPreview.body.code, undefined);
+  const failedRefresh = await jsonRequest<{ code?: string; error: string }>(
     `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
     { headers: authorization },
   );
   assert.equal(failedRefresh.response.status, 502);
   assert.match(failedRefresh.body.error, /403.*model-list permission denied/);
+  assert.equal(failedRefresh.body.code, undefined);
+
+  // The credits model authenticates with the account session token. A gateway
+  // 401 is the one failure a client can heal: rotate the rejected token, write
+  // it to the provider and retry. The stable code is what says so.
+  discoveryFailure = {
+    body: { error: { code: "invalid_token", message: "access token is not valid" } },
+    status: 401,
+  };
+  const rejectedPreview = await jsonRequest<{ code?: string; error: string }>(`${origin}/api/providers/preview-models`, {
+    body: previewBody,
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(rejectedPreview.response.status, 502);
+  assert.match(rejectedPreview.body.error, /401.*invalid_token/);
+  assert.equal(rejectedPreview.body.code, undefined,
+    "a preview lists an unsaved draft with no stored session to refresh");
+  const rejectedRefresh = await jsonRequest<{ code?: string; error: string }>(
+    `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
+    { headers: authorization },
+  );
+  assert.equal(rejectedRefresh.response.status, 502);
+  assert.match(rejectedRefresh.body.error, /401.*invalid_token/);
+  assert.equal(rejectedRefresh.body.code, "PROVIDER_CREDENTIAL_REJECTED");
+
+  // Every other upstream answer keeps its plain 502.
+  discoveryFailure = { body: { error: { message: "rate limited" } }, status: 429 };
+  const rateLimitedRefresh = await jsonRequest<{ code?: string; error: string }>(
+    `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
+    { headers: authorization },
+  );
+  assert.equal(rateLimitedRefresh.response.status, 502);
+  assert.match(rateLimitedRefresh.body.error, /429.*rate limited/);
+  assert.equal(rateLimitedRefresh.body.code, undefined);
+
+  discoveryFailure = { body: { error: { message: "upstream exploded" } }, status: 500 };
+  const failedUpstreamRefresh = await jsonRequest<{ code?: string; error: string }>(
+    `${origin}/api/providers/${provider.body.id}/models?refresh=1`,
+    { headers: authorization },
+  );
+  assert.equal(failedUpstreamRefresh.response.status, 502);
+  assert.match(failedUpstreamRefresh.body.error, /500.*upstream exploded/);
+  assert.equal(failedUpstreamRefresh.body.code, undefined);
+  discoveryFailure = undefined;
 
   const fallback = await jsonRequest<ModelProfile>(`${origin}/api/providers/${provider.body.id}/models`, {
     body: JSON.stringify({ model: "verified-manual-id", vision: true }),
@@ -8673,6 +9969,91 @@ test("provider REST discovers models, reports upstream failure, and keeps manual
   database.close();
   assert.doesNotMatch(catalog.json, /provider-secret-must-stay-write-only|zhipu-token/);
   assert.doesNotMatch(await readFile(resolve(tempRoot, "catalog.sqlite"), "utf8"), /provider-secret-must-stay-write-only|zhipu-token/);
+});
+
+test("adding a listed model stores the endpoint-reported window for later listings and runs", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `provider-endpoint-facts-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+
+  let listed = { context_length: 98_304, id: "fixture-window", max_tokens: 8_192 };
+  const upstream = createHttpServer((request, response) => {
+    if (request.url !== "/v1/models") {
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "not found" }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ data: [listed] }));
+  });
+  await new Promise<void>((resolveListen) => upstream.listen(0, "127.0.0.1", resolveListen));
+  context.after(() => new Promise<void>((resolveClose) => upstream.close(() => resolveClose())));
+  const upstreamOrigin = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+
+  const { origin } = await startTestApi(context, tempRoot);
+  const provider = await jsonRequest<ModelProvider>(`${origin}/api/providers`, {
+    body: JSON.stringify({
+      apiToken: "fixture-secret",
+      baseUrl: `${upstreamOrigin}/v1`,
+      modelDiscovery: "openai-models",
+      name: "Window fixture",
+    }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(provider.response.status, 201);
+  const modelsUrl = `${origin}/api/providers/${provider.body.id}/models`;
+  const listing = await jsonRequest<ProviderModelList>(modelsUrl, { headers: authorization });
+  assert.equal(listing.response.status, 200);
+  assert.deepEqual(listing.body.models[0]?.remote, { contextWindow: 98_304, maxOutputTokens: 8_192 });
+
+  const added = await jsonRequest<ModelProfile>(modelsUrl, {
+    body: JSON.stringify({ model: "fixture-window" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(added.response.status, 201);
+  assert.deepEqual(added.body.endpointFacts, { contextWindow: 98_304, maxOutputTokens: 8_192 });
+  const profiles = await jsonRequest<ModelProfile[]>(`${origin}/api/models`, { headers: authorization });
+  assert.deepEqual(profiles.body.find((profile) => profile.id === added.body.id)?.endpointFacts,
+    { contextWindow: 98_304, maxOutputTokens: 8_192 });
+
+  // A later listing that omits the limits still answers from the saved snapshot.
+  listed = { id: "fixture-window" } as never;
+  const refreshed = await jsonRequest<ProviderModelList>(`${modelsUrl}?refresh=1`, { headers: authorization });
+  assert.equal(refreshed.response.status, 200);
+  assert.deepEqual(refreshed.body.models[0]?.remote, { contextWindow: 98_304, maxOutputTokens: 8_192 });
+
+  // A fresh, narrower listing wins over the stored snapshot.
+  listed = { context_length: 32_768, id: "fixture-window" } as never;
+  const narrowed = await jsonRequest<ProviderModelList>(`${modelsUrl}?refresh=1`, { headers: authorization });
+  assert.equal(narrowed.response.status, 200);
+  assert.equal(narrowed.body.models[0]?.remote?.contextWindow, 32_768);
+  assert.equal(narrowed.body.models[0]?.remote?.maxOutputTokens, 8_192,
+    "a field omitted by the live listing keeps the saved value");
+  const readdedNarrow = await jsonRequest<ModelProfile>(modelsUrl, {
+    body: JSON.stringify({ model: "fixture-window" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(readdedNarrow.response.status, 201);
+  assert.deepEqual(readdedNarrow.body.endpointFacts, { contextWindow: 32_768, maxOutputTokens: 8_192 },
+    "a live limit updates its field while an omitted field keeps the saved snapshot");
+
+  // Re-adding the model after a listing that only reports vision must not
+  // discard the saved endpoint-limit snapshot.
+  listed = { id: "fixture-window", vision: true } as never;
+  const visionOnly = await jsonRequest<ProviderModelList>(`${modelsUrl}?refresh=1`, { headers: authorization });
+  assert.equal(visionOnly.response.status, 200);
+  assert.equal(visionOnly.body.models[0]?.remote?.contextWindow, 32_768);
+  const readded = await jsonRequest<ModelProfile>(modelsUrl, {
+    body: JSON.stringify({ model: "fixture-window" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(readded.response.status, 201);
+  assert.deepEqual(readded.body.endpointFacts, { contextWindow: 32_768, maxOutputTokens: 8_192 },
+    "re-adding a model keeps saved endpoint facts the live listing omitted");
 });
 
 test("the draft connection probe asks the endpoint without saving a provider or a model", async (context) => {
@@ -9473,7 +10854,7 @@ test("same-named uploads remain physically isolated and append one Project artif
   const { origin } = await startTestApi(context, tempRoot);
   const headers = { ...authorization, "content-type": "application/json" };
   const createLane = async (lane: "a" | "b") => {
-    const requests: Array<{ authorization?: string; model?: string }> = [];
+    const requests: Array<{ authorization?: string; messages?: Array<{ content?: unknown; role?: string }>; model?: string }> = [];
     const responseText = `Model response owned by session ${lane}`;
     const provider = await startTextModel(context, false, { responseText, requests });
     const apiToken = `fixture-model-token-${lane}`;
@@ -9656,6 +11037,13 @@ test("artifact outputs endpoint is Session-scoped and rejects an unknown Session
   assert.equal(outputs.response.status, 200, JSON.stringify(outputs.body));
   assert.deepEqual(outputs.body, []);
   assert.equal((await fetch(`${origin}/api/sessions/missing/artifact-outputs`, { headers: authorization })).status, 404);
+  const directory = await jsonRequest<SessionArtifactOutput[]>(
+    `${origin}/api/sessions/${session.body.id}/artifact-directory`,
+    { headers: authorization },
+  );
+  assert.equal(directory.response.status, 200, JSON.stringify(directory.body));
+  assert.deepEqual(directory.body, []);
+  assert.equal((await fetch(`${origin}/api/sessions/missing/artifact-directory`, { headers: authorization })).status, 404);
 });
 
 test("Artifact deletion endpoint logically deletes without removing history or workspace files", async (context) => {
@@ -11087,6 +12475,98 @@ test("deep checkpoint forwards selected MCP readiness without duplicating main n
 });
 
 
+test("subagent workspace forwards disabled selected custom MCP sources", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `subagent-disabled-mcp-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+  const { origin } = await startTestApi(context, tempRoot);
+  const model = await createTestModel(origin, { name: "Subagent disabled MCP model" });
+  const saved = await jsonRequest<{ id: string; name: string }>(`${origin}/api/mcp/servers`, {
+    method: "POST",
+    headers: { ...authorization, "content-type": "application/json" },
+    body: JSON.stringify({
+      enabled: false,
+      name: "Disabled subagent MCP",
+      transport: "http",
+      url: "http://127.0.0.1:1/mcp",
+    }),
+  });
+  assert.equal(saved.response.status, 201);
+  const project = await jsonRequest<Project>(`${origin}/api/projects`, {
+    method: "POST",
+    headers: { ...authorization, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Subagent disabled MCP project" }),
+  });
+  const session = await jsonRequest<Session>(`${origin}/api/projects/${project.body.id}/sessions`, {
+    method: "POST",
+    headers: { ...authorization, "content-type": "application/json" },
+    body: JSON.stringify({
+      approvalMode: "always_allow",
+      modelId: model.id,
+      settingsOverrides: { enabledConnectorIds: [saved.body.id] },
+      title: "Subagent disabled MCP session",
+    }),
+  });
+  assert.equal(session.response.status, 201);
+  const previousExecutor = process.env.SCIENCE_AGENT_EXECUTOR;
+  const previousAdapter = process.env.SCIENCE_AGENT_ADAPTER_URL;
+  process.env.SCIENCE_AGENT_EXECUTOR = "jiuwenswarm";
+  process.env.SCIENCE_AGENT_ADAPTER_URL = "http://unused.test";
+  context.after(() => {
+    if (previousExecutor === undefined) delete process.env.SCIENCE_AGENT_EXECUTOR;
+    else process.env.SCIENCE_AGENT_EXECUTOR = previousExecutor;
+    if (previousAdapter === undefined) delete process.env.SCIENCE_AGENT_ADAPTER_URL;
+    else process.env.SCIENCE_AGENT_ADAPTER_URL = previousAdapter;
+  });
+  const prototype = Object.getPrototypeOf(
+    createJiuwenSwarmAgentFactory({ adapterUrl: "http://unused.test" })({} as NativeAgentOptions),
+  );
+  const mainOptions: NativeAgentOptions[] = [];
+  const subagentOptions: NativeAgentOptions[] = [];
+  context.mock.method(prototype, "execute", async function(this: { options: NativeAgentOptions }) {
+    const options = this.options;
+    if (options.contextScope === "main") {
+      mainOptions.push(options);
+      const child = await options.runSubagent!({
+        description: "Check the disabled MCP connector",
+        prompt: "Return a short completion note.",
+        subagentType: "general-purpose",
+      });
+      return { finalMessages: [{ role: "assistant", content: `Delegation finished: ${child.status}` }] };
+    }
+    if (options.contextScope === "subagent") {
+      subagentOptions.push(options);
+      return { finalMessages: [{ role: "assistant", content: "SUBAGENT_COMPLETE" }] };
+    }
+    throw new Error(`unexpected agent scope ${String(options.contextScope)}`);
+  });
+  const invalidLocale = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    method: "POST",
+    headers: { ...authorization, "content-type": "application/json" },
+    body: JSON.stringify({ content: "Delegate a small inspection.", uiLocale: "fr" }),
+  });
+  assert.equal(invalidLocale.status, 400);
+  const response = await fetch(`${origin}/api/sessions/${session.body.id}/messages`, {
+    method: "POST",
+    headers: { ...authorization, "content-type": "application/json" },
+    body: JSON.stringify({ content: "Delegate a small inspection.", uiLocale: "zh-CN" }),
+  });
+  assert.equal(response.status, 200);
+  const stream = await response.text();
+  assert.match(stream, /"type":"run\.completed"/);
+  assert.deepEqual(mainOptions[0]?.disabledMcpSources, [
+    { sourceId: saved.body.id, name: "Disabled subagent MCP" },
+  ]);
+  assert.equal(mainOptions[0]?.outputLanguage, "zh-CN");
+  assert.ok(subagentOptions.length > 0, "the parent task call must construct the subagent workspace");
+  for (const options of subagentOptions) {
+    assert.deepEqual(options.disabledMcpSources, [
+      { sourceId: saved.body.id, name: "Disabled subagent MCP" },
+    ]);
+    assert.equal(options.outputLanguage, "zh-CN", "the report-writing subagent receives the run locale");
+  }
+});
+
 test("approval defaults API covers implicit first Sessions and explicit Session overrides", async (context) => {
   const root = resolve(process.cwd(), ".tmp", `approval-defaults-api-${Date.now()}-${process.pid}`);
   await mkdir(root, { recursive: true });
@@ -11729,4 +13209,353 @@ test("Git Skill review rejects changed refs and duplicate names, and restores dr
   assert.equal(restored.commit, updated);
   assert.equal(restored.drafts[0]?.draftId, result.drafts[0]?.draftId);
   assert.equal((await readDrafts()).length, saved.length + 1);
+});
+
+test("Reviewer HTTP routes refuse invalid starts and expose filtered, stale, and queued records", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `reviewer-http-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => removeTestRoot(tempRoot));
+
+  // Seed the same on-disk SessionStore the API will open, so the routes can be
+  // exercised without driving a real run to publish a report.
+  const seed = new SessionStore(tempRoot);
+  await seed.load();
+  const project = await seed.createProject("Reviewer HTTP");
+  const session = await seed.createSession(project.id, "HTTP audit", {}, {}, { allowUnconfiguredModel: true });
+  const first = await seed.createArtifactVersion({
+    content: { hash: "a".repeat(64), size: 1 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  const second = await seed.createArtifactVersion({
+    artifactId: first.artifact.id,
+    baseVersionId: first.version.id,
+    content: { hash: "b".repeat(64), size: 2 }, kind: "markdown", logicalName: "report.md", mediaType: "text/markdown",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "report.md",
+  });
+  const code = await seed.createArtifactVersion({
+    content: { hash: "c".repeat(64), size: 3 }, kind: "other", logicalName: "analysis.py", mediaType: "text/x-python",
+    origin: "llm_declared", sessionId: session.id, sourcePath: "analysis.py",
+  });
+  const review = (version: typeof first.version, id: string): ArtifactReviewRun => ({
+    artifactContentHash: version.content.hash,
+    artifactId: version.artifactId,
+    artifactLogicalName: version.artifactId === code.artifact.id ? "analysis.py" : "report.md",
+    artifactVersionId: version.id,
+    checkpointId: "checkpoint-http",
+    createdAt: "2026-09-09T00:00:00.000Z",
+    decision: "ACCEPT_AND_PROCEED",
+    findings: [],
+    finishedAt: "2026-09-09T00:00:01.000Z",
+    id,
+    reviewerSpecialistVersion: "test",
+    reviewLevel: "quick",
+    sessionId: session.id,
+    status: "completed",
+  });
+  await seed.appendArtifactReview(review(first.version, "review-report-v1"));
+  await seed.appendArtifactReview(review(code.version, "review-code"));
+  const checkpointMessageId = randomUUID();
+  const task: ReviewerAuditTask = {
+    artifactVersionIds: [second.version.id],
+    checkpointMessageId,
+    createdAt: "2026-09-09T00:00:00.000Z",
+    feedbackPolicy: "record",
+    id: randomUUID(),
+    inputFingerprint: "http-task-fingerprint",
+    origin: "manual",
+    reviewLevel: "quick",
+    sessionId: session.id,
+    status: "queued",
+    toolCallId: `manual-review:${checkpointMessageId}`,
+  };
+  await seed.createReviewerAuditTask(task);
+  const feedback: ReviewFeedback = {
+    artifactVersionIds: [second.version.id],
+    createdAt: "2026-09-09T00:00:00.000Z",
+    feedbackFingerprint: "http-feedback-fingerprint",
+    findings: [],
+    id: randomUUID(),
+    policy: "record",
+    reviewIds: [task.id],
+    sessionId: session.id,
+    status: "ready",
+    summary: { critical: 0, inconclusive: 0, warning: 0 },
+    taskId: task.id,
+  };
+  await seed.appendReviewFeedback(feedback);
+  seed.close();
+
+  const { origin } = await startTestApi(context, tempRoot);
+  const jsonHeaders = { ...authorization, "content-type": "application/json" };
+
+  const invalidMessage = await fetch(`${origin}/api/sessions/${session.id}/reviewer-specialist/review`, {
+    body: JSON.stringify({ messageId: "not-a-uuid" }),
+    headers: jsonHeaders,
+    method: "POST",
+  });
+  assert.equal(invalidMessage.status, 400);
+  assert.match((await invalidMessage.json() as ApiError).error, /valid reviewer message id/u);
+
+  const invalidLevel = await fetch(`${origin}/api/sessions/${session.id}/reviewer-specialist/settings`, {
+    body: JSON.stringify({ automaticReviewEnabled: true, level: "smart" }),
+    headers: jsonHeaders,
+    method: "PUT",
+  });
+  assert.equal(invalidLevel.status, 400);
+  assert.match((await invalidLevel.json() as ApiError).error, /quick or deep/u);
+
+  const disabled = await jsonRequest<{ enabled: boolean }>(`${origin}/api/reviewer-specialist/settings`, {
+    body: JSON.stringify({ enabled: false }),
+    headers: jsonHeaders,
+    method: "PUT",
+  });
+  assert.equal(disabled.response.status, 200);
+  const disabledStart = await fetch(`${origin}/api/sessions/${session.id}/reviewer-specialist/review`, {
+    body: JSON.stringify({ messageId: randomUUID() }),
+    headers: jsonHeaders,
+    method: "POST",
+  });
+  assert.equal(disabledStart.status, 409);
+  assert.match((await disabledStart.json() as ApiError).error, /Reviewer Specialist is off/u);
+
+  const reviews = await jsonRequest<ArtifactReviewRun[]>(`${origin}/api/sessions/${session.id}/artifact-reviews`, {
+    headers: authorization,
+  });
+  assert.equal(reviews.response.status, 200);
+  assert.deepEqual(reviews.body.map((item) => item.id), ["review-report-v1"], "a code Artifact review is not a report verdict");
+  assert.equal(reviews.body[0]?.stale, true);
+  assert.equal(reviews.body[0]?.staleSinceVersionId, second.version.id);
+
+  const tasks = await jsonRequest<ReviewerAuditTask[]>(`${origin}/api/sessions/${session.id}/reviewer-audit-tasks`, {
+    headers: authorization,
+  });
+  assert.equal(tasks.response.status, 200);
+  assert.deepEqual(tasks.body.map((item) => item.id), [task.id]);
+
+  const feedbackList = await jsonRequest<ReviewFeedback[]>(`${origin}/api/sessions/${session.id}/review-feedback`, {
+    headers: authorization,
+  });
+  assert.equal(feedbackList.response.status, 200);
+  assert.deepEqual(feedbackList.body.map((item) => item.id), [feedback.id]);
+});
+
+// --- External environment routes (#2252, PR2) ---------------------------
+
+async function cleanUpExternalEnvironmentFixture(
+  root: string,
+  closeApi: () => Promise<void>,
+  closeRunner: () => Promise<void>,
+): Promise<void> {
+  const errors: unknown[] = [];
+  for (const close of [closeApi, closeRunner]) {
+    try {
+      await close();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "External environment fixture shutdown failed");
+  await rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
+}
+
+test("external environment fixture keeps its data until API and Runner shutdown complete", async (context) => {
+  const root = resolve(process.cwd(), ".tmp", `external-cleanup-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  const apiMayClose = Promise.withResolvers<void>();
+  const runnerClosing = Promise.withResolvers<void>();
+  const runnerMayClose = Promise.withResolvers<void>();
+  let startedClosingRunner = false;
+  const cleanup = cleanUpExternalEnvironmentFixture(root, async () => {
+    await apiMayClose.promise;
+    await writeFile(resolve(root, "last-api-write"), "closed");
+  }, async () => {
+    startedClosingRunner = true;
+    runnerClosing.resolve();
+    await runnerMayClose.promise;
+  });
+  context.after(async () => {
+    apiMayClose.resolve();
+    runnerMayClose.resolve();
+    await cleanup;
+  });
+
+  assert.equal(startedClosingRunner, false);
+  await access(root);
+  apiMayClose.resolve();
+  await Promise.race([runnerClosing.promise, cleanup]);
+  assert.equal(await readFile(resolve(root, "last-api-write"), "utf8"), "closed");
+  runnerMayClose.resolve();
+  await cleanup;
+  await assert.rejects(access(root), { code: "ENOENT" });
+});
+
+test("API validates, creates, defaults and deletes external environments without a managed starter", async (context) => {
+  const root = resolve(process.cwd(), ".tmp", `external-api-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  let runner: ReturnType<typeof createHttpServer> | undefined;
+  let server: ReturnType<typeof createApiServer> | undefined;
+  context.after(() => cleanUpExternalEnvironmentFixture(root, async () => {
+    if (server) await closeApiServer(server);
+  }, async () => {
+    const activeRunner = runner;
+    if (!activeRunner?.listening) return;
+    await new Promise<void>((done, fail) => activeRunner.close(error => error ? fail(error) : done()));
+  }));
+
+  const now = new Date().toISOString();
+  const makeExternal = (id: string, revisionId: string, name: string): { environment: Environment; revision: EnvironmentRevision; snapshot: Buffer } => {
+    const snapshot = Buffer.from(`${JSON.stringify({ interpreterPath: `/envs/${name}/bin/python`, pythonVersion: "3.12.4" })}\n`);
+    const hash = createHash("sha256").update(snapshot).digest("hex");
+    const environment: Environment = {
+      createdAt: now,
+      currentRevisionId: revisionId,
+      external: {
+        architecture: "x86_64",
+        inputPath: `/envs/${name}`,
+        installAuthorized: false,
+        interpreterPath: `/envs/${name}/bin/python`,
+        platform: "linux",
+        prefixPath: `/envs/${name}`,
+        provenanceId: `external-${name}`,
+        pythonVersion: "3.12.4",
+        validation: { checkedAt: now, packages: [{ name: "numpy", version: "1.26.0" }], status: "valid" },
+      },
+      id,
+      kind: "external",
+      language: "python",
+      name,
+      status: "ready",
+      updatedAt: now,
+    };
+    const revision: EnvironmentRevision = {
+      channels: [], createdAt: now, environmentId: id, id: revisionId, language: "python",
+      languageVersion: "3.12.4", packages: ["numpy 1.26.0"], packageSpecHash: `external-${name}`,
+      platform: "linux", provisioner: "external", runnerVersion: "test",
+      snapshot: { hash, size: snapshot.length },
+    };
+    return { environment, revision, snapshot };
+  };
+
+  const first = makeExternal("external-1", "external-rev-1", "sci");
+  const environments: Environment[] = [first.environment];
+  const revisions: EnvironmentRevision[] = [first.revision];
+  const snapshots = new Map<string, Buffer>([[first.revision.id, first.snapshot]]);
+  let created = 0;
+
+  runner = createHttpServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://runner.test");
+    const send = (status: number, body: unknown) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(`${JSON.stringify(body)}\n`);
+    };
+    const readBody = async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+    };
+    if (url.pathname === "/health") return send(200, {
+      cgroupDelegated: false, cgroupMode: "none", cgroupRoot: "",
+      executionAuth: "bearer+hmac-sha256", executionUser: "test", executionTimeoutMs: 60_000,
+      maxFileBytes: 0, maxOutputBytes: 1_000_000, maxWorkspaceBytes: 1024, networkPolicy: "none",
+      noNewPrivileges: true, runnerVersion: "test", sandbox: "bubblewrap",
+      scientificEnvs: {
+        available: false, enabled: true, unavailableReason: "Managed starter is not installed",
+        external: { readOnlyEnforced: true, supported: true },
+        languages: [], provisioner: null, startersReady: false,
+      },
+      seccompBaseline: "multiarch-v1-profile-aware", status: "degraded", workerConcurrency: null,
+    });
+    if (url.pathname === "/execution-capability") return send(200, {
+      checkedAt: now, dependencyAvailable: true, instanceId: "test-runner", ready: true,
+      reason: "ready", sandbox: "bubblewrap", sandboxUsable: true,
+    });
+    if (url.pathname === "/environments" && request.method === "GET") return send(200, environments);
+    if (url.pathname === "/environment-revisions" && request.method === "GET") return send(200, revisions);
+    if (url.pathname === "/environments/validate-external" && request.method === "POST") {
+      const input = await readBody();
+      if (typeof input.interpreterPath !== "string") return send(400, { error: "interpreterPath is required" });
+      return send(200, {
+        architecture: "x86_64", checkedAt: now, inputPath: input.interpreterPath,
+        interpreterPath: "/envs/new/bin/python", packages: [{ name: "numpy", version: "1.26.0" }],
+        platform: "linux", prefixPath: "/envs/new", pythonVersion: "3.12.4", status: "valid",
+      });
+    }
+    if (url.pathname === "/environments" && request.method === "POST") {
+      const input = await readBody();
+      created += 1;
+      const next = makeExternal(`external-new-${created}`, `external-rev-new-${created}`, String(input.name ?? "new"));
+      environments.push(next.environment);
+      revisions.push(next.revision);
+      snapshots.set(next.revision.id, next.snapshot);
+      return send(201, next.environment);
+    }
+    const snapshotMatch = url.pathname.match(/^\/environment-revisions\/([^/]+)\/snapshot$/);
+    if (snapshotMatch) {
+      const snapshot = snapshots.get(decodeURIComponent(snapshotMatch[1]!));
+      if (!snapshot) return send(404, { error: "not found" });
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(snapshot);
+      return;
+    }
+    const environmentMatch = url.pathname.match(/^\/environments\/([^/]+)$/);
+    if (environmentMatch && request.method === "DELETE") {
+      const id = decodeURIComponent(environmentMatch[1]!);
+      const index = environments.findIndex((environment) => environment.id === id);
+      if (index >= 0) environments.splice(index, 1);
+      return send(200, { deleted: id });
+    }
+    return send(404, { error: "not found" });
+  });
+  await new Promise<void>((done, fail) => runner!.once("error", fail).listen(0, "127.0.0.1", done));
+  const runnerUrl = `http://127.0.0.1:${(runner.address() as AddressInfo).port}`;
+
+  server = createApiServer(testConfig(root, runnerUrl));
+  await new Promise<void>((done, fail) => server!.once("error", fail).listen(0, "127.0.0.1", done));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const listed = await fetch(`${origin}/api/environments`, { headers: authorization });
+  const listedText = await listed.text();
+  assert.equal(listed.status, 200, listedText);
+  assert.deepEqual((JSON.parse(listedText) as Environment[]).map((environment) => environment.id), ["external-1"]);
+
+  const validation = await fetch(`${origin}/api/environments/validate-external`, {
+    body: JSON.stringify({ interpreterPath: "/envs/new/bin/python" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  assert.equal(validation.status, 200);
+  assert.equal((await validation.json() as { status: string }).status, "valid");
+
+  const createdResponse = await fetch(`${origin}/api/environments`, {
+    body: JSON.stringify({ interpreterPath: "/envs/new/bin/python", kind: "external", language: "python", name: "new" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "POST",
+  });
+  const createdText = await createdResponse.text();
+  assert.equal(createdResponse.status, 201, createdText);
+  const createdEnvironment = JSON.parse(createdText) as Environment;
+  assert.equal(createdEnvironment.kind, "external");
+
+  const unknownDefault = await fetch(`${origin}/api/environments/default`, {
+    body: JSON.stringify({ environmentId: "not-an-environment" }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "PUT",
+  });
+  assert.equal(unknownDefault.status, 400);
+
+  const setDefault = await fetch(`${origin}/api/environments/default`, {
+    body: JSON.stringify({ environmentId: createdEnvironment.id }),
+    headers: { ...authorization, "content-type": "application/json" },
+    method: "PUT",
+  });
+  assert.equal(setDefault.status, 200);
+  assert.equal((await (await fetch(`${origin}/api/environments/default`, { headers: authorization })).json() as { environmentId: string }).environmentId, createdEnvironment.id);
+
+  const deleted = await fetch(`${origin}/api/environments/${encodeURIComponent(createdEnvironment.id)}`, {
+    headers: authorization,
+    method: "DELETE",
+  });
+  assert.equal(deleted.status, 200);
+  assert.equal((await (await fetch(`${origin}/api/environments/default`, { headers: authorization })).json() as { environmentId: string | null }).environmentId, null);
 });

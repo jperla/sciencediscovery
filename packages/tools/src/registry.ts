@@ -17,6 +17,7 @@ import {
   autoPromoteFromRouting,
   blockedDeferredToolResult,
   buildDeferredToolState,
+  DeferredToolCatalog,
   deferredToolsPromptSection,
   hiddenDeferredNames,
   routingHintsPromptSection,
@@ -25,7 +26,7 @@ import {
   TOOL_SEARCH_SPEC,
   type DeferredToolState,
 } from "./deferred-tools.js";
-import { ToolLoopGuard } from "./loop-guard.js";
+import { ToolLoopGuard, ValidationConvergenceGuard, validationFailure } from "./loop-guard.js";
 import { isRemoteContentTool, neutralizeUntrustedTags } from "./sanitize.js";
 import { retiredToolGuidance } from "./retired-tools.js";
 import { isFatalToolError, type McpError } from "@sciencediscovery/schema";
@@ -376,7 +377,7 @@ export function sanitizeToolDetails(details: unknown): unknown {
 export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispatcher<TMessage> {
   private readonly tools: ReadonlyMap<string, AgentTool>;
   private readonly orderedTools: readonly AgentTool[];
-  private readonly deferredState: DeferredToolState | undefined;
+  private deferredState: DeferredToolState | undefined;
   private readonly loopGuard: ToolLoopGuard;
   private nextExecutionSequence = 0;
   private readonly failureStreaks = new Map<string, number>();
@@ -395,20 +396,52 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
     this.loopGuard = options.loopGuard ?? new ToolLoopGuard();
   }
 
+  /** Deterministic validation failures that have repeated in this run (#2468 A9-01). */
+  private readonly validationConvergence = new ValidationConvergenceGuard();
+
+  private readonly externalDiscovery = new Map<string, ToolSpec>();
+  private executorVisibleNames: ReadonlySet<string> = new Set();
+
+  /** Trusted gateway snapshot of executor-owned tools actually exposed this turn. No handlers or permissions are added. */
+  setExecutorVisibleToolNames(names: ReadonlySet<string>): void {
+    this.executorVisibleNames = new Set([...names].filter(name => !this.tools.has(name)));
+  }
+
+  /** Discover executor-owned tools without registering handlers or granting execution permission. */
+  discoverExternalTools(specs: readonly ToolSpec[]): void {
+    for (const spec of specs) {
+      if (!this.tools.has(spec.name)) this.externalDiscovery.set(spec.name, spec);
+    }
+    const tools = [...this.orderedTools.filter((tool) => tool.deferred), ...this.externalDiscovery.values()];
+    if (tools.length) this.deferredState = {
+      catalog: new DeferredToolCatalog(tools), promoted: this.deferredState?.promoted ?? new Set(),
+    };
+  }
+
   promoteForRequest(text: string): string[] {
     return autoPromoteFromRouting(this.availableDeferredState(), this.availableTools(), text);
+  }
+
+  /** Expose known, currently allowed tools after a trusted runtime dependency appears. */
+  promoteTools(names: readonly string[]): void {
+    const state = this.availableDeferredState();
+    for (const name of names) if (state?.catalog.names.has(name)) state.promoted.add(name);
   }
 
   deferredNames(): ReadonlySet<string> {
     return this.availableDeferredState()?.catalog.names ?? new Set();
   }
 
-  promptSections(): string[] {
+  promptSections(discovery: "registry" | "executor" = "registry", executorDeferredNames?: ReadonlySet<string>): string[] {
     const tools = this.availableTools();
+    if (discovery === "executor") {
+      const deferred = executorDeferredNames ?? hiddenDeferredNames(this.availableDeferredState());
+      return [routingHintsPromptSection(tools, deferred)].filter(Boolean);
+    }
     const deferredState = this.availableDeferredState();
     return [
       deferredToolsPromptSection(deferredState),
-      routingHintsPromptSection(tools, deferredState?.catalog.names ?? new Set()),
+      routingHintsPromptSection(tools, hiddenDeferredNames(deferredState)),
     ].filter(Boolean);
   }
 
@@ -422,8 +455,32 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
     const specs = this.availableTools()
       .filter((tool) => !hidden.has(tool.name))
       .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters as unknown }));
+    for (const spec of this.externalDiscovery.values()) {
+      if (deferredState?.promoted.has(spec.name)) specs.push(spec);
+    }
     if (deferredState) specs.push({ ...TOOL_SEARCH_SPEC });
     return specs;
+  }
+
+  /**
+   * Host-tool specs for a trusted executor (Hyperbot). Every available tool is
+   * submitted; the registry's deferred state decides which ones carry
+   * discover:true, so the same policy drives both executors.
+   */
+  catalogSpecs(): Array<ToolSpec & { discover?: true; concurrencySafe?: true }> {
+    const hidden = hiddenDeferredNames(this.availableDeferredState());
+    return this.availableTools().map((tool) => {
+      const { name, description, parameters } = tool;
+      let concurrencySafe = false;
+      if (tool.isConcurrencySafe) {
+        try { concurrencySafe = tool.isConcurrencySafe({} as never) === true; } catch { concurrencySafe = false; }
+      }
+      return {
+        name, description, parameters,
+        ...(hidden.has(name) ? { discover: true as const } : {}),
+        ...(concurrencySafe ? { concurrencySafe: true as const } : {}),
+      };
+    });
   }
 
   executionMode(call: RuntimeToolCall): ToolExecutionMode {
@@ -488,12 +545,22 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
     let outputRecord: ToolOutputRecord | undefined;
     const availableDeferred = this.availableDeferredState();
     if (call.argsParseError) {
-      details = { ok: false, error: { attempts: 1, code: "INVALID_TOOL_ARGUMENTS", retryable: true,
+      // A call whose JSON never parsed never reached a tool: say where it
+      // stopped so the model cannot read it as an execution failure (#2468 A8).
+      details = { ok: false, error: { attempts: 1, code: "INVALID_TOOL_ARGUMENTS",
+        phase: "validation", dispatched: false, retryable: true,
         message: `Invalid tool arguments: ${call.argsParseError}`.slice(0, 1_000) } };
       content = JSON.stringify(details);
       isError = true;
-    } else if (call.name === TOOL_SEARCH_NAME && availableDeferred) {
-      const result = runToolSearchDetailed(availableDeferred, typeof call.args.query === "string" ? call.args.query : "");
+    } else if (call.name === TOOL_SEARCH_NAME) {
+      // tool_search is synthetic (not in this.tools). Host bridges may expose it
+      // even when the current run has no deferred catalog — e.g. after prompt-named
+      // tools were made eager so a minimal registry has nothing left to hide.
+      // An empty catalog is still a successful search, not Unknown tool.
+      const deferred = availableDeferred ?? { catalog: new DeferredToolCatalog([]), promoted: new Set<string>() };
+      const localVisibleSpecs = this.visibleSpecs();
+      const visibleNames = new Set([...localVisibleSpecs.map(tool => tool.name), ...this.executorVisibleNames]);
+      const result = runToolSearchDetailed(deferred, typeof call.args.query === "string" ? call.args.query : "", visibleNames, localVisibleSpecs);
       content = result.content;
       details = result.details;
       isError = false;
@@ -517,6 +584,46 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
       isError = true;
     } else {
       ({ content, details, isError, selfBounded, retainedContent } = await this.executeRegistered(call, signal));
+    }
+    // #2468 A9-01: the argument hash cannot see that a changed script name
+    // still violates the same wait bound. Two equivalent validation failures
+    // are answered normally (the second says one more will be blocked); the
+    // third equivalent attempt is refused without pretending it ran. Only
+    // deterministic validation failures are counted, so a 503/EOF observation
+    // failure or a legitimate retry of one execution is never blocked.
+    if (isError) {
+      const failure = validationFailure(call.name, details);
+      if (failure) {
+        const attempt = this.validationConvergence.observe(failure);
+        const bound = [failure.field, failure.constraint].filter(Boolean).join(" ");
+        if (attempt >= 3) {
+          const blocked = { ok: false, error: {
+            attempts: attempt, code: "VALIDATION_RETRY_BLOCKED", phase: "validation",
+            dispatched: false, retryable: false,
+            ...(failure.field ? { field: failure.field } : {}),
+            ...(failure.constraint ? { constraint: failure.constraint } : {}),
+            message: `${call.name} has been rejected ${attempt} times for the same argument contract`
+              + `${bound ? ` (${bound})` : ""}. Nothing was dispatched by any of them. `
+              + "Correct that value within the stated constraint, or stop retrying and report the limit; "
+              + "repeating the same invalid call will not run.",
+          } };
+          content = JSON.stringify(blocked);
+          details = blocked;
+          selfBounded = true;
+        } else if (attempt === 2) {
+          const warning = { warning: { code: "VALIDATION_RETRY_WARNING", attempts: attempt, retryable: true,
+            ...(failure.field ? { field: failure.field } : {}),
+            ...(failure.constraint ? { constraint: failure.constraint } : {}),
+            message: `This is the second identical validation failure${bound ? ` for ${bound}` : ""}. `
+              + "One more equivalent attempt will be refused without dispatch; correct the value now." } };
+          content = `${content}\n${JSON.stringify(warning)}`;
+          const base = details as { ok?: boolean; error?: Record<string, unknown> } | undefined;
+          // Keep the rejection's own code: this attempt was still an invalid
+          // call, and the warning is what the next one will cost.
+          details = { ...(base ?? { ok: false }),
+            ...(base?.error ? { error: { ...base.error, warning: { ...warning.warning } } } : warning) };
+        }
+      }
     }
     if (this.options.errorGuidance && !this.errorGuidanceShown && !signal.aborted
       && call.name !== "configuration" && this.tools.has(call.name)) {
@@ -545,6 +652,11 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
       const guarded = await this.options.outputGuard.applyDetailed(call.name, content, selfBounded, retainedContent);
       content = guarded.content;
       outputRecord = guarded.record;
+      // The shared policy keeps read_tool_output eager, so this promotion only
+      // acts when a caller hid the reader itself -- an explicit `deferred` flag
+      // or an executor catalog that recomputes what it offers. Promoting a name
+      // the catalog never hid is a no-op, so one call covers both.
+      if (outputRecord) this.promoteTools(["read_tool_output"]);
     } else if (retainedContent !== undefined) {
       content = retainedOutputNotice(content);
     }
@@ -582,11 +694,9 @@ export class ToolRegistry<TMessage extends RuntimeMessage> implements ToolDispat
   private availableDeferredState(): DeferredToolState | undefined {
     if (!this.deferredState) return undefined;
     const available = this.availableTools().filter((tool) => this.deferredState!.catalog.names.has(tool.name));
-    if (!available.length) return undefined;
-    const state = buildDeferredToolState(available);
-    if (!state) return undefined;
-    state.promoted = this.deferredState.promoted;
-    return state;
+    const specs = [...available, ...this.externalDiscovery.values()];
+    if (!specs.length) return undefined;
+    return { catalog: new DeferredToolCatalog(specs), promoted: this.deferredState.promoted };
   }
 
   private async executeRegistered(

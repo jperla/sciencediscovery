@@ -1,7 +1,7 @@
 # Plugin mechanism
 
 ScienceDiscovery organizes `packages/` by capability ownership. Components enter the API
-and Web hosts through plugin entry points. A plugin is a **trusted extension installed at
+and Desktop hosts through plugin entry points. A plugin is a **trusted extension installed at
 build time**, not another implementation of a capability alongside its domain package.
 `services/` starts and composes processes. The current work preserves AgentLoop, tool
 names, permissions, Project configuration, and storage semantics.
@@ -11,7 +11,7 @@ This page describes the current implementation. Requirements are tracked in
 runtime behavior, see [Agent backend](agent-backend.md),
 [Subagent orchestration](subagent-orchestration.md), and [CAS](cas.md).
 
-The diagram below shows the **native executor's** in-process AgentLoop and ContextAssembler. In the default JiuwenSwarm backend, the API still composes product plugins and ToolRegistry, but the model loop and context run in JiuwenSwarm through the adapter. See [Agent backends](../reference/agent-backends.md).
+The diagram below shows the **native executor's** in-process AgentLoop and ContextAssembler. In the JiuwenSwarm and Hyperbot backends, the API still composes product plugins and ToolRegistry, but the model loop and context run in the executor (through the adapter for JiuwenSwarm). See [Agent backends](../reference/agent-backends.md).
 
 ## 1. How the platform and plugins work together
 
@@ -44,7 +44,7 @@ Web plugin entry points → settings, Project panels, Artifact views
 | API host | NativeAgent composition, domain Ports, configuration freezing, state checkpoints, and Recorder wiring | `services/api/src/native-agent/`, `services/api/src/plugins/` |
 | SDK | manifest, lifecycle, service contracts, configuration validation, Bridge, and runtime-contribution types | `packages/plugin-sdk/src/` |
 | Installation catalog | States which trusted packages ship with the product; never executes user-supplied entry strings | `services/api/src/plugins/catalog.ts` |
-| Web host | Registers settings, Project views, and preview entries; provides UI capabilities and an authenticated Bridge | `apps/web/src/plugins/` |
+| Desktop host | Registers settings, Project views, and preview entries; provides UI capabilities and an authenticated Bridge | `apps/desktop/src/plugins/` |
 | Capability component | Keeps domain implementation, contributions, manifest, configuration, and views in one package; uses Ports for external capabilities | public `./plugin`, `./manifest`, and `./web` entries in `packages/*` |
 
 Runtime contributions use `RuntimeContribution`: `tools`, `contextFactories`,
@@ -56,9 +56,9 @@ approvals.
 ### Directory ownership and one-way dependencies
 
 `packages/` answers “who owns this capability?” It does not imply a package must be a
-public library. `services/` answers which process starts and deploys. `apps/web` is the
+public library. `services/` answers which process starts and deploys. `apps/desktop` is the
 browser shell. The repository does not maintain a second top-level `plugins/` capability
-tree. `services/api/src/plugins` and `apps/web/src/plugins` compose hosts; they are not
+tree. `services/api/src/plugins` and `apps/desktop/src/plugins` compose hosts; they are not
 copies of domain implementations.
 
 Code dependencies are `services/apps → capability components → shared contracts/base
@@ -133,13 +133,7 @@ ID and field. Omission inherits; `enabled:false` explicitly disables. A plugin c
 startup. Project settings filter sources for the next Run rather than dynamically removing
 process-level adapters.
 
-**UI and composition are separate:** the optional-extension section only exposes a JSON
-preview switch. It does not expose a separate global switch for UniProt or another built-in
-MCP type. Skills, MCP, Plan, and default multi-Agent scheduling also have no global switch.
-Users still choose individual Skills, MCP services, and connectors at their own entries.
-The backend configuration API still supports Project/Session enablement, inheritance, and
-next-Run freezing for every plugin. Existing configuration remains unchanged: no data is
-migrated and nothing is enabled automatically.
+**UI and composition are separate:** the current Desktop client exposes no optional-extension section or plugin JSON preview; extension and plugin configuration is backend/API-only. It does not expose a separate global switch for UniProt or another built-in MCP type. Skills, MCP, Plan, and default multi-Agent scheduling also have no global switch. Users still choose individual Skills, MCP services, and connectors at their own pages. The backend configuration API still supports Project/Session enablement, inheritance, and next-Run freezing for every plugin. Existing configuration remains unchanged: no data is migrated and nothing is enabled automatically.
 
 When a run begins, it freezes the configuration, Skill assets, and other composition. Main
 Agents, Subagents, and reviewers choose the same composition and install contributions in
@@ -313,7 +307,7 @@ rewrites, model training, and complete automatic evolution are outside this impl
    `stateReads` and projects only from StateView.
 4. **Wire installation points.** The API registers the manifest in `catalog.ts` and
    injects Ports in `runtime.ts`; platform capabilities can follow UniProt installation.
-   Web separately registers in `settings.tsx`, `project-views.tsx`, and
+   Desktop separately registers in `settings.tsx`, `project-views.tsx`, and
    `artifact-viewers.tsx`. A new contribution type extends the host contract too; a string
    in the manifest is not enough.
 5. **Wire builds and release.** The workspace includes `packages/*`. Add `./plugin`,

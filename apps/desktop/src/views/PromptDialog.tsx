@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { commitsOnEnter } from "../app/ime-enter.js";
 import { TEXT } from "../text.js";
+import { useDialogFocusTrap } from "./use-dialog-focus-trap.js";
 import { useTopmostEscape } from "./use-dialog-escape.js";
+import { useRestoreFocus } from "./use-restore-focus.js";
 
 interface Props {
   accept: string;
@@ -25,6 +27,8 @@ interface Props {
   onCancel: () => void;
   onSubmit: (value: string) => void;
   placeholder?: string;
+  /** Where the focus goes when what opened this is gone. */
+  restoreFocus?: () => HTMLElement | null | undefined;
   title: string;
   /** A reason the value cannot be submitted, returned for a value the dialog
    *  should refuse. The dialog stays open and prints it under the field; the
@@ -54,6 +58,7 @@ export function PromptDialog({
   onCancel,
   onSubmit,
   placeholder,
+  restoreFocus,
   title,
   validate,
   value = "",
@@ -64,6 +69,10 @@ export function PromptDialog({
   // Escape cancels, and only the topmost dialog answers it: a field opened
   // over a settings page leaves that page open behind it.
   useTopmostEscape(onCancel);
+  useRestoreFocus(restoreFocus);
+  // Tab stays inside the dialog while it is open (#1745).
+  const panel = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(panel);
 
   const submit = () => {
     const trimmed = text.trim();
@@ -80,9 +89,12 @@ export function PromptDialog({
     <div className="modal-backdrop" onPointerDown={onCancel}>
       <div
         aria-labelledby="prompt-title"
+        aria-modal="true"
         className="modal-panel modal-panel-narrow"
         onPointerDown={(event) => event.stopPropagation()}
+        ref={panel}
         role="dialog"
+        tabIndex={-1}
       >
         <header className="modal-header">
           <h2 id="prompt-title">{title}</h2>

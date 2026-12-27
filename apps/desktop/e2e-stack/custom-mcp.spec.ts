@@ -111,8 +111,7 @@ test("imports, edits, calls and deletes a custom MCP server in desktop settings"
     const form = page.getByRole("dialog", { name: "新增 MCP 服务器", exact: true });
     const card = settings.locator(".settings-card").filter({ hasText: name });
     await journey.step("Open the Add MCP server dialog", "The form defaults to Streamable HTTP, a disabled server, and a 60-second tool timeout.", async () => {
-      await page.getByRole("button", { name: "设置", exact: true }).click();
-      await settings.getByRole("button", { name: "MCP 服务器", exact: true }).click();
+      await page.getByRole("navigation", { name: "ScienceDiscovery", exact: true }).getByRole("button", { name: "MCP", exact: true }).click();
       await settings.getByRole("button", { name: "新增 MCP 服务器", exact: true }).click();
       await settings.getByRole("menuitem", { name: "手动填写", exact: true }).click();
       await expect(form.getByRole("switch", { name: "启用服务" })).not.toBeChecked();
@@ -178,8 +177,7 @@ test("imports, edits, calls and deletes a custom MCP server in desktop settings"
       await expect(editor).toBeHidden();
       await expect(card).toContainText("Edited local Echo server");
       await page.reload();
-      await page.getByRole("button", { name: "设置", exact: true }).click();
-      await settings.getByRole("button", { name: "MCP 服务器", exact: true }).click();
+      await page.getByRole("navigation", { name: "ScienceDiscovery", exact: true }).getByRole("button", { name: "MCP", exact: true }).click();
       await expect(card).toContainText("Edited local Echo server");
       const saved = (await getServers()).find((server) => server.id === serverId);
       expect(saved).toMatchObject({ description: "Edited local Echo server", enabled: true });
@@ -201,7 +199,7 @@ test("imports, edits, calls and deletes a custom MCP server in desktop settings"
       await api(page, `/api/sessions/${triedSession.id}`, { method: "PATCH", data: { approvalMode: "always_allow" } });
       triedSession = await api<RealSession>(page, `/api/sessions/${triedSession.id}`, { method: "PATCH", data: { title: `${name} Try` } });
       const tried = { ...active, session: triedSession, project: { ...active.project, id: triedSession.projectId } };
-      await openSession(page, tried);
+      await openSession(page, tried, { inbox: true });
       const run = await sendMessage(page, triedSession.id, `请使用 ${name} 的 echo 工具，把 ${marker} 转为大写并返回结果。`);
       const terminal = await waitForRun(page, triedSession.id, run.id, 60_000);
       expect(terminal.status).toBe("completed");
@@ -215,13 +213,12 @@ test("imports, edits, calls and deletes a custom MCP server in desktop settings"
       expect(stub.calls.flatMap((call) => call.toolResults ?? []).join("\n")).toContain(expected);
       const answer = page.locator(".message.assistant").filter({ hasText: expected });
       await expect(answer).toBeVisible();
-      await openSession(page, tried);
+      await openSession(page, tried, { inbox: true });
       await expect(answer).toBeVisible();
       journey.note(`Server: ${serverId}; run: ${run.id}; invocation: ${invocation?.id}; Echo result: ${expected}.`);
     });
     await journey.step("Cancel deletion, then delete and reload", "Cancelling keeps the server; confirming removes it from the saved list and its default-source references.", async () => {
-      await page.getByRole("button", { name: "设置", exact: true }).click();
-      await settings.getByRole("button", { name: "MCP 服务器", exact: true }).click();
+      await page.getByRole("navigation", { name: "ScienceDiscovery", exact: true }).getByRole("button", { name: "MCP", exact: true }).click();
       await card.getByRole("button", { name: `${name}的更多操作`, exact: true }).click();
       await card.getByRole("menuitem", { name: "删除", exact: true }).click();
       const confirmation = page.getByRole("dialog", { name: `删除服务器「${name}」？`, exact: true });
@@ -236,8 +233,7 @@ test("imports, edits, calls and deletes a custom MCP server in desktop settings"
       const defaults = await api<{ effective: { enabledConnectorIds: string[] } }>(page, "/api/settings");
       expect(defaults.effective.enabledConnectorIds).not.toContain(serverId);
       await page.reload();
-      await page.getByRole("button", { name: "设置", exact: true }).click();
-      await settings.getByRole("button", { name: "MCP 服务器", exact: true }).click();
+      await page.getByRole("navigation", { name: "ScienceDiscovery", exact: true }).getByRole("button", { name: "MCP", exact: true }).click();
       await expect(card).toHaveCount(0);
     });
   } finally {

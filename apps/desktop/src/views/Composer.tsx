@@ -12,35 +12,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import type { ApiClient } from "../api/client.js";
 import { listSkills, listSpecialists } from "../api/settings.js";
 import type {
   ApprovalMode,
+  ComposerReference,
   ModelProfile,
   ModelProvider,
   Project,
   ReviewerSpecialistLevel,
+  SessionEnvironmentSelection,
   SkillDescriptor,
   Specialist,
 } from "../api/types.js";
+import { getSessionSettings, listExternalEnvironments, updateSessionEnvironment } from "../api/sessions.js";
 import { REVIEWER_LEVELS } from "../api/reviewer.js";
-import { clipboardImageFiles, type Attachment } from "../app/attachments.js";
+import { clipboardImageFiles, formatFileSize, type Attachment } from "../app/attachments.js";
+import {
+  localContextBridge,
+  localContextPlatform,
+  toLocalPathReference,
+  type LocalContextEntry,
+} from "../app/local-context.js";
+import type { ComposerDraft } from "../app/draft-store.js";
+import { appendToDraft, dropWhenAttached } from "../app/ink-strokes.js";
 import { commitsOnEnter } from "../app/ime-enter.js";
 import type { LandingCategory, LandingSeed } from "../app/landing.js";
 import { skillChoices, skillDraft, skillMark, slashQuery } from "../app/slash.js";
 import { useLoaded } from "../app/use-loaded.js";
-import { isIdeaTreeCommand } from "../idea/command.js";
+import { isCreditsModel } from "../auth/credits-model.js";
+import { ideaTaskMissing, isIdeaTreeCommand } from "../idea/command.js";
+import type { EffectiveThinking } from "../app/model-thinking.js";
 import { TEXT } from "../text.js";
-import type { EvolveDirectionInput } from "@sciencediscovery/schema";
+import type { EvolveDirectionInput, InkStroke } from "@sciencediscovery/schema";
 import { AttachmentTray } from "./AttachmentTray.js";
+import { SketchPad } from "./SketchPad.js";
 import { EvolveGlyph, EvolveTreeGlyph } from "./evolve/glyphs.js";
+import { IdeaTreeGlyph } from "./idea/glyphs.js";
 import { filterExperts } from "./expert-catalog.js";
 import { modelBrand } from "./model-brand.js";
-import { modelLabel, providerName } from "./provider-name.js";
+import { modelDisplayName, modelLabel, modelNameParts, modelProviderOf } from "./provider-name.js";
 import { ProjectPicker } from "./ProjectPicker.js";
+import { SessionEnvironmentRow } from "./SessionEnvironmentRow.js";
+import { useFlyoutPlacement } from "./use-flyout-placement.js";
 import { Switch } from "./settings/rows.js";
+
+const stopIcon = new URL("../assets/icons/send-inactive.svg", import.meta.url).href;
 
 /** The category chip the welcome page puts in front of the input. */
 export interface ComposerTag {
@@ -125,13 +145,23 @@ interface Props {
   /** Why uploading is not on offer, or `undefined` when it is. A reason rather
    *  than a flag because the button's tooltip has to say what is missing. */
   attachBlocked?: string;
+  /** #2139: the effective thinking value of the open Session, for the model
+   *  menu. Absent where nothing has been resolved yet. */
+  thinking?: EffectiveThinking;
   /** Reads the expert catalog for 专家's flyout. Absent in a static render,
    *  where the flyout is never opened and there is nothing to fetch. */
   client?: ApiClient;
+  /** The open Session, for settings rows that read the session record, and
+   *  the conversation the sketchpad reads into: without one (the welcome page)
+   *  the pen button is not offered. */
+  sessionId?: string;
   /** The per-file ceiling to state in that tooltip, already formatted. */
   attachLimit?: string;
   /** The files this turn already holds, shown above the input. */
   attachments: readonly Attachment[];
+  /** Local read-only path references held for this turn (not copied into the
+   *  workspace). Absent in static renders, where no selection can be made. */
+  contextReferences?: readonly ComposerReference[];
   /** Why chat is gated, or `undefined` when it is not — the shell reports the
    *  JiuwenSwarm cluster is still starting. A reason rather than a flag so
    *  the placeholder can say what is being waited on. */
@@ -145,7 +175,7 @@ interface Props {
   models: ModelProfile[];
   onApprovalMode: (mode: ApprovalMode) => void;
   /** 新建项目 from the landing strip: a Project needs nothing but a name. */
-  onCreateProject: (name: string) => void;
+  onCreateProject: (name: string, externalRoot?: string) => void;
   /** Starts a new experiment. It is a row in 会话设置 rather than a control of
    *  its own: the header no longer carries a second entry point. Existing
    *  searches keep their cards in the transcript. The composer's draft rides
@@ -168,6 +198,12 @@ interface Props {
   onSelectSpecialist?: (specialistId?: string) => void;
   /** Empty the attachment tray. */
   onClearAttachments: () => void;
+  /** Add local read-only path references selected from the File/Folder menu. */
+  onAddContextReferences?: (references: ComposerReference[]) => void;
+  /** Remove one local read-only reference (by its path id). */
+  onRemoveContextReference?: (id: string) => void;
+  /** Reveal one local read-only reference in the system file manager. */
+  onRevealContextReference?: (reference: ComposerReference) => void;
   /** Take one attachment out of the tray. */
   onRemoveAttachment: (id: string) => void;
   /** Upload a failed attachment again. */
@@ -179,9 +215,11 @@ interface Props {
    *  while a send prepares an account session; `false` means the send was
    *  dropped and the draft stays. */
   onSend: (content: string, command?: string, direction?: EvolveDirectionInput) => boolean | void | Promise<boolean | void>;
-  /** Reports whether the input holds text, so a draft restored from another
-   *  surface never replaces what the reader typed here. */
-  onDraftChange?: (hasText: boolean) => void;
+  /** Reports the whole draft, not only whether the field has text: the shell
+   *  keeps it under this surface's key, so leaving the page and coming back
+   *  restores the sentence (and the command token) the reader was holding.
+   *  `hasText` is still derived by the shell from `text`. */
+  onDraftChange?: (draft: ComposerDraft) => void;
   /** A seed the composer refused (an `onlyIfEmpty` seed that found the field
    *  holding text) never landed — the shell that sent it owns the sentence it
    *  carried, so it is told, and the restore path (not a silent drop) is the
@@ -190,7 +228,8 @@ interface Props {
    *  restore only the ones that are its to restore (F41). */
   onSeedRefused?: (seed: { command?: string; origin?: "queue-recall"; text: string }) => void;
   onStop: () => void;
-  onUpload: (files: File[]) => void;
+  /** May answer whether the files landed; the sketchpad's drawing is kept until its image has. */
+  onUpload: (files: File[]) => void | Promise<boolean | void>;
   /** Shown in the landing strip, beside the folder. Absent when the next
    *  conversation goes into no Project: the strip then shows the picker's
    *  invitation in place of a name. */
@@ -206,6 +245,12 @@ interface Props {
   /** A design command a setup dialog placed here, drawn as a token before the
    *  input. Distinct from `seed`: the token is sent with the draft. */
   seededCommand?: SeededCommand;
+  /** What this page was holding when it was last left. Read only when the
+   *  composer mounts: the surface is keyed the same way, so a switch from one
+   *  Session (or draft page) to another mounts a composer that starts from the
+   *  sentence saved there. Later edits are reported through `onDraftChange`,
+   *  not fed back into this prop. */
+  initialDraft?: ComposerDraft;
   /** The surface this composer draws, named the way the shell names the page it
    *  is on. A seed whose `owner` is another surface belongs to the composer
    *  that surface draws, not to this one (#1434). Required rather than derived
@@ -220,7 +265,7 @@ interface Props {
    *  composer — 设置 was just closed. See the palette's read below. */
   skillsEpoch?: number;
   /** Bumped by the shell when the expert catalog may have changed under this
-   *  composer — 设置 → 专家 was just closed. Without it a role disabled there
+   *  composer — the rail's 专家 was just closed. Without it a role disabled there
    *  would still be drawn as enabled, and a renamed one with its old name. */
   specialistsEpoch?: number;
   unavailableModel?: boolean;
@@ -234,12 +279,48 @@ interface Props {
   uploading: boolean;
 }
 
-type Menu = "model" | "permission" | "settings";
+type Menu = "context" | "model" | "permission" | "settings";
+
+/** The pen beside the plus: write or sketch, and have it read. */
+function PenGlyph() {
+  return (
+    <svg aria-hidden="true" fill="none" height="17" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="17">
+      <path d="M4 20l1.2-4.6L15.6 5a2.1 2.1 0 0 1 3 3L8.2 18.4z" />
+      <path d="M13.8 6.8l3 3" />
+    </svg>
+  );
+}
 
 function PlusGlyph() {
   return (
     <svg aria-hidden="true" fill="none" height="17" stroke="currentColor" strokeLinecap="round" strokeWidth="1.8" viewBox="0 0 24 24" width="17">
       <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+/** The paperclip/folder mark for 添加上下文, beside the upload plus. */
+function ContextGlyph() {
+  return (
+    <svg aria-hidden="true" fill="none" height="17" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="17">
+      <path d="M4.5 7.5a2 2 0 0 1 2-2h3l1.6 2h6.4a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2z" />
+      <path d="M12 10.8v4.7M9.65 13.15h4.7" />
+    </svg>
+  );
+}
+
+function FolderMarkGlyph({ directory = false }: { directory?: boolean }) {
+  if (directory) {
+    return (
+      <svg aria-hidden="true" fill="none" height="15" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="15">
+        <path d="M3.5 7.5a2 2 0 0 1 2-2h3.2l1.7 2h8.1a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+      </svg>
+    );
+  }
+  return (
+    <svg aria-hidden="true" fill="none" height="15" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="15">
+      <path d="M6.5 3.8h7.2L18 8.1v12.1H6.5z" />
+      <path d="M13.6 3.9v4.3h4.3M9.3 12h6M9.3 15.4h4.2" />
     </svg>
   );
 }
@@ -361,13 +442,19 @@ function NoneGlyph() {
  * horizontal overflow: opening 专家 scrolled the shell sideways and dragged the
  * whole composer with it, so the flyout was measured against a position the
  * page no longer had. Nothing outside the list may move.
+ *
+ * The menu lists mark their current row with `aria-current`; the `/` palette
+ * marks one with `aria-selected`, a listbox option's own state, so its row is
+ * handed in instead of found by that attribute.
  */
-function scrollRowIntoList(list: HTMLDivElement | null) {
+function scrollRowIntoList(list: HTMLDivElement | null, row?: HTMLElement | null) {
   if (list === null) return;
-  const row = list.querySelector<HTMLElement>('[aria-current="true"]');
-  if (row === null) return;
+  const current = row === undefined
+    ? list.querySelector<HTMLElement>('[aria-current="true"]')
+    : row;
+  if (current === null) return;
   const listRect = list.getBoundingClientRect();
-  const rowRect = row.getBoundingClientRect();
+  const rowRect = current.getBoundingClientRect();
   if (rowRect.top < listRect.top) list.scrollTop += rowRect.top - listRect.top;
   else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom;
 }
@@ -385,37 +472,6 @@ function scrollRowIntoList(list: HTMLDivElement | null) {
  * `style` stays `undefined` while the stylesheet's own `left: calc(100% + 4px)`
  * fits, so the ordinary window carries no inline geometry at all.
  */
-function useFlyoutPlacement() {
-  const [node, setNode] = useState<HTMLDivElement | null>(null);
-  const [left, setLeft] = useState<number>();
-
-  useLayoutEffect(() => {
-    if (node === null) return;
-    const place = () => {
-      const host = node.offsetParent as HTMLElement | null;
-      if (host === null) return;
-      const margin = 8;
-      const hostRect = host.getBoundingClientRect();
-      // An absolutely positioned box is laid out from its containing block's
-      // padding box, which is where the stylesheet's percentage starts too.
-      const hostLeft = hostRect.left + host.clientLeft;
-      const width = node.getBoundingClientRect().width;
-      const room = window.innerWidth - margin;
-      setLeft(hostLeft + host.clientWidth + 4 + width <= room
-        ? undefined
-        : Math.max(0, room - width - hostLeft));
-    };
-    place();
-    window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
-  }, [node]);
-
-  return {
-    ref: setNode,
-    style: left === undefined ? undefined : { left: `${left}px` },
-  };
-}
-
 /**
  * 权限模式's choices, beside the row that opened them.
  *
@@ -465,6 +521,31 @@ export function PermissionFlyout({
           </span>
         </span>
         {mode === "ask_for_dangerous" ? (
+          <span className="session-flyout-check">
+            <CheckGlyph />
+          </span>
+        ) : null}
+      </button>
+      <button
+        aria-describedby="session-permission-auto-desc"
+        aria-label={TEXT.composer.permissionAuto}
+        className={`session-flyout-row${mode === "auto" ? " is-selected" : ""}`}
+        onClick={() => {
+          onApprovalMode("auto");
+          onClose();
+        }}
+        type="button"
+      >
+        <span className="session-flyout-icon">
+          <ShieldGlyph />
+        </span>
+        <span className="session-flyout-text">
+          <span className="session-flyout-label">{TEXT.composer.permissionAuto}</span>
+          <span className="session-flyout-desc" id="session-permission-auto-desc">
+            {TEXT.composer.permissionAutoDesc}
+          </span>
+        </span>
+        {mode === "auto" ? (
           <span className="session-flyout-check">
             <CheckGlyph />
           </span>
@@ -538,6 +619,8 @@ export function SessionSettingsMenu({
   reviewLevel,
   running,
   selectedSpecialistId,
+  sessionId,
+  client,
 }: {
   approvalMode?: ApprovalMode;
   /** Absent until the session's Reviewer record has been read. */
@@ -566,6 +649,8 @@ export function SessionSettingsMenu({
   onIdeaTree?: () => void;
   onSelectSpecialist?: (specialistId?: string) => void;
   selectedSpecialistId?: string;
+  sessionId?: string;
+  client?: ApiClient;
 }) {
   const [panel, setPanel] = useState<SettingsPanel>();
   const reviewerFlyout = useFlyoutPlacement();
@@ -630,7 +715,7 @@ export function SessionSettingsMenu({
                 type="button"
               >
                 <span className="session-menu-icon">
-                  <EvolveTreeGlyph size={18} />
+                  <IdeaTreeGlyph size={18} />
                 </span>
                 <span className="session-menu-label">{TEXT.composer.ideaTree}</span>
               </button>
@@ -729,6 +814,9 @@ export function SessionSettingsMenu({
             <span aria-hidden="true" className="session-menu-tip">{expertHint}</span>
           </button>
           <span className="sr-only" id="session-experts-hint">{expertHint}</span>
+          {sessionId !== undefined && client !== undefined
+            ? <SessionEnvironmentRow client={client} disabled={running || reviewerRunning} sessionId={sessionId} />
+            : null}
         </div>
 
         {panel === "reviewer" ? (
@@ -944,9 +1032,13 @@ function Chevron({ down = true }: { down?: boolean }) {
 /**
  * The model menu's contents: the models, a hairline, and the way to add one.
  *
- * One row per model, each row a single line — the provider is its icon, so the
- * words only have to say which model. Exported because the menu only exists
- * while it is open, and the rows are the part worth testing.
+ * One row per model. Non-credits rows show `provider · model` as visible text
+ * (wrapping the model name to a second line when needed), because the brand mark
+ * alone cannot tell two providers with the same brand apart (#2368); the full
+ * string is also the row's accessible name. A credits row shows the model name
+ * alone beside its 积分/Credits badge (#2474), while the full name stays in its
+ * title and accessible name. The composer pill uses the same derivation, so the
+ * two agree.
  */
 export function ModelMenu({
   models,
@@ -954,12 +1046,16 @@ export function ModelMenu({
   onSelect,
   providers = [],
   selectedId,
+  thinking,
 }: {
   models: ModelProfile[];
   onAdd: () => void;
   onSelect: (modelId: string) => void;
   providers?: ModelProvider[];
   selectedId?: string;
+  /** #2139: what the next run will send, and which layer chose it. Absent on a
+   *  page with no open Session yet: there is nothing to resolve it against. */
+  thinking?: EffectiveThinking;
 }) {
   const list = useRef<HTMLDivElement>(null);
 
@@ -971,14 +1067,31 @@ export function ModelMenu({
 
   return (
     <>
+      {/* No line on an endpoint with no thinking control: no thinking field is
+          on the wire at all, so naming a pair would describe a value the
+          request never carries. */}
+      {thinking === undefined || thinking.source === "endpoint" ? null : (
+        <p className="model-menu-thinking" title={TEXT.composer.thinkingHint}>
+          {TEXT.composer.thinkingEffective(
+            TEXT.settings.model.thinking.modes[thinking.mode] ?? thinking.mode,
+            thinking.effort,
+            TEXT.settings.model.thinking.source[thinking.source],
+          )}
+        </p>
+      )}
       <div className="model-menu-list" ref={list}>
         {models.map((model) => {
-          const name = providerName(model.name);
+          const name = modelDisplayName(model, providers);
           const current = model.id === selectedId;
+          // The badge follows the model, not the selection: the credits price
+          // is the same whether this row is the one in use or not.
+          const credits = isCreditsModel(model, modelProviderOf(model, providers));
           return (
             <button
               aria-current={current ? "true" : undefined}
+              aria-label={credits ? TEXT.composer.creditsModelRow(name) : name}
               className="model-option"
+              data-model-id={model.id}
               key={model.id}
               onClick={() => onSelect(model.id)}
               title={name}
@@ -989,7 +1102,23 @@ export function ModelMenu({
                 className="model-option-icon"
                 data-brand={modelBrand(model, providers)}
               />
-              <span className="model-option-label">{modelLabel(name)}</span>
+              <span className="model-option-text">
+                {credits ? (
+                  // 积分 marks a credits row, so it names the model alone.
+                  <span className="model-option-label" title={name}>{modelLabel(name)}</span>
+                ) : (
+                  <ModelName className="model-option-label" parts={modelNameParts(model, providers)}>{name}</ModelName>
+                )}
+                {credits ? (
+                  <span
+                    aria-hidden="true"
+                    className="model-option-badge"
+                    title={TEXT.composer.creditsModelHint}
+                  >
+                    {TEXT.composer.creditsModel}
+                  </span>
+                ) : null}
+              </span>
               {current ? (
                 <span className="model-option-check">
                   <CheckGlyph />
@@ -1010,6 +1139,306 @@ export function ModelMenu({
   );
 }
 
+/** The folder-open mark beside a local-path chip: reveal in the OS manager. */
+function OpenFolderGlyph() {
+  return (
+    <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="14">
+      <path d="M4 8a2 2 0 0 1 2-2h3l1.6 2H18a2 2 0 0 1 2 2v1" />
+      <path d="M4 8v9a2 2 0 0 0 2 2h10l3.2-8H7.4z" />
+    </svg>
+  );
+}
+
+/**
+ * 「添加上下文」's menu and, after choosing a folder, its file checklist.
+ *
+ * Files comes straight from the native multi-select dialog. Folder lists the
+ * directory's direct files through the main process with sizes and checkboxes;
+ * confirming adds only the ticked entries (the folder itself is an explicit
+ * row). Cancelling, or confirming with nothing ticked (the button is disabled),
+ * adds no empty chip. A plain browser has no shell bridge and says so instead
+ * of enabling controls that cannot work.
+ */
+export function AddContextMenu({
+  onAdd,
+  onClose,
+}: {
+  onAdd?: (references: ComposerReference[]) => void;
+  onClose: () => void;
+}) {
+  const bridge = localContextBridge();
+  const platform = localContextPlatform();
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string>();
+  const [folder, setFolder] = useState<{
+    folder: { name: string; path: string };
+    entries: LocalContextEntry[];
+    selected: Set<string>;
+    truncated: boolean;
+  }>();
+
+  const chooseFiles = async () => {
+    if (!bridge) {
+      setNotice(TEXT.localContext.noShell);
+      return;
+    }
+    setBusy(true);
+    setNotice(undefined);
+    try {
+      const result = await bridge.pickFiles();
+      if (result.canceled) return;
+      const references = (result.files ?? [])
+        .map((entry) => toLocalPathReference({ ...entry, kind: "file" }))
+        .filter((entry): entry is ComposerReference => entry !== undefined);
+      if (references.length === 0) {
+        setNotice(TEXT.localContext.pickFailed);
+        return;
+      }
+      onAdd?.(references);
+      onClose();
+    } catch {
+      setNotice(TEXT.localContext.pickFailed);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const chooseFolder = async () => {
+    if (!bridge) {
+      setNotice(TEXT.localContext.noShell);
+      return;
+    }
+    setBusy(true);
+    setNotice(undefined);
+    try {
+      const picked = await bridge.pickFolder();
+      if (picked.canceled) return;
+      if (!picked.folder) {
+        setNotice(picked.reason === "not-a-directory" ? TEXT.localContext.folderListFailed : TEXT.localContext.pickFailed);
+        return;
+      }
+      const listed = await bridge.listFolder(picked.folder.path);
+      if (!listed.ok || listed.entries === undefined) {
+        setNotice(listed.reason === "missing"
+          ? TEXT.localContext.missing(picked.folder.name)
+          : TEXT.localContext.folderListFailed);
+        return;
+      }
+      // The listed files start ticked so a folder can be added in one press;
+      // the folder itself is an explicit row the reader may tick instead.
+      setFolder({
+        entries: listed.entries,
+        folder: {
+          name: listed.name ?? picked.folder.name,
+          path: listed.path ?? picked.folder.path,
+        },
+        selected: new Set(listed.entries.map((entry) => entry.path)),
+        truncated: listed.truncated === true,
+      });
+    } catch {
+      setNotice(TEXT.localContext.folderListFailed);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = (path: string) => {
+    setFolder((current) => {
+      if (!current) return current;
+      const selected = new Set(current.selected);
+      if (selected.has(path)) selected.delete(path);
+      else selected.add(path);
+      return { ...current, selected };
+    });
+  };
+
+  const confirmFolder = () => {
+    if (!folder || folder.selected.size === 0) return;
+    const references: ComposerReference[] = [];
+    if (folder.selected.has(folder.folder.path)) {
+      const whole = toLocalPathReference({ kind: "directory", name: folder.folder.name, path: folder.folder.path });
+      if (whole) references.push(whole);
+    }
+    for (const entry of folder.entries) {
+      if (!folder.selected.has(entry.path)) continue;
+      const reference = toLocalPathReference({ kind: entry.kind, name: entry.name, path: entry.path });
+      if (reference) references.push(reference);
+    }
+    if (references.length === 0) return;
+    onAdd?.(references);
+    onClose();
+  };
+
+  if (folder !== undefined) {
+    return (
+      <div className="context-menu is-folder" role="dialog" aria-label={TEXT.localContext.folderTitle(folder.folder.name)}>
+        <div className="context-menu-head" title={folder.folder.path}>{TEXT.localContext.folderTitle(folder.folder.name)}</div>
+        <div className="context-folder-list">
+          <label className="context-check-row">
+            <input
+              checked={folder.selected.has(folder.folder.path)}
+              onChange={() => toggle(folder.folder.path)}
+              type="checkbox"
+            />
+            <span className="context-check-name">{TEXT.localContext.wholeFolder}</span>
+            <span className="context-check-meta">{folder.folder.name}</span>
+          </label>
+          <div className="context-folder-section">{TEXT.localContext.filesSection}</div>
+          {folder.entries.length === 0 ? (
+            <p className="context-note">{TEXT.localContext.folderEmpty}</p>
+          ) : folder.entries.map((entry) => (
+            <label className="context-check-row" key={entry.path} title={entry.path}>
+              <input
+                checked={folder.selected.has(entry.path)}
+                onChange={() => toggle(entry.path)}
+                type="checkbox"
+              />
+              <span className="context-check-name">{entry.name}</span>
+              <span className="context-check-meta">{formatFileSize(entry.size ?? 0)}</span>
+            </label>
+          ))}
+          {folder.truncated ? (
+            <p className="context-note">{TEXT.localContext.folderTruncated(folder.entries.length)}</p>
+          ) : null}
+        </div>
+        <div className="context-menu-actions">
+          <button className="context-action" onClick={onClose} type="button">{TEXT.localContext.cancel}</button>
+          <button
+            className="context-action is-primary"
+            disabled={folder.selected.size === 0}
+            onClick={confirmFolder}
+            type="button"
+          >
+            {TEXT.localContext.confirm(folder.selected.size)}
+          </button>
+        </div>
+        <p className="context-note">{TEXT.localContext.readOnlyNote}</p>
+        {platform === "win32" ? <p className="context-note is-warning">{TEXT.localContext.windowsReadOnly}</p> : null}
+      </div>
+    );
+  }
+
+  return (
+    <div aria-label={TEXT.localContext.menuLabel} className="context-menu" role="menu">
+      <div className="context-menu-head">{TEXT.localContext.menuLabel}</div>
+      <button
+        className="context-menu-row"
+        disabled={bridge === undefined || busy}
+        onClick={() => void chooseFiles()}
+        role="menuitem"
+        type="button"
+      >
+        <span className="context-menu-icon"><FolderMarkGlyph /></span>
+        <span className="context-menu-text">
+          <span className="context-menu-label">{TEXT.localContext.files}</span>
+          <span className="context-menu-desc">{TEXT.localContext.filesHint}</span>
+        </span>
+      </button>
+      <button
+        className="context-menu-row"
+        disabled={bridge === undefined || busy}
+        onClick={() => void chooseFolder()}
+        role="menuitem"
+        type="button"
+      >
+        <span className="context-menu-icon"><FolderMarkGlyph directory /></span>
+        <span className="context-menu-text">
+          <span className="context-menu-label">{TEXT.localContext.folder}</span>
+          <span className="context-menu-desc">{TEXT.localContext.folderHint}</span>
+        </span>
+      </button>
+      <p className="context-note">{TEXT.localContext.readOnlyNote}</p>
+      {platform === "win32" ? <p className="context-note is-warning">{TEXT.localContext.windowsReadOnly}</p> : null}
+      {bridge === undefined ? <p className="context-note is-warning" role="status">{TEXT.localContext.noShell}</p> : null}
+      {notice === undefined ? null : <p className="context-note is-error" role="status">{notice}</p>}
+    </div>
+  );
+}
+
+/** The local read-only references held for this turn, above the input. An
+ *  empty list renders nothing, so removing the last/refusing a picker leaves
+ *  no empty chip behind. */
+export function ContextReferenceTray({
+  onOpen,
+  onRemove,
+  references,
+}: {
+  onOpen?: (reference: ComposerReference) => void;
+  onRemove?: (id: string) => void;
+  references: readonly ComposerReference[];
+}) {
+  const shown = references.filter((reference) => {
+    const path = reference.path ?? reference.id;
+    return reference.kind === "local_path" && typeof path === "string" && path.trim() !== "";
+  });
+  if (shown.length === 0) return null;
+  return (
+    <div aria-label={TEXT.localContext.tray} className="context-tray" role="list">
+      {shown.map((reference) => {
+        const path = reference.path ?? reference.id;
+        const directory = reference.pathKind === "directory";
+        const label = reference.label.trim() || path;
+        return (
+          <div className="context-chip" key={path} role="listitem" title={path}>
+            <span className="context-chip-icon" data-kind={directory ? "directory" : "file"}>
+              <FolderMarkGlyph directory={directory} />
+            </span>
+            <span className="context-chip-text">
+              <span className="context-chip-name">{label}</span>
+              <span className="context-chip-meta">
+                {directory ? TEXT.localContext.kindFolder : TEXT.localContext.kindFile}
+              </span>
+            </span>
+            <button
+              aria-label={TEXT.localContext.openInFileManager(label)}
+              className="context-chip-open"
+              onClick={() => onOpen?.(reference)}
+              title={TEXT.localContext.openInFileManager(label)}
+              type="button"
+            >
+              <OpenFolderGlyph />
+            </button>
+            <button
+              aria-label={TEXT.localContext.remove(label)}
+              className="context-chip-remove"
+              onClick={() => onRemove?.(path)}
+              title={TEXT.localContext.remove(label)}
+              type="button"
+            >
+              <CloseGlyph />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * A model's name in a line too narrow to hold all of it. When the name has a
+ * provider half, the model half keeps its width and the provider half is the
+ * one cut short: `华为账号积分 · <model>` used to lose its model to the
+ * ellipsis, which is the half that tells the rows apart. The text is unchanged
+ * — `provider · model` — so the line's accessible name and a reader selecting
+ * it still get the whole of it. Only the composer's pill and the menu's rows
+ * that are not credits models use it; a credits row names the model alone.
+ */
+function ModelName({ children, className, parts, title }: {
+  children: ReactNode;
+  className: string;
+  /** The two halves of `children`; absent when the name is one string. */
+  parts?: { provider: string | undefined; model: string };
+  title?: string;
+}) {
+  if (parts?.provider === undefined) return <span className={className} title={title}>{children}</span>;
+  return (
+    <span className={`${className} model-name-split`} title={title}>
+      <span className="model-name-provider">{`${parts.provider} · `}</span>
+      <span className="model-name-model">{parts.model}</span>
+    </span>
+  );
+}
+
 /**
  * The composer, as the handoff draws it: one rounded card, the input over a
  * footer of 上传, 会话设置, the model and 发送.
@@ -1021,6 +1450,7 @@ export function ModelMenu({
  */
 export function Composer({
   activeProjectId,
+  thinking,
   approvalMode,
   automaticReviewEnabled,
   reviewerEnabled,
@@ -1030,15 +1460,19 @@ export function Composer({
   attachBlocked,
   attachLimit,
   attachments,
+  contextReferences = [],
   jwBlocked,
   readOnlyReason,
   client,
+  sessionId,
+  initialDraft,
   landing = false,
   models,
   onApprovalMode,
   onAutomaticReview,
   onReviewLevel,
   onClearAttachments,
+  onAddContextReferences,
   onClearCommand,
   onCreateProject,
   onEvolve,
@@ -1046,6 +1480,8 @@ export function Composer({
   onOpenSettings,
   onPickSkill,
   onRemoveAttachment,
+  onRevealContextReference,
+  onRemoveContextReference,
   onRetryAttachment,
   onSelectModel,
   onSelectProject,
@@ -1077,6 +1513,7 @@ export function Composer({
   // there is no third "follow settings" state (#1204 owner decision).
   const mode = approvalMode ?? "ask_for_dangerous";
   const fullAccess = mode === "always_allow";
+  const autoMode = mode === "auto";
   /** The seed this surface may draw: only the one it created itself.
    *
    *  The shell drops a seed when the session changes, but as an effect, so the
@@ -1087,12 +1524,26 @@ export function Composer({
   const ownSeed = seededCommand !== undefined && seededCommand.owner === surfaceKey
     ? seededCommand
     : undefined;
-  const [text, setText] = useState(ownSeed?.text ?? "");
+  // A restored draft comes first: the page was holding a sentence before this
+  // mount, and a seed that only fills empty fields must see that sentence and
+  // refuse rather than replace it with its own. A deliberate seed still wins
+  // through the effect below, which runs after the first frame.
+  const [text, setText] = useState(initialDraft?.text ?? ownSeed?.text ?? "");
   /** The dialog's flags, kept apart from the sentence so the token cannot be
    *  edited into something the agent no longer understands. Seeded in the
    *  initial state as well as in the effect below, so a composer mounted with
    *  a token already in hand draws it on the first frame. */
-  const [command, setCommand] = useState<string | undefined>(ownSeed?.command);
+  const [command, setCommand] = useState<string | undefined>(initialDraft?.command ?? ownSeed?.command);
+  /** The parameters the token carries. Kept beside it rather than read from
+   *  `ownSeed` at submit time: a restored draft has flags that belong to the
+   *  sentence, and the seed that put them there may already be gone. */
+  const [direction, setDirection] = useState<EvolveDirectionInput | undefined>(
+    initialDraft?.direction ?? ownSeed?.direction,
+  );
+  /** The command the last applied seed owned. When the shell drops that seed,
+   *  the token goes with it — but a token restored from `initialDraft` has no
+   *  seed to drop, so the first mount must not clear it. */
+  const seedCommand = useRef<string | undefined>(ownSeed?.command);
   /** True while a send awaits the account session. The draft stays in the
    *  field, so a slow refresh cannot look like a press that was dropped. */
   const [sending, setSending] = useState(false);
@@ -1104,10 +1555,40 @@ export function Composer({
   const latestText = useRef(text);
   useEffect(() => {
     latestText.current = text;
-    onDraftChange?.(text.trim() !== "");
-  }, [text, onDraftChange]);
+    onDraftChange?.({
+      text,
+      ...(command === undefined ? {} : { command }),
+      ...(command === undefined || direction === undefined ? {} : { direction }),
+    });
+  }, [command, direction, onDraftChange, text]);
   const [menu, setMenu] = useState<Menu>();
+  /** The sketchpad: open or not, the image it was opened to read, and the
+   *  strokes it holds, kept here so closing it does not lose the drawing. */
+  const [sketch, setSketch] = useState<{ image?: { name: string; path: string } }>();
+  const [sketchStrokes, setSketchStrokes] = useState<InkStroke[]>([]);
+  // A drawing belongs to the conversation it was begun in.
+  useEffect(() => {
+    setSketch(undefined);
+    setSketchStrokes([]);
+  }, [sessionId]);
   const area = useRef<HTMLTextAreaElement>(null);
+  // Inserting a reading hands the keyboard to the draft. The pad's focus trap
+  // gives the focus back to whatever opened it as the pad unmounts, so the
+  // draft takes it in the effect of that commit, which runs after the trap's.
+  const focusDraftAfterPad = useRef(false);
+  useEffect(() => {
+    if (sketch || !focusDraftAfterPad.current) return;
+    focusDraftAfterPad.current = false;
+    area.current?.focus();
+  }, [sketch]);
+  // A restored sentence should read as "where I left off": the caret goes to
+  // its end, without pulling focus back from the project picker the reader used
+  // to come here.
+  useEffect(() => {
+    const node = area.current;
+    if (node === null || node.value === "") return;
+    node.setSelectionRange(node.value.length, node.value.length);
+  }, []);
   const picker = useRef<HTMLInputElement>(null);
   /** The input row and the command token inside it, measured together: the
    *  token sits on the first line only and the field is indented by its width,
@@ -1163,6 +1644,16 @@ export function Composer({
   useEffect(() => setDismissed(false), [query]);
   const open = choices.length > 0 && !dismissed;
   const active = Math.min(highlight, Math.max(choices.length - 1, 0));
+  // The list scrolls under the highlight rather than growing past its fold: a
+  // catalog is not bounded by the palette's height, so the row the arrows land
+  // on has to be brought into view. Only the list moves (see
+  // `scrollRowIntoList`) — the composer stays where the reader put it.
+  const palette = useRef<HTMLDivElement>(null);
+  const paletteRows = useRef<Array<HTMLButtonElement | null>>([]);
+  useEffect(() => {
+    if (!open) return;
+    scrollRowIntoList(palette.current, paletteRows.current[active] ?? null);
+  }, [active, open, query]);
 
   const pickSkill = (skill: SkillDescriptor) => {
     // A skill with a setup surface of its own takes the pick: its command
@@ -1185,24 +1676,33 @@ export function Composer({
   };
 
   const selected = models.find((model) => model.id === selectedModelId);
-  /** The stored name is the server's; the pill shows it in the interface's
-   *  language. */
-  const selectedName = selected ? providerName(selected.name) : undefined;
+  /** The pill and the menu rows use one naming rule: the provider from its
+   *  current record, then the model half of the stored name. */
+  const selectedName = selected ? modelDisplayName(selected, providers) : undefined;
   // A run in flight does not block sending: the message joins the queue
   // behind it (the server owns the ordering), so the composer stays usable
   // and the key just changes its meaning — see the button row below. The
   // account-session refresh is a different wait: nothing was handed to the
   // server yet, so the same draft keeps its turn and a second press must
   // not start a second send.
-  const canSend = text.trim() !== "" && !sending && jwBlocked === undefined
+  /** This draft is an Idea Tree command with no task under it — typed bare, or
+   *  seeded as a token with an empty box. Such a draft cannot start a research,
+   *  so the send is disabled and a hint asks for the task instead of letting the
+   *  press look available and do nothing (#1631). A seeded token keeps its
+   *  command apart from the sentence, so the task is the box's own text. */
+  const missingIdeaTask = command === undefined
+    ? ideaTaskMissing(text)
+    : isIdeaTreeCommand(command) && text.trim() === "";
+  const ideaTaskHint = missingIdeaTask && readOnlyReason === undefined && jwBlocked === undefined;
+  const canSend = text.trim() !== "" && !missingIdeaTask && !sending && jwBlocked === undefined
     && readOnlyReason === undefined && selected !== undefined;
   /** Why the send button cannot be pressed, in the order the reader can act on
    *  it: a read-only session first, then a connection that is not ready, then a
    *  model that has not been chosen, then a send already in flight. An empty
    *  draft is not a problem to explain — the button simply says 发送. The reason
    *  is a title only: nothing about `canSend` or what a press does changes
-   *  (#1840). While a run is going the same button queues instead, and its title
-   *  is the queue's own. */
+   *  (#1840). While a run is going the button is not drawn at all: Enter still
+   *  queues the message, but the surface offers no send key to explain. */
   const sendBlockedReason = readOnlyReason
     ?? jwBlocked
     ?? (selected === undefined ? TEXT.composer.sendNoModel : undefined)
@@ -1282,7 +1782,14 @@ export function Composer({
   // ignored above: nothing was drawn for it here and nothing is taken away.
   useEffect(() => {
     if (ownSeed === undefined) {
-      setCommand(undefined);
+      // Only a token this seed put there is this effect's to take away. A
+      // command restored with the page's draft has no seed behind it, and the
+      // first mount (where nothing was seeded) must leave it alone.
+      if (seedCommand.current !== undefined) {
+        seedCommand.current = undefined;
+        setCommand(undefined);
+        setDirection(undefined);
+      }
       return;
     }
     const node = area.current;
@@ -1310,7 +1817,9 @@ export function Composer({
       onSeedRefused?.({ command: ownSeed.command, origin: ownSeed.origin, text: ownSeed.text });
       return;
     }
+    seedCommand.current = ownSeed.command;
     setCommand(ownSeed.command);
+    setDirection(ownSeed.direction);
     setText(ownSeed.text);
     if (!node) return;
     return focusAtEnd(node);
@@ -1339,6 +1848,7 @@ export function Composer({
     }
     setText("");
     setCommand(undefined);
+    setDirection(undefined);
   };
 
   const submit = () => {
@@ -1346,13 +1856,14 @@ export function Composer({
     // The token and the sentence are one message; the parameters the dialog
     // confirmed belong to that token, so they leave with it and with nothing
     // else.
-    void sendDraft(text, command, command === undefined ? undefined : ownSeed?.direction);
+    void sendDraft(text, command, command === undefined ? undefined : direction);
   };
 
   /** Drop the dialog's flags and keep the sentence: the reader changed their
    *  mind about the search, not about what they were going to say. */
   const clearCommand = () => {
     setCommand(undefined);
+    setDirection(undefined);
     onClearCommand?.();
   };
 
@@ -1370,12 +1881,13 @@ export function Composer({
       data-guide="composer"
     >
       {open ? (
-        <div aria-label={TEXT.composer.skillsPalette} className="composer-skills" role="listbox">
+        <div aria-label={TEXT.composer.skillsPalette} className="composer-skills" ref={palette} role="listbox">
           {choices.map((skill, index) => (
             <button
               aria-selected={index === active}
               className={`expert-row${index === active ? " is-selected" : ""}`}
               key={skill.id}
+              ref={(node) => { paletteRows.current[index] = node; }}
               onMouseDown={(event) => {
                 // The press would otherwise move the caret out of the draft
                 // before the click lands, and choosing a skill is a write to
@@ -1401,10 +1913,18 @@ export function Composer({
         <AttachmentTray
           attachments={attachments}
           onClear={onClearAttachments}
+          {...(client && sessionId && !readOnlyReason
+            ? { onRead: (item: Attachment) => setSketch({ image: { name: item.name, path: item.path! } }) }
+            : {})}
           onRemove={onRemoveAttachment}
           onRetry={onRetryAttachment}
         />
       ) : null}
+      <ContextReferenceTray
+        onOpen={onRevealContextReference}
+        onRemove={onRemoveContextReference}
+        references={contextReferences}
+      />
       <div className="composer-input" ref={row}>
         {tag ? (
           <span className="composer-tag">
@@ -1436,6 +1956,7 @@ export function Composer({
           </button>
         </span>}
         <textarea
+          aria-describedby={ideaTaskHint ? "composer-idea-task-hint" : undefined}
           disabled={sending || jwBlocked !== undefined || readOnlyReason !== undefined}
           id="composer-textarea"
           onChange={(event) => setText(event.target.value)}
@@ -1483,7 +2004,7 @@ export function Composer({
             // the sentence must land at the caret. Only an image alone (no
             // plain text) loses its default, which would insert nothing.
             if ((event.clipboardData?.getData("text/plain") ?? "") === "") event.preventDefault();
-            onUpload(files);
+            void onUpload(files);
           }}
           onScroll={(event) => {
             // The token is out of flow, so it does not scroll with the text on
@@ -1497,14 +2018,26 @@ export function Composer({
           // The token decides what the box is asking for: a design token wants an
           // optimization target and its scoring, an Idea Tree token wants a
           // research task, and no token falls back to the ordinary invitation.
+          // That invitation is the same sentence on the welcome page and inside
+          // a session — the design draws one wording for both, so a session
+          // starting does not silently change what the box is asking.
           placeholder={readOnlyReason ?? jwBlocked ?? (command === undefined
-            ? landing ? TEXT.landing.placeholder : TEXT.composer.placeholder
+            ? TEXT.landing.placeholder
             : isIdeaTreeCommand(command) ? TEXT.composer.ideaTreePlaceholder : TEXT.composer.evolvePlaceholder)}
           ref={area}
           rows={1}
           value={text}
         />
       </div>
+      {/* Why the send is disabled: a bare Idea Tree command cannot start a
+          research, and the disabled button alone would say nothing. A line of
+          its own rather than a toast, because it has to stay while the draft
+          does (#1631). */}
+      {ideaTaskHint ? (
+        <p className="composer-hint" id="composer-idea-task-hint" role="status">
+          {TEXT.composer.ideaTreeTaskMissing}
+        </p>
+      ) : null}
       <div className="composer-footer">
         <button
           aria-label={TEXT.composer.uploadFile}
@@ -1516,6 +2049,43 @@ export function Composer({
         >
           {uploading ? <span className="spinner" /> : <PlusGlyph />}
         </button>
+
+        {client && sessionId && !readOnlyReason ? (
+          <button
+            aria-label={TEXT.composer.sketch}
+            className="composer-plus composer-sketch"
+            onClick={() => setSketch({})}
+            title={TEXT.composer.sketch}
+            type="button"
+          >
+            <PenGlyph />
+          </button>
+        ) : null}
+
+        <span className="composer-menu-anchor is-context">
+          <button
+            aria-expanded={menu === "context"}
+            aria-label={TEXT.localContext.addContext}
+            className="composer-plus composer-context"
+            disabled={attachBlocked !== undefined}
+            onClick={(event) => {
+              event.stopPropagation();
+              setMenu(menu === "context" ? undefined : "context");
+            }}
+            title={attachBlocked ?? TEXT.localContext.addContext}
+            type="button"
+          >
+            <ContextGlyph />
+          </button>
+          {menu === "context" ? (
+            <div className="composer-dropdown is-context" onPointerDown={stop}>
+              <AddContextMenu
+                onAdd={(references) => onAddContextReferences?.(references)}
+                onClose={() => setMenu(undefined)}
+              />
+            </div>
+          ) : null}
+        </span>
 
         <span className="composer-menu-anchor is-settings">
           <button
@@ -1537,6 +2107,8 @@ export function Composer({
           </button>
           {menu === "settings" ? (
             <SessionSettingsMenu
+              sessionId={sessionId}
+              client={client}
               approvalMode={approvalMode}
               automaticReviewEnabled={automaticReviewEnabled}
               reviewerEnabled={reviewerEnabled}
@@ -1548,6 +2120,7 @@ export function Composer({
               onRunReview={onRunReview}
               onStopReview={onStopReview}
               reviewLevel={reviewLevel}
+              running={running}
               onApprovalMode={onApprovalMode}
               onClose={() => setMenu(undefined)}
               // The draft is carried into the setup dialog: a sentence already
@@ -1566,7 +2139,7 @@ export function Composer({
         <span className="composer-menu-anchor is-permission">
           <button
             aria-expanded={menu === "permission"}
-            aria-label={fullAccess ? TEXT.composer.permissionFull : TEXT.composer.permission}
+            aria-label={fullAccess ? TEXT.composer.permissionFull : autoMode ? TEXT.composer.permissionAuto : TEXT.composer.permission}
             className={`composer-permission${fullAccess ? " is-danger" : ""}`}
             onClick={(event) => {
               event.stopPropagation();
@@ -1577,7 +2150,7 @@ export function Composer({
           >
             <ShieldGlyph alert={fullAccess} />
             <span className="composer-permission-label">
-              {fullAccess ? TEXT.composer.permissionFull : TEXT.composer.permission}
+              {fullAccess ? TEXT.composer.permissionFull : autoMode ? TEXT.composer.permissionAuto : TEXT.composer.permission}
             </span>
           </button>
           {menu === "permission" ? (
@@ -1601,7 +2174,7 @@ export function Composer({
             // fires a change event: the input's value would otherwise be
             // unchanged and the browser would swallow the second selection.
             event.target.value = "";
-            if (chosen.length > 0) onUpload(chosen);
+            if (chosen.length > 0) void onUpload(chosen);
           }}
           ref={picker}
           type="file"
@@ -1614,6 +2187,7 @@ export function Composer({
             aria-expanded={menu === "model"}
             aria-label={TEXT.composer.modelSelect}
             className="composer-model-pill"
+            data-model-id={selected?.id}
             onClick={(event) => {
               event.stopPropagation();
               if (running) return;
@@ -1622,15 +2196,16 @@ export function Composer({
             title={running ? TEXT.composer.pillLocked : TEXT.composer.modelSelect}
             type="button"
           >
-            <span className="model-name" title={selectedName}>
+            <ModelName className="model-name" parts={selected ? modelNameParts(selected, providers) : undefined} title={selectedName}>
               {selectedName ?? (unavailableModel ? unavailableModelText ?? TEXT.errors.modelUnavailable : TEXT.errors.modelRequired)}
-            </span>
+            </ModelName>
             <Chevron down={menu !== "model"} />
           </button>
           {menu === "model" ? (
             <div className="composer-dropdown is-models" onPointerDown={stop}>
               <ModelMenu
                 models={models}
+                thinking={thinking}
                 onAdd={() => {
                   setMenu(undefined);
                   onOpenSettings();
@@ -1646,34 +2221,31 @@ export function Composer({
           ) : null}
         </span>
 
-        {/* Both keys stay reachable while a run is going: the message the
-            user is typing does not have to wait for the turn to end — it can
-            join the queue behind the run — and stopping that run remains one
-            click. Hiding either behind the other would hide a decision, not
-            make one. */}
+        {/* While a run is going the footer holds one key: Stop. The design draws
+            no send key beside it — a draft typed mid-run still joins the queue
+            behind the run, but by Enter, the way the composer already sends. */}
         {running ? (
           <button
             aria-label={TEXT.composer.stop}
-            className="send-button-icon"
+            className="send-button-icon send-stop-button"
             onClick={onStop}
             title={TEXT.composer.stopHint}
             type="button"
           >
-            <svg fill="none" height="16" viewBox="0 0 24 24" width="16">
-              <rect fill="currentColor" height="10" rx="2" width="10" x="7" y="7" />
-            </svg>
+            <img alt="" aria-hidden="true" className="send-stop-icon" src={stopIcon} />
           </button>
-        ) : null}
-        <button
-          aria-label={running ? TEXT.composer.queue : TEXT.composer.send}
-          className={running ? "send-button-icon is-queue" : "send-button-icon"}
-          disabled={!canSend}
-          onClick={submit}
-          title={sendBlockedReason ?? (running ? TEXT.composer.queue : TEXT.composer.send)}
-          type="button"
-        >
-          {running ? <span className="send-queue-label">{TEXT.composer.queue}</span> : <span aria-hidden="true" className="send-glyph" />}
-        </button>
+        ) : (
+          <button
+            aria-label={TEXT.composer.send}
+            className="send-button-icon"
+            disabled={!canSend}
+            onClick={submit}
+            title={sendBlockedReason ?? TEXT.composer.send}
+            type="button"
+          >
+            <span aria-hidden="true" className="send-glyph" />
+          </button>
+        )}
       </div>
 
       {landing ? (
@@ -1688,5 +2260,32 @@ export function Composer({
         </div>
       ) : null}
     </div>
+    {/* In the body, not in the composer: a fixed dialog must not be clipped
+        or placed by the composer's own layout. */}
+    {sketch && client && sessionId ? createPortal(
+      <SketchPad
+        client={client}
+        {...(sketch.image ? { image: sketch.image } : {})}
+        models={models}
+        onClose={() => setSketch(undefined)}
+        onInsert={(inserted, drawing) => {
+          setText((draft) => appendToDraft(draft, inserted));
+          focusDraftAfterPad.current = true;
+          setSketch(undefined);
+          if (sketch.image) return;
+          // The drawing is dropped once its image is attached. An upload that is
+          // refused or fails leaves it on the pad, to be inserted again.
+          const drawn = sketchStrokes;
+          const drop = () => setSketchStrokes((current) => (current === drawn ? [] : current));
+          if (drawing) dropWhenAttached(onUpload([drawing]), drop);
+          else drop();
+        }}
+        onStrokes={setSketchStrokes}
+        {...(selectedModelId ? { selectedModelId } : {})}
+        sessionId={sessionId}
+        strokes={sketchStrokes}
+      />,
+      document.body,
+    ) : null}
   </>;
 }

@@ -17,8 +17,15 @@ const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux",
 import assert from "node:assert/strict";
 
 import type { RunStreamEvent, Subagent, SubagentStep } from "../src/api/types.js";
-import { closeRunStream, reduceRunStream } from "../src/run-stream/reducer.js";
-import { emptyRunStream, hasVisibleAnswer, thinkingSteps, type RunStreamState } from "../src/run-stream/model.js";
+import { closeRunStream, isLiveProgressEvent, reduceRunStream } from "../src/run-stream/reducer.js";
+import {
+  emptyRunStream,
+  hasVisibleAnswer,
+  isLiveProgressAge,
+  LIVE_PROGRESS_AGE_MS,
+  thinkingSteps,
+  type RunStreamState,
+} from "../src/run-stream/model.js";
 import { mergeSubagentSteps, mergedSubagentSteps } from "../src/run-stream/subagent.js";
 
 /** Fold a script of events, which is what both a live stream and a replay are. */
@@ -230,6 +237,159 @@ test("run.started names the model and supplies the run id", () => {
   assert.equal(state.status, "running");
 });
 
+test("run.started keeps the server's real idle bound, including 0", () => {
+  // #1630: the transcript shows how much of the server's own no-progress
+  // budget is left. It has to read the value the executor was given, including
+  // 0 (disabled), and must treat an older record's absent field as unknown.
+  const bounded = fold([
+    { idleTimeoutMs: 240_000, model: { id: "m", name: "m" }, runId: "run-1", settings: {} as never, type: "run.started" },
+  ]);
+  assert.equal(bounded.idleTimeoutMs, 240_000);
+  const disabled = fold([
+    { idleTimeoutMs: 0, model: { id: "m", name: "m" }, runId: "run-1", settings: {} as never, type: "run.started" },
+  ]);
+  assert.equal(disabled.idleTimeoutMs, 0);
+  const legacy = fold([
+    { model: { id: "m", name: "m" }, runId: "run-1", settings: {} as never, type: "run.started" } as RunStreamEvent,
+  ]);
+  assert.equal(legacy.idleTimeoutMs, undefined);
+});
+
+test("agent.phase advances the live stage without counting as unknown", () => {
+  const state = fold([
+    { phase: "thinking", turn: 1, type: "agent.phase" } as RunStreamEvent,
+    { phase: "thinking", turn: 2, type: "agent.phase" } as RunStreamEvent,
+    { phase: "thinking", turn: 3, type: "agent.phase" } as RunStreamEvent,
+  ]);
+  assert.equal(state.phaseTurn, 3);
+  assert.equal(state.unknownEvents, 0);
+});
+
+test("plan.updated keeps the newest snapshot without counting as unknown", () => {
+  const first = {
+    agentId: "main",
+    items: [{ status: "in_progress", step: "collect the data" }],
+    toolCallId: "call-1",
+    turn: 1,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  } as const;
+  const second = {
+    agentId: "main",
+    items: [
+      { status: "completed", step: "collect the data" },
+      { status: "in_progress", step: "fit the model" },
+    ],
+    toolCallId: "call-2",
+    turn: 2,
+    updatedAt: "2026-01-01T00:01:00.000Z",
+  } as const;
+  const state = fold([
+    { plan: first, type: "plan.updated" } as RunStreamEvent,
+    { plan: second, type: "plan.updated" } as RunStreamEvent,
+  ]);
+  assert.equal(state.plan?.items[1]?.step, "fit the model");
+  assert.equal(state.unknownEvents, 0);
+});
+
+test("a subagent's plan.updated never replaces the lead Agent's plan", () => {
+  // Both the main run and its children publish plan.updated on the same run
+  // stream. The live line is about the lead run, so a child's step must not
+  // survive there after the child has stopped.
+  const lead = {
+    agentId: "main",
+    items: [{ status: "in_progress", step: "lead analysis" }],
+    toolCallId: "call-lead",
+    turn: 5,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  } as const;
+  const child = {
+    agentId: "subagent:abc",
+    items: [{ status: "in_progress", step: "child thread work" }],
+    toolCallId: "call-child",
+    turn: 5,
+    updatedAt: "2026-01-01T00:01:00.000Z",
+  } as const;
+  const state = fold([
+    { plan: lead, type: "plan.updated" } as RunStreamEvent,
+    { plan: child, type: "plan.updated" } as RunStreamEvent,
+  ]);
+  assert.equal(state.plan?.agentId, "main");
+  assert.equal(state.plan?.items[0]?.step, "lead analysis");
+});
+
+test("an empty lead plan clears the plan stage", () => {
+  // The service sends a whole-snapshot replacement; an empty one means the
+  // lead has no plan any more. apps/web deletes the agent's entry here, so the
+  // live line must fall back to the turn instead of keeping a stale step.
+  const state = fold([
+    {
+      plan: { agentId: "main", items: [{ status: "in_progress", step: "old step" }], toolCallId: "c1", turn: 1, updatedAt: "2026-01-01T00:00:00.000Z" },
+      type: "plan.updated",
+    } as RunStreamEvent,
+    {
+      plan: { agentId: "main", items: [], toolCallId: "c2", turn: 2, updatedAt: "2026-01-01T00:01:00.000Z" },
+      type: "plan.updated",
+    } as RunStreamEvent,
+  ]);
+  assert.equal(state.plan, undefined);
+});
+
+test("only a recent progress frame counts as live", () => {
+  // A live frame is normally milliseconds old; a replayed record can be
+  // minutes old. This is what lets a replayed running tool wait for real
+  // substream progress instead of being called overdue.
+  assert.equal(isLiveProgressAge(undefined), true);
+  assert.equal(isLiveProgressAge(0), true);
+  assert.equal(isLiveProgressAge(LIVE_PROGRESS_AGE_MS), true);
+  assert.equal(isLiveProgressAge(LIVE_PROGRESS_AGE_MS + 1), false);
+  assert.equal(isLiveProgressAge(20 * 60_000), false);
+});
+
+test("replaying progress events never invents a live last-progress timestamp", () => {
+  // The clock belongs to the live stream. A replay that set it would tell the
+  // reader a five-minute-old run had just reported progress.
+  const state = fold([
+    { phase: "thinking", turn: 1, type: "agent.phase" } as RunStreamEvent,
+    delta("working", undefined),
+    { plan: { agentId: "main", items: [], toolCallId: "c", turn: 1, updatedAt: "2026-01-01T00:00:00.000Z" }, type: "plan.updated" } as RunStreamEvent,
+  ]);
+  assert.equal(state.lastProgressAt, undefined);
+});
+
+test("only work events move the live progress clock", () => {
+  // A status snapshot or a title refresh can arrive while the agent is stuck;
+  // neither is evidence that work happened.
+  for (const type of ["run.queued", "session.updated", "run.history.truncated"]) {
+    assert.equal(isLiveProgressEvent({ type } as RunStreamEvent), false, type);
+  }
+  for (const status of ["completed", "cancelled", "failed", "interrupted"] as const) {
+    assert.equal(isLiveProgressEvent({ status, type: "run.status" } as RunStreamEvent), false, status);
+  }
+  for (const type of ["agent.phase", "assistant.delta", "tool.started", "plan.updated", "subagent.step"]) {
+    assert.equal(isLiveProgressEvent({ type } as RunStreamEvent), true, type);
+  }
+  // A resumed run is running again; without this stamp the clock would still
+  // count the whole permission wait and warn about a stall that is over.
+  for (const status of ["running", "blocked"] as const) {
+    assert.equal(isLiveProgressEvent({ status, type: "run.status" } as RunStreamEvent), true, status);
+  }
+  assert.equal(isLiveProgressEvent(null), false);
+});
+
+test("run.idle_deadline records whether the server paused its idle deadline", () => {
+  const paused = fold([
+    { paused: true, type: "run.idle_deadline" } as RunStreamEvent,
+  ]);
+  assert.equal(paused.idleDeadlinePaused, true);
+  assert.equal(paused.unknownEvents, 0);
+  assert.equal(isLiveProgressEvent({ paused: true, type: "run.idle_deadline" } as RunStreamEvent), true);
+  const resumed = fold([
+    { paused: true, type: "run.idle_deadline" } as RunStreamEvent,
+    { paused: false, type: "run.idle_deadline" } as RunStreamEvent,
+  ]);
+  assert.equal(resumed.idleDeadlinePaused, false);
+});
+
 test("run.queued is where the run id first appears, since the POST returns none", () => {
   const state = fold([
     { run: { id: "run-9", status: "queued" }, type: "run.queued" } as RunStreamEvent,
@@ -245,19 +405,25 @@ test("a run's snapshots carry the question its turn leads with (W4)", () => {
   // before the agent has said a word. `prompt` is the sentence itself;
   // `userMessageId` is what retires the leading row once the server has
   // persisted the real one.
+  const pathReference = {
+    id: "/tmp/project/data.csv", kind: "local_path" as const, label: "data.csv",
+    path: "/tmp/project/data.csv", pathKind: "file" as const,
+  };
   const queued = fold([
-    { run: { id: "run-9", prompt: "第二问", queueOrder: 2, status: "queued" },
+    { run: { id: "run-9", prompt: "第二问", queueOrder: 2, references: [pathReference], status: "queued" },
       type: "run.queued" } as RunStreamEvent,
   ]);
   assert.equal(queued.prompt, "第二问");
+  assert.deepEqual(queued.promptReferences, [pathReference]);
   assert.equal(queued.userMessageId, undefined);
 
   const taken = fold([
     queued,
-    { run: { id: "run-9", prompt: "第二问", queueOrder: 2, status: "running" },
+    { run: { id: "run-9", prompt: "第二问", queueOrder: 2, references: [pathReference], status: "running" },
       status: "running", type: "run.status" } as RunStreamEvent,
   ]);
   assert.equal(taken.prompt, "第二问", "the takeover kept the question");
+  assert.deepEqual(taken.promptReferences, [pathReference], "the takeover kept the leading row's context chips");
   assert.equal(taken.status, "running");
 
   // The server persists the message only once the run is executing, so the
@@ -413,6 +579,38 @@ test("truncated history and unknown events are counted, not swallowed", () => {
   ]);
   assert.equal(state.droppedEvents, 6);
   assert.equal(state.unknownEvents, 1);
+  assert.deepEqual(state.unknownEventKinds, [
+    { count: 1, type: "something.this.build.has.never.seen" },
+  ]);
+});
+
+test("unknown events are grouped by type in first-seen order with their positions", () => {
+  let state = emptyRunStream();
+  state = reduceRunStream(state, { type: "future.one" } as RunStreamEvent, 3);
+  state = reduceRunStream(state, { type: "future.two" } as RunStreamEvent, 5);
+  state = reduceRunStream(state, { type: "future.one" } as RunStreamEvent, 9);
+  assert.equal(state.unknownEvents, 3);
+  assert.deepEqual(state.unknownEventKinds, [
+    { count: 2, firstSequence: 3, lastSequence: 9, type: "future.one" },
+    { count: 1, firstSequence: 5, lastSequence: 5, type: "future.two" },
+  ]);
+});
+
+test("the unknown-event summary stays bounded and normalizes malformed type names", () => {
+  let state = emptyRunStream();
+  state = reduceRunStream(state, { type: "   " } as unknown as RunStreamEvent, 1);
+  state = reduceRunStream(state, { type: "x".repeat(200) } as unknown as RunStreamEvent, 2);
+  for (let index = 0; index < 40; index += 1) {
+    state = reduceRunStream(state, { type: `future.${index}` } as RunStreamEvent, index + 3);
+  }
+  assert.equal(state.unknownEvents, 42);
+  assert.equal(state.unknownEventKinds.length, 32);
+  assert.equal(state.unknownEventKinds[0]!.type, "");
+  assert.equal(state.unknownEventKinds[1]!.type.length, 80);
+  // Repeated types still update their existing row once the cap is reached.
+  state = reduceRunStream(state, { type: "future.0" } as RunStreamEvent, 99);
+  assert.equal(state.unknownEvents, 43);
+  assert.equal(state.unknownEventKinds.find((kind) => kind.type === "future.0")?.count, 2);
 });
 
 test("a deferred event type does not count as unknown", () => {
@@ -424,6 +622,29 @@ test("a deferred event type does not count as unknown", () => {
     { type: "session.updated" } as RunStreamEvent,
   ]);
   assert.equal(state.unknownEvents, 0);
+  assert.deepEqual(state.unknownEventKinds, []);
+});
+
+test("a disclosed deferred tool schema is understood, not an unknown event", () => {
+  // #2538: Hyperbot writes one record each time it hands a deferred tool's
+  // schema to the model inside a rejection. It is a capability audit record,
+  // not a transcript surface: `model.input` already reports it through
+  // disclosedToolCount and the rejected call keeps its own card, so counting
+  // it would leave a permanent "1 event this build cannot draw" note.
+  const state = reduceRunStream(
+    emptyRunStream(),
+    {
+      agentId: "main",
+      schemaBytes: 128,
+      toolCallId: "call-1",
+      toolName: "read_skill",
+      type: "tool.schema_disclosed",
+    } as RunStreamEvent,
+    7,
+  );
+  assert.equal(state.unknownEvents, 0);
+  assert.deepEqual(state.unknownEventKinds, []);
+  assert.equal(state.lastSequence, 7, "the reconnect cursor still moves past it");
 });
 
 test("a persisted model.usage record is not an event this build cannot draw", () => {
@@ -434,6 +655,28 @@ test("a persisted model.usage record is not an event this build cannot draw", ()
     { turn: 1, type: "model.usage", usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 } } as RunStreamEvent,
   ]);
   assert.equal(state.unknownEvents, 0);
+});
+
+
+test("a model.input measurement is folded into the run, not counted as unknown", () => {
+  const metrics = {
+    requestId: "req-1",
+    toolsSchemaBytes: 14881,
+    systemPromptBytes: 19720,
+    deferredToolCount: 40,
+    selectedSkillCount: 17,
+    visibleToolCount: 15,
+  };
+  const state = fold([
+    { type: "model.input", agentId: "main", metrics } as RunStreamEvent,
+    { type: "model.input", agentId: "main", metrics: { ...metrics, requestId: "req-2", visibleToolCount: 21 } } as RunStreamEvent,
+    { type: "skill.fallback", agentId: "main", fallback: { skillId: "x", stage: "available", reason: "import-failed" } } as RunStreamEvent,
+    { type: "mcp.readiness", summary: "ok" } as RunStreamEvent,
+  ]);
+  assert.equal(state.unknownEvents, 0);
+  assert.equal(state.modelInputs.length, 2);
+  assert.equal(state.modelInputs[0]!.metrics.toolsSchemaBytes, 14881);
+  assert.equal(state.modelInputs[1]!.metrics.visibleToolCount, 21);
 });
 
 test("a tool output frame is neither unknown nor a cursor step", () => {
@@ -543,10 +786,29 @@ test("an auto-approved sandbox network grant is keyed and survives a replay", ()
     type: "permission.auto_authorized",
   } as RunStreamEvent;
   const state = fold([event, event]);
-  assert.equal(state.autoAuthorizedNetworks.length, 1);
-  assert.deepEqual(state.autoAuthorizedNetworks[0]!.hosts, ["pubmed.ncbi.nlm.nih.gov:443"]);
-  assert.equal(state.autoAuthorizedNetworks[0]!.runnerId, "local");
+  assert.equal(state.autoAuthorizedActions.length, 1);
+  assert.deepEqual(state.autoAuthorizedActions[0]!.hosts, ["pubmed.ncbi.nlm.nih.gov:443"]);
+  assert.equal(state.autoAuthorizedActions[0]!.runnerId, "local");
   assert.equal(state.unknownEvents, 0, "the record is understood rather than counted as unknown");
+});
+
+test("an Auto decision keeps the command it approved", () => {
+  const event = {
+    action: "code",
+    agentId: "main",
+    authorizationId: "authorization-auto-1",
+    command: "ls notes.txt",
+    executionId: "r1",
+    reason: "The command only reads files in the session workspace.",
+    runId: "r1",
+    scope: "execution",
+    source: "auto",
+    type: "permission.auto_authorized",
+  } as RunStreamEvent;
+  const state = fold([event, event]);
+  assert.equal(state.autoAuthorizedActions.length, 1);
+  assert.equal(state.autoAuthorizedActions[0]!.command, "ls notes.txt");
+  assert.equal(state.unknownEvents, 0);
 });
 
 function toolStarted(

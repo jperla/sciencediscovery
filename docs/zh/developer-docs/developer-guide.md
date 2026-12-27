@@ -7,7 +7,7 @@
 第一次进入仓库时，建议按这个顺序：
 
 1. [整体运行时架构](architecture.md)
-   - 先理解 native / JiuwenSwarm 两种 executor、adapter、API、Runner 和 sidecar 的关系。
+   - 先理解 Hyperbot、JiuwenSwarm 与 native 三种 executor、adapter、API、Runner 和 sidecar 的关系。
 
 2. [仓库布局](repository-layout.md)
    - 再理解 capability package、service composition 和代码入口。
@@ -44,18 +44,19 @@
 - executor 选择；
 - 产品级持久化。
 
-即使使用 JiuwenSwarm executor，这些权威状态也不迁移到 adapter 或 JiuwenSwarm。
+即使使用外部 executor（JiuwenSwarm 或 Hyperbot），这些权威状态也不迁移到 adapter、JiuwenSwarm 或 Hyperbot。
 
 ### 2.2 Agent executor 可替换
 
-当前有两条 executor：
+当前有三条 executor：
 
-- **native**：`services/api/src/native-agent/`
+- **Hyperbot**：`services/api/src/agent-run/hyperbot-agent.ts`（本地源码、Docker 与发行包的默认后端）
 - **JiuwenSwarm**：`services/api/src/agent-run/jiuwenswarm-agent.ts` + `services/adapter/`
+- **native**：`services/api/src/native-agent/`
 
 `services/api/src/agent-run/create-agent-run.ts` 是公共 seam。
 
-本地源码、Docker 和发行包启动器均默认使用 JiuwenSwarm；需要 native executor 时使用 `--no-jiuwenswarm`。
+本地源码（`--mode local`）、Docker 与默认发行包使用 Hyperbot。Docker 和发行包启动内置服务，本地源码连接已配置的服务。启动脚本支持 `--jiuwenswarm`，Docker Compose 可在 `.env` 中设置 `SCIENCE_AGENT_EXECUTOR=jiuwenswarm`。使用 `--no-jiuwenswarm` 或设置 `SCIENCE_AGENT_EXECUTOR=native` 可切换为原生循环。
 
 ### 2.3 Runner 只负责执行
 
@@ -75,9 +76,9 @@
 
 `scripts/check-architecture.mjs` 会强制部分边界。
 
-### 2.5 Web 不是业务权威
+### 2.5 Desktop 消费 API 状态
 
-`apps/web` 消费 API 状态并呈现 UI。不要通过前端本地状态定义后端业务事实。
+`apps/desktop` 消费 API 状态并呈现 UI。不要通过前端本地状态定义后端业务事实。
 
 ## 3. 修改代码时先回答这些问题
 
@@ -92,8 +93,8 @@
 3. **composition seam 在哪里？**
    - API binding、plugin port、executor factory、Runner client、sidecar client？
 
-4. **两个 executor 都受影响吗？**
-   - Native 和 JiuwenSwarm 是否要保持同一工具/权限/Artifact 语义？
+4. **其他 executor 也受影响吗？**
+   - 受影响的后端是否要保持同一工具/权限/Artifact 语义？
 
 5. **权威状态存在哪里？**
    - SQLite、文件审计、CAS、sidecar，还是纯派生状态？
@@ -110,6 +111,7 @@
 | executor 选择 | `services/api/src/agent-run/create-agent-run.ts` |
 | native Agent loop | `services/api/src/native-agent/` |
 | JiuwenSwarm 适配 | `services/adapter/` + `jiuwenswarm-agent.ts` |
+| Hyperbot 适配 | `services/api/src/agent-run/hyperbot-agent.ts` + `hyperbot-model-gateway.ts` |
 | Tool 合同 | `packages/tools` |
 | Workspace 工具/prompt | `packages/workspace` |
 | Context | `packages/context` |
@@ -141,7 +143,7 @@ pnpm check
 pnpm docs:check
 ```
 
-`docs:check` 会执行 Markdown lint 和仓内文档链接检查。
+`docs:check` 会执行 Markdown lint、仓内文档链接检查和内置 Skill 检查。
 
 ## 6. 如何判断文档是否还能信
 
@@ -162,7 +164,7 @@ Developer Docs 中的优先级：
 - 不要在 `services/api` 复制已经迁到 package 的 capability。
 - 不要把 `services/gateway` 当成当前 Agent HTTP gateway。
 - 不要假设生产环境永远使用 native Agent loop。
-- 不要只修 native executor 而忽略 JiuwenSwarm adapter 语义。
+- 不要只修 native executor 而忽略 JiuwenSwarm 或 Hyperbot 的语义。
 - 不要扩大 executor → runner 的遗留依赖豁免。
 - 不要绕过 `pnpm architecture:check` 引入新的反向依赖。
 

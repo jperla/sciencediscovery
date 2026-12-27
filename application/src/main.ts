@@ -5,20 +5,22 @@
 // token invisible to the user (401 → token-entry fallback page), and close
 // hides to tray (real quit via tray menu — the full running-task
 // confirmation drain is out of scope for this feature).
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, safeStorage, session, shell as electronShell, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, safeStorage, session, shell as electronShell, Tray } from "electron";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
-import { dirname, join, basename } from "node:path";
-import { bootstrapPackaged, buildIdentity, needsUnpack, packagedEnv, packagedPaths, type PackagedPaths } from "./bootstrap.ts";
-import { healthUrl, resolveDataDir, resolveRepoRoot, tokenFilePath, uiUrl } from "./config.ts";
+import { dirname, isAbsolute, join, basename, relative, resolve, sep } from "node:path";
+import { parseEnv } from "node:util";
+import { bootstrapPackaged, buildIdentity, needsUnpack, packagedEnv, packagedPaths, readBuildManifest, type PackagedPaths } from "./bootstrap.ts";
+import { healthUrl, resolveDataDir, resolveRepoRoot, tokenFilePath, uiUrl, usesJiuwenAdapter } from "./config.ts";
+import { startupFailureLogLines, startupFailureText } from "./startup-failure.ts";
 import {
   darwinRoleMenu, IS_DARWIN, shellLogDirFor, shouldInstallRoleMenu, shouldQuitOnAllWindowsClosed, wantsTray,
 } from "./shell-platform.ts";
 import { FIRST_CHAT_WARMUP_PATH, runFirstChatWarmup } from "./first-chat-warmup.ts";
-import { provisioningLineToStage, STAGE_TEXTS, stackLineToStage, stageProgress } from "./loading-stage.ts";
+import { loadingCopy, provisioningLineToStage, STAGE_TEXTS, stackLineToStage, stageProgress, startupStageOrder } from "./loading-stage.ts";
 import {
   epochFromEnv, firstFreeEpoch, healthUrlForPorts, MAX_PORT_EPOCH,
   portsForEpoch, probeHealthyEpoch, stackEnvForPorts, uiUrlForPorts, type StackPorts,
@@ -38,20 +40,19 @@ import {
   effectiveDataDir, loadWizardState, needsWizard, pidAlive, saveWizardState, type WizardState,
 } from "./wizard-state.ts";
 import { defaultDataDir, ensureWritableDir, probeDataDir } from "./wizard-data-dir.ts";
+import { createLocalContextService, type LocalContextService } from "./local-context.ts";
 import {
   runSelfCheck,
 } from "./wizard-api.ts";
 import { runSeatbeltProbe, type SeatbeltVerdict } from "./sandbox-probe.ts";
 import { readDirectExecution, writeDirectExecution } from "./direct-execution.ts";
 import { startSignInCallbackServer, type SignInCallbackServer } from "./signin-callback.ts";
-import { setupAutoUpdate, updateEnabled } from "./updater.ts";
+import { classifyInstallMarker, drainBlockedDialog, fileInstallMarkerStore, INSTALL_MARKER_TTL_MS, setupAutoUpdate, updateEnabled, fileChannelStore, fileDismissStore, type CheckResult, type CheckStep, type UpdateCardModel } from "./updater.ts";
+import { parseUpdateChannel, type LocalReleaseIdentity, type UpdateChannel } from "./release-manifest.ts";
+import { cleanupStaleMacUpdateBundles, createReleaseUpdater, parseVersionJson } from "./release-updater.ts";
 import { type AgentInfo } from "./agent-ready.ts";
-// electron-updater exports a PLATFORM SINGLETON (NsisUpdater on win /
-// MacUpdater on darwin) — use it as-is, never `new`. esbuild bundles this
-// CJS package into the main.cjs just fine (pure JS deps: semver/js-yaml/
-// fs-extra). The update feed URL comes from the app-embedded publish
-// config (electron-builder.yml, B4-2) — nothing here names a URL.
-import { autoUpdater } from "electron-updater";
+// Option A: the updater reads the OBS release.yaml manifest (fixed URL in
+// release-manifest.ts) instead of electron-updater's semver-only feed.
 
 // Bundled as CJS by esbuild: the app path is the shell root in dev (`electron .`).
 const shellDir = app.getAppPath();
@@ -59,6 +60,14 @@ const distDir = join(shellDir, "dist");
 // Packaged layout: <install>\resources\{backend,python,envs-template,...}.
 const packagedRoot = app.isPackaged ? process.resourcesPath : null;
 const packaged: PackagedPaths | null = packagedRoot ? packagedPaths(packagedRoot) : null;
+const packagedBackend = packagedRoot
+  ? readBuildManifest(packagedRoot)?.agentBackend ?? "jiuwenswarm"
+  : undefined;
+const sourceEnvPath = join(resolveRepoRoot(process.env, shellDir, packagedRoot), ".env");
+const sourceExecutor = !packagedRoot && process.env.SCIENCE_AGENT_EXECUTOR === undefined && existsSync(sourceEnvPath)
+  ? parseEnv(readFileSync(sourceEnvPath, "utf8")).SCIENCE_AGENT_EXECUTOR
+  : process.env.SCIENCE_AGENT_EXECUTOR;
+const useJiuwenAdapter = usesJiuwenAdapter({ SCIENCE_AGENT_EXECUTOR: sourceExecutor }, packagedBackend);
 const log = (line: string): void => {
   console.log(`[sd-shell] ${line}`);
   logToDisk(line);
@@ -162,6 +171,17 @@ function logToDisk(line: string): void {
   } catch { /* console already got it */ }
 }
 
+// --- test/automation userData isolation ----------------------------------------
+// Electron resolves ~ via getpwuid on macOS and ignores $HOME, so automated
+// packaged-client E2E runs pass SD_SHELL_USER_DATA_DIR to isolate userData
+// (and therefore the single-instance lock, wizard state, window state and
+// export history) without touching a developer's real profile.
+const explicitUserDataDir = process.env.SD_SHELL_USER_DATA_DIR?.trim();
+if (explicitUserDataDir) {
+  mkdirSync(explicitUserDataDir, { recursive: true });
+  app.setPath("userData", explicitUserDataDir);
+}
+
 // --- single-instance lock -------------------------------------------------------
 // Two shells are not two apps: the port-epoch logic would happily shift the
 // second stack onto new ports, and both stacks then contend for the
@@ -213,6 +233,36 @@ let drainRetryInstall: (() => void) | null = null;
 /** F15: the updater's drain-dismiss hook — drops the pending install so
  * the periodic checks resume after the user picks 「暂不安装」. */
 let drainDropPending: (() => void) | null = null;
+/** [W41] The update card's action hook (click 「开始更新」 / 「重启并安装」).
+ *  The renderer's overlay in preload.ts calls it over IPC; the updater
+ *  branches on its own phase (start the transfer vs. gate + install). */
+let updateCardAction: (() => void) | null = null;
+/** [W41] The card's close button — drops the current offer so the next
+ *  periodic check re-offers it instead of the card reappearing at once. */
+let updateCardDismiss: (() => void) | null = null;
+/** [W41] Repaint hook — re-emits the current card model after a locale
+ *  switch (see sd-shell:report-locale). */
+let updateCardRepaint: (() => void) | null = null;
+/** [W42] The settings page's「检查更新」trigger. Null in dev builds (no
+ *  updater) — the page then says so instead of offering a dead button. */
+let updateCheckNow: (() => void) | null = null;
+/** Option A: persisted 正式版/开发版 channel and the setter hook owned by the
+ *  updater closure. Both live in main so the About page can read/write the
+ *  choice over IPC and the same store feeds the updater's manifest check. */
+const updateChannelStore = fileChannelStore(app.getPath("userData"));
+let updateChannelSet: ((channel: UpdateChannel) => { ok: boolean; channel: UpdateChannel; reason?: "busy" }) | null = null;
+/** [W42] Last manual-check outcome, pulled by the settings page after it
+ *  clicks. Kept in the main process because the check resolves there. */
+let lastCheckResult: CheckResult | null = null;
+/** [W45] Step of a manual check in progress, pulled by the settings row while
+ *  it narrates. Nulled when the verdict lands, so "still running" and "has a
+ *  step to show" are the same fact rather than two that can drift. */
+let lastCheckStep: CheckStep | null = null;
+/** [W41] Last card model pushed to the renderer. Kept because the very
+ *  first push races the renderer's listener registration (the overlay only
+ *  subscribes once its document exists) — the page's did-finish-load
+ *  re-sends this, same pattern as lastJiuwenState. */
+let lastUpdateCard: UpdateCardModel | null = null;
 /** Endpoints of the current run; the save-token IPC handler reloads the UI. */
 let currentEndpoints: Endpoints | null = null;
 // --- wizard state ---
@@ -242,7 +292,7 @@ interface Endpoints {
 
 function epochEndpoints(epoch: number): Endpoints {
   const p = portsForEpoch(epoch);
-  return { ui: uiUrlForPorts(p), health: healthUrlForPorts(p), epoch };
+  return { ui: uiUrlForPorts(p), health: healthUrlForPorts(p, useJiuwenAdapter), epoch };
 }
 
 function readTokenForDir(dir: string): string | null {
@@ -290,6 +340,106 @@ function writeShellLocale(locale: "zh-CN" | "en"): void {
   } catch {
     // Best-effort mirror: nothing reads it today; a miss is harmless.
   }
+}
+
+/** [W41] Read back the locale the SPA reported. The update card is painted
+ *  by the shell overlay (preload.ts), which — unlike the SPA — has no i18n
+ *  runtime of its own, so the main process bakes the copy into the model.
+ *  Defaults to zh-CN: the mirror is only written once the SPA has actually
+ *  reported, and a fresh install has no SPA yet when the first check runs. */
+function readShellLocale(): "zh-CN" | "en" {
+  try {
+    const stored = readFileSync(join(app.getPath("userData"), "locale"), "utf8").trim();
+    return stored === "en" ? "en" : "zh-CN";
+  } catch {
+    return "zh-CN";
+  }
+}
+
+// --- [issue #2610] install-window handling (macOS) -----------------------------
+// On macOS an in-app update quits the app and hands the bundle swap to
+// Squirrel's ShipIt, which shows no window for roughly a minute. Reopening
+// the app during that gap starts the old bundle again and ShipIt aborts the
+// install ("App Still Running Error"). These helpers make the gap visible
+// (notification + card note) and guard the next launch with a marker file.
+
+/** Localised body for the 「正在安装更新，请稍候…」 notification — both the
+ *  handoff notification (fired just before quitAndInstall) and the early
+ *  relaunch notice use the same wording. */
+function installHandoffBody(): string {
+  return readShellLocale() === "en"
+    ? "Installing the update, please wait…"
+    : "正在安装更新，请稍候…";
+}
+
+/** Post the install-in-progress system notification, best-effort. */
+function notifyInstallInProgress(): void {
+  if (!Notification.isSupported()) return;
+  new Notification({ title: "ScienceDiscovery", body: installHandoffBody() }).show();
+}
+
+/** Issue #2610: true when the early startup gate found a stale install
+ *  marker on the current version — the previous install never finished.
+ *  setupAutoUpdate turns it into the 「上次更新未完成，请重试」 note. */
+let installAbortedThisSession = false;
+
+/** Read the installed resources/version.json; {} when unreadable. */
+function readInstalledIdentity(): LocalReleaseIdentity {
+  try {
+    return parseVersionJson(readFileSync(join(process.resourcesPath, "version.json"), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+/** Issue #2610 (A): the early-startup install-marker gate. Runs at the very
+ *  top of whenReady, before any window, backend or wizard exists — a launch
+ *  that races ShipIt's swap has to leave immediately.
+ *
+ *  - fresh marker for this same version AND build identity → the swap is in
+ *    flight: notify and return "exiting" (the caller calls app.exit(0) without creating a
+ *    window or spawning the stack — that is what lets ShipIt finish);
+ *  - stale marker for this same version → the install never completed: clear
+ *    it, remember installAbortedThisSession, and continue a normal start
+ *    (setupAutoUpdate then shows the "last update did not finish" note);
+ *  - a different version OR a different build identity of the same appVersion
+ *    (daily rebuild) → the install succeeded: clear it.
+ *  Packaged macOS only; dev builds and Windows/Linux never read a marker. */
+function checkInstallMarkerEarly(): "continue" | "exiting" {
+  if (!IS_DARWIN || !updateEnabled(app.isPackaged)) return "continue";
+  const store = fileInstallMarkerStore(app.getPath("userData"));
+  const marker = store.read();
+  if (!marker) return "continue";
+  // Same appVersion can be a different build (daily rebuild): compare the
+  // recorded build identity too so a completed same-version upgrade does not
+  // look like an in-flight swap and exit before a window exists.
+  const installed = readInstalledIdentity();
+  const verdict = classifyInstallMarker(marker, app.getVersion(), Date.now(), INSTALL_MARKER_TTL_MS, {
+    repoCommit: installed.repoCommit,
+    builtAt: installed.builtAt,
+  });
+  if (verdict === "installing") {
+    log(`update: install in flight (from ${marker.fromVersion}) — exiting early so the swap is not cancelled`);
+    notifyInstallInProgress();
+    return "exiting";
+  }
+  store.clear();
+  if (verdict === "aborted") {
+    log("update: previous install did not finish — marker cleared, the ready card will say so");
+    installAbortedThisSession = true;
+  } else if (verdict === "completed" || verdict === "stale") {
+    log(`update: install marker cleared (${verdict})`);
+  }
+  return "continue";
+}
+
+/** [W41] Push the update card's state to the renderer overlay.
+ *  Fire-and-forget: a card that cannot be painted (window gone, page still
+ *  loading) is re-sent from did-finish-load via lastUpdateCard. */
+function pushUpdateCard(model: UpdateCardModel): void {
+  lastUpdateCard = model;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send("sd-shell:update-card", model);
 }
 
 // --- [mac-direct] installation-level opt-in -----------------------------------
@@ -348,6 +498,23 @@ function darwinDirectEnv(): NodeJS.ProcessEnv {
   };
 }
 
+let uiLoadRetries = 0;
+let uiLoadRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function resetUiLoadRetries(): void {
+  clearTimeout(uiLoadRetryTimer);
+  uiLoadRetryTimer = undefined;
+  uiLoadRetries = 0;
+}
+
+function navigateUi(window: BrowserWindow, target: string): void {
+  // A failed Chromium navigation can also finish loading its error page.
+  // Only the successful loadURL promise resets the retry budget.
+  void window.loadURL(target).then(() => {
+    if (window === mainWindow) resetUiLoadRetries();
+  }, () => { /* did-fail-load handles connection refusals */ });
+}
+
 async function loadUi(endpoints: Endpoints, token: string | null): Promise<void> {
   if (!mainWindow) return;
   // healthy ≠ loadable — the control API's health gate
@@ -373,7 +540,8 @@ async function loadUi(endpoints: Endpoints, token: string | null): Promise<void>
   attachAuthFallback(endpoints);
   // Preload consumes the fragment before page JS runs.
   const target = token ? `${endpoints.ui}/#token=${encodeURIComponent(token)}` : endpoints.ui;
-  void mainWindow.loadURL(target);
+  resetUiLoadRetries();
+  navigateUi(mainWindow, target);
 }
 
 // --- JiuwenSwarm readiness watch after the UI loads --------------------------
@@ -401,8 +569,7 @@ interface JiuwenState {
   message?: string;
 }
 
-/** Poll the adapter's /agent/info and push JiuwenSwarm state to the renderer so
- * the UI can disable chat until the cluster is actually reachable. */
+/** Direct executors are ready once the control API is up. JiuwenSwarm also needs its adapter check. */
 function watchAgentReady(endpoints: Endpoints, dataDir: string | null): void {
   clearAgentWatch();
   const url = `${new URL(endpoints.ui).origin}/agent/info`;
@@ -414,6 +581,28 @@ function watchAgentReady(endpoints: Endpoints, dataDir: string | null): void {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.webContents.send("sd-shell:jiuwenswarm-state", state);
   };
+
+  const ready = () => {
+    SD_PERF("AGENT-READY", `watchAttempts=${attempt}`);
+    // [first-message-latency] fire-and-forget MCP catalog warmup: the
+    // catalog load (stdio spawn + tools/list) overlaps the ready screen
+    // instead of the first chat run. Best-effort, off the critical path;
+    // failures are logged only and never surface to the user.
+    const warmupStartedAt = Date.now();
+    // Record the attempt even if the perf smoke stops before the response.
+    logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} start`);
+    void runFirstChatWarmup(endpoints.ui, token).then(
+      (status) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} -> ${status} elapsed=${Date.now() - warmupStartedAt}ms`),
+      (err: unknown) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} failed after ${Date.now() - warmupStartedAt}ms: ${String(err)}`),
+    );
+    send({ ready: true });
+    clearAgentWatch();
+  };
+
+  if (!useJiuwenAdapter) {
+    ready();
+    return;
+  }
 
   send({ ready: false, elapsed: 0, attempt: 0, message: "智能体集群正在启动中…" });
 
@@ -436,18 +625,7 @@ function watchAgentReady(endpoints: Endpoints, dataDir: string | null): void {
       if (res.ok) {
         const body = (await res.json()) as AgentInfo;
         if (body.jiuwenswarm?.reachable) {
-          SD_PERF("AGENT-READY", `watchAttempts=${attempt}`);
-          // [first-message-latency] fire-and-forget MCP catalog warmup: the
-          // catalog load (stdio spawn + tools/list) overlaps the ready screen
-          // instead of the first chat run. Best-effort, off the critical path;
-          // failures are logged only and never surface to the user.
-          const warmupStartedAt = Date.now();
-          void runFirstChatWarmup(endpoints.ui, token).then(
-            (status) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} -> ${status} elapsed=${Date.now() - warmupStartedAt}ms`),
-            (err: unknown) => logToDisk(`[warmup] first-chat ${FIRST_CHAT_WARMUP_PATH} failed after ${Date.now() - warmupStartedAt}ms: ${String(err)}`),
-          );
-          send({ ready: true });
-          clearAgentWatch();
+          ready();
           return;
         }
       }
@@ -477,28 +655,48 @@ function watchAgentReady(endpoints: Endpoints, dataDir: string | null): void {
 
 function showFallback(): void {
   if (!mainWindow) return;
+  resetUiLoadRetries();
   void mainWindow.loadFile(join(distDir, "fallback.html"));
 }
 
 // --- loading page ---------------------------------------------------------------
 
 /** Show the local loading page (replaces the blank window during stack start). */
-function showLoading(): Promise<void> {
+function showLoading(uiUnavailable = false): Promise<void> {
   if (!mainWindow) return Promise.resolve();
+  resetUiLoadRetries();
   // Each loading page is a fresh progress session — reset the monotonic
   // stage guard (see pushStage).
-  maxStageStepShown = 0;
-  return mainWindow.loadFile(join(distDir, "loading.html"));
+  latestStartupStage = -1;
+  return mainWindow.loadFile(join(distDir, "loading.html"), uiUnavailable ? { query: { uiUnavailable: "1" } } : undefined);
 }
 
 /** True while this run is provisioning (unpack + precompile) — widens the step total. */
 let provisioningThisRun = false;
 
+/** True when this run spawns the stack in the lazy launch mode
+ *  (SCIENCE_AGENT_LAZY_JIUWEN=1, win32 only — never on darwin, where bundle
+ *  writes would break the codesign seal). The loading page's countdown and
+ *  copy depend on it: in the non-lazy mode the adapter — the ui origin loadUi
+ *  waits for — is only started after the agent cluster is up, so jiuwenswarm
+ *  is genuinely on the blocking path there.
+ *
+ *  Seeded from the env the spawn sites would produce, so the very first page
+ *  render is already correct, then kept in sync at each spawn. */
+let lazyJiuwenThisRun = !IS_DARWIN;
+
+/** The copy the loading page should render (issue #2335). Built from the same
+ *  pure function the tests assert against, so the markup and the app cannot
+ *  drift apart. */
+function loadingCopyThisRun() {
+  return loadingCopy(provisioningThisRun, process.platform, lazyJiuwenThisRun);
+}
+
 /** start-stack's jiuwenswarm sub-step lines (workspace init, patch verify…)
  * can arrive AFTER the api/agent lines when the workspace is slow, bouncing
  * the loading page from 10/10 back to 7/10. Within one loading session
  * stages only move forward. */
-let maxStageStepShown = 0;
+let latestStartupStage = -1;
 
 /** Last stderr lines from the stack this shell spawned. start-stack's
  * fail() prints its reason to stderr, so this tail is what turns a dead
@@ -510,14 +708,14 @@ const STACK_ERR_TAIL_MAX = 12;
 /** Push a startup stage to the loading page (no-op once the UI took over).
  * `text` overrides the default stage text (live provisioning sub-progress). */
 function pushStage(stage: string, text?: string): void {
-  const { current, total, estimateSec } = stageProgress(stage, provisioningThisRun);
-  // Monotonic guard (see maxStageStepShown): late-arriving early-stage lines
-  // are dropped instead of rewinding the visible progress. current=0 means
-  // "unknown stage" — let those through untouched.
-  if (current > 0) {
-    if (current < maxStageStepShown) return;
-    maxStageStepShown = current;
+  const order = startupStageOrder(stage);
+  // Unnumbered provisioning updates follow the same order as numbered
+  // steps. Status messages such as error and slow can interrupt any stage.
+  if (order >= 0) {
+    if (order < latestStartupStage) return;
+    latestStartupStage = order;
   }
+  const { current, total, estimateSec } = stageProgress(stage, provisioningThisRun, lazyJiuwenThisRun);
   mainWindow?.webContents.send("sd-shell:loading-stage", {
     stage, text: text ?? STAGE_TEXTS[stage] ?? stage,
     current, total, estimate: estimateText(estimateSec),
@@ -532,6 +730,50 @@ function estimateText(sec: number): string {
   if (sec <= 0) return "";
   if (sec < 90) return `约还需 ${sec} 秒`;
   return `约还需 ${Math.round(sec / 60)} 分钟`;
+}
+
+/** One surfaced failure per startup attempt — the retry handler clears it. */
+let startupFailureSurfaced = false;
+
+/**
+ * [2506] Any startup rejection ends up here: log it, then put the reason on
+ * the loading page with its retry/log affordances.
+ *
+ * The order matters and is copied from surfaceBackendDead: showLoading starts
+ * an async loadFile, so a stage pushed before it is delivered to the outgoing
+ * document and dropped — the exact symptom the field report shows (timer
+ * running, no text, no buttons).
+ */
+async function surfaceStartupFailure(err: unknown): Promise<void> {
+  const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  log(`startup failed: ${detail}`);
+  for (const line of startupFailureLogLines(err)) log(line);
+  if (startupFailureSurfaced) return;
+  startupFailureSurfaced = true;
+  try {
+    await showLoading();
+  } catch {
+    // The loading page itself failed to load; pushing the stage is then a
+    // no-op, and the shell.log line above is all that is left to report.
+  }
+  pushStage("error", startupFailureText(err));
+  // A fail-closed payload gate means this launch can never reach the backend;
+  // release the lock so the reinstall → relaunch sequence the banner asks for
+  // is not answered with "second instance". Transient startup errors keep the
+  // lock: their retry path runs in THIS process.
+  const problems = (err as { problems?: unknown } | null | undefined)?.problems;
+  if (Array.isArray(problems) && problems.length > 0) app.releaseSingleInstanceLock();
+}
+
+/**
+ * startupFlow + a catch. Every call site used `void startupFlow(...).finally`
+ * with no `.catch`, so a bootstrap throw (integrity gate, unpack failure)
+ * became an unhandled rejection: nothing logged, no stage pushed, the page
+ * waited forever (#2506). The in-flight guard stays at the call sites — they
+ * each own a different reset policy.
+ */
+function runStartupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
+  return startupFlow(proxyEnv).catch((err) => surfaceStartupFailure(err));
 }
 
 /**
@@ -627,7 +869,7 @@ async function readSystemProxy(): Promise<SystemProxySettingsT | null> {
 
 /** True when a healthy epoch's API accepts this token (⇒ same data dir). */
 async function stackMatchesToken(epoch: number, token: string): Promise<boolean> {
-  const apiBase = new URL(healthUrlForPorts(portsForEpoch(epoch))).origin;
+  const apiBase = new URL(healthUrlForPorts(portsForEpoch(epoch), useJiuwenAdapter)).origin;
   try {
     const res = await fetch(`${apiBase}/api/settings`, {
       headers: { authorization: `Bearer ${token}` },
@@ -647,7 +889,7 @@ async function findOurStack(token: string | null): Promise<number | null> {
       // The API bounds its health answer, but a degraded stack (e.g. wedged
       // runner) still needs ~2s to answer; an 800ms probe skipped it,
       // forcing a pointless respawn onto occupied ports.
-      const res = await fetch(healthUrlForPorts(portsForEpoch(epoch)), {
+      const res = await fetch(healthUrlForPorts(portsForEpoch(epoch), useJiuwenAdapter), {
         signal: AbortSignal.timeout(2500),
       });
       if (!res.ok) continue;
@@ -683,7 +925,7 @@ async function probeHealthSnapshot(url: string): Promise<string | null> {
  */
 async function startupEndpoints(dataDir: string | null): Promise<Endpoints> {
   if (process.env.SD_SHELL_UI_URL || process.env.SD_SHELL_HEALTH_URL) {
-    return { ui: uiUrl(process.env), health: healthUrl(process.env), epoch: null };
+    return { ui: uiUrl(process.env), health: healthUrl(process.env, useJiuwenAdapter), epoch: null };
   }
   const pinned = epochFromEnv(process.env);
   if (pinned !== null) return epochEndpoints(pinned);
@@ -695,7 +937,7 @@ async function startupEndpoints(dataDir: string | null): Promise<Endpoints> {
     }
   } else {
     // Legacy dev path (no wizard state): reuse any healthy stack.
-    const running = await probeHealthyEpoch(fetch);
+    const running = await probeHealthyEpoch(fetch, undefined, undefined, useJiuwenAdapter);
     if (running !== null) {
       log(`reusing already-running stack on port epoch ${running}`);
       return epochEndpoints(running);
@@ -704,7 +946,7 @@ async function startupEndpoints(dataDir: string | null): Promise<Endpoints> {
   // Bind semantics — see isPortBindFree. A TIME_WAIT port must read as busy
   // here or the shell hands start-stack a port the stack's own bind-based
   // fail-fast will reject.
-  const free = await firstFreeEpoch(isPortBindFree);
+  const free = await firstFreeEpoch(isPortBindFree, MAX_PORT_EPOCH, useJiuwenAdapter);
   if (free === null) {
     log(`no free port epoch in 0..${MAX_PORT_EPOCH}; defaulting to epoch 0 and letting the stack report the conflict`);
     return epochEndpoints(0);
@@ -850,6 +1092,9 @@ async function ensureBackend(
       SCIENCE_AGENT_LAZY_JIUWEN: "1",
     };
     Object.assign(process.env, inplaceEnv);
+    // Record the mode the stack is actually spawned with — the loading page's
+    // countdown and copy depend on whether jiuwenswarm blocks the window.
+    lazyJiuwenThisRun = inplaceEnv.SCIENCE_AGENT_LAZY_JIUWEN === "1";
     const extraEnv: NodeJS.ProcessEnv = {
       ...(dataDir ? { SCIENCE_DISCOVERY_DATA_DIR: dataDir } : {}),
       ...stackEnvForPorts(ports, process.env.SCIENCE_AGENT_RUNNER_HOST),
@@ -993,6 +1238,13 @@ function watchStackLiveness(): void {
   const seq = ++stackDeathWatchSeq;
   void handle.exited.then((code) => {
     if (seq !== stackDeathWatchSeq || quitConfirmed || stack !== handle) return;
+    // F1 (review): the updater's stopStack now keeps the handle until its
+    // stop resolved, so the exit it causes arrives while stackStopInFlight is
+    // still true. That exit is a deliberate stop, not a crash — restarting
+    // the backend here would revive it right before the installer swaps the
+    // app. (If the stop fails, the flag drops and the handle stays live, so
+    // a later unexpected exit still recovers.)
+    if (stackStopInFlight) return;
     log(`stack exited unexpectedly while the window was open (exit ${code ?? "unknown"}); recovering`);
     void recoverStackAfterDeath(code);
   });
@@ -1010,13 +1262,21 @@ async function recoverStackAfterDeath(code: number | null): Promise<void> {
   startupFlowInFlight = true;
   backendWatchSeq += 1;    // supersede any startup-timeout watch
   stackDeathWatchSeq += 1; // the restart arms its own fresh watch
-  await startupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
+  await runStartupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
   // A restart that left no live stack means the crash reproduces on boot — do
   // not loop. Surface it and release the lock for a fresh launch instead.
   if (!quitConfirmed && !(stack && stackOwnedByShell && stack.running())) await surfaceBackendDead(code);
 }
 
 async function surfaceBackendDead(code: number | null): Promise<void> {
+  // A specific startup failure (integrity gate, unpack error) was already
+  // shown for this attempt: keep that message — the generic "backend stopped"
+  // copy would overwrite the reason and the reinstall instruction (#2506).
+  if (startupFailureSurfaced) {
+    log("backend dead after a startup failure was already surfaced; keeping that message");
+    app.releaseSingleInstanceLock();
+    return;
+  }
   log("backend recovery failed; surfacing the error and releasing the single-instance lock");
   const summary = summarizeStackFailure(code, stackErrTail);
   // showLoading starts an async loadFile; wait for the fresh loading page to
@@ -1048,6 +1308,16 @@ async function startupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
   // wizard park-time before this moment is user think-time, not startup.
   startupFlowEnteredAt ??= Date.now();
   SD_PERF("startupFlow-enter");
+  // [2506] A retry gets its own chance to surface a failure.
+  startupFailureSurfaced = false;
+  // [issue #2335] Resolve the data dir and the first-run flag BEFORE the
+  // loading page loads. The page reads the flag synchronously while parsing
+  // (preload.firstRun), so deciding it after showLoading() would render the
+  // daily copy on a real first run — the exact reverse of the bug being fixed.
+  // The page's own "connect" stage reporting also needs the step total, which
+  // depends on the same flag.
+  const dataDir = effectiveDataDir(process.env, persistedWizard);
+  provisioningThisRun = !!(packaged && dataDir && needsUnpack(dataDir, packaged.resourcesPath));
   // The window shows the local loading page while we probe and (if needed)
   // cold-start the stack; loadUi replaces it once healthy.
   void showLoading();
@@ -1058,10 +1328,6 @@ async function startupFlow(proxyEnv: NodeJS.ProcessEnv | null): Promise<void> {
   // settings row is where the user reads it. The per-run confirmation door
   // stays armed regardless.
   SD_PERF("seatbelt-probe-prewired");
-  // Resolve the data dir first so the "connect" stage already reports the
-  // correct step total (first run = 10 steps, daily = 8).
-  const dataDir = effectiveDataDir(process.env, persistedWizard);
-  provisioningThisRun = !!(packaged && dataDir && needsUnpack(dataDir, packaged.resourcesPath));
   pushStage("connect");
   const endpoints = await startupEndpoints(dataDir);
   SD_PERF("startupEndpoints-done", `epoch=${endpoints.epoch ?? "env"} ui=${endpoints.ui}`);
@@ -1092,6 +1358,47 @@ ipcMain.handle("sd-shell:build-identity", () => buildIdentity(
   { appVersion: app.getVersion(), platform: process.platform },
 ));
 
+ipcMain.on("sd-shell:first-run", (event) => {
+  // Synchronous by design: the loading page reads this while parsing, before
+  // its onLoadingStage listener exists (see preload.firstRun). Answering from
+  // the memoised flags keeps it off the loadFile critical path.
+  //
+  // Returns the copy alongside the flag so the page has ONE source for its
+  // strings (loadingCopy) instead of duplicating them in the markup — the
+  // duplication is what makes the two halves drift apart.
+  event.returnValue = { firstRun: provisioningThisRun, copy: loadingCopyThisRun() };
+});
+
+// One-click access to the shell log (first-run failures were undiagnosable
+// without it). Opens <install>\logs in packaged builds — shell.log and
+// install-diagnostics.log live there together. Service logs stay under
+// <dataDir>\logs.
+//
+// [2506] Registered at MODULE scope, not inside registerWizardIpc(): the
+// loading page shows this button on every "error" stage (preload.ts exposes
+// wizard.openLogs on every page), and the daily branch never calls
+// registerWizardIpc — so the integrity banner's "打开日志" was an inert
+// channel on exactly the failing start it was written for.
+ipcMain.handle("sd-shell:wizard-open-logs", async () => {
+  const dir = shellLogDir();
+  mkdirSync(dir, { recursive: true });
+  // openPath failures are silent (returns an error string instead of
+  // throwing), which once left a tester with zero feedback after clicking
+  // the open-logs button. Surface them: the message names the folder so
+  // the tester can still reach it by hand.
+  const err = await electronShell.openPath(dir);
+  if (err) {
+    log(`open logs folder FAILED: ${dir} (${err})`);
+    dialog.showErrorBox(
+      "打开日志失败",
+      `无法打开日志目录：\n${dir}\n\n${err}\n\n可手动打开上述路径查看 shell.log 与 install-diagnostics.log。`,
+    );
+    return dir;
+  }
+  logToDisk(`logs folder opened: ${dir} (service logs: ${join(effectiveDataDir(process.env, wizardData) ?? "?", "logs")})`);
+  return dir;
+});
+
 ipcMain.handle("sd-shell:retry-backend", () => {
   if (startupFlowInFlight || wizardMode) return;
   startupFlowInFlight = true;
@@ -1099,7 +1406,7 @@ ipcMain.handle("sd-shell:retry-backend", () => {
   stackRestartAttempts = 0; // a manual retry is a fresh recovery budget
   clearStackStableTimer();
   log("retry requested from the loading page");
-  void startupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
+  void runStartupFlow(startupProxyEnv).finally(() => { startupFlowInFlight = false; });
 });
 
 // The renderer pulls the current JiuwenSwarm state once on mount because
@@ -1119,7 +1426,7 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
     && (wizardBackend.status === "starting" || wizardBackend.status === "healthy")) return;
 
   if (process.env.SD_SHELL_UI_URL || process.env.SD_SHELL_HEALTH_URL) {
-    currentEndpoints = { ui: uiUrl(process.env), health: healthUrl(process.env), epoch: null };
+    currentEndpoints = { ui: uiUrl(process.env), health: healthUrl(process.env, useJiuwenAdapter), epoch: null };
     wizardBackendDir = dataDir;
     wizardBackend = { status: "healthy", epoch: null };
     return;
@@ -1153,13 +1460,13 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
       // signal stronger against pid reuse.
       const anyBound = !(await isPortFree(p.publicPort))
         || !(await isPortFree(p.runnerPort))
-        || !(await isPortFree(p.legacyPort))
+        || (useJiuwenAdapter && !(await isPortFree(p.legacyPort)))
         || !(await isPortFree(p.memoryGraphPort))
         || !(await isPortFree(p.evolvePort));
       if (anyBound) {
         currentEndpoints = epochEndpoints(wizardData.epoch);
         log(`wizard: waiting for recorded spawn (pid ${wizardData.stackPid}, epoch ${wizardData.epoch})`);
-        if (await waitHealthy(healthUrlForPorts(p), WIZARD_BACKEND_TIMEOUT_MS, fetch)) {
+        if (await waitHealthy(healthUrlForPorts(p, useJiuwenAdapter), WIZARD_BACKEND_TIMEOUT_MS, fetch)) {
           settle("healthy", wizardData.epoch);
           return;
         }
@@ -1190,7 +1497,7 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
     }
     // Bind semantics (isPortBindFree) — same reasoning as startupEndpoints;
     // the wizard's fresh spawn must not get a TIME_WAIT port.
-    const free = await firstFreeEpoch(isPortBindFree);
+    const free = await firstFreeEpoch(isPortBindFree, MAX_PORT_EPOCH, useJiuwenAdapter);
     const epoch = free ?? 0;
     const ports = portsForEpoch(epoch);
     const loopbackGuard: NodeJS.ProcessEnv = proxyEnv ? {} : {
@@ -1208,6 +1515,9 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
       SCIENCE_AGENT_LAZY_JIUWEN: "1",
     };
     Object.assign(process.env, inplaceEnv);
+    // Record the mode the stack is actually spawned with — the loading page's
+    // countdown and copy depend on whether jiuwenswarm blocks the window.
+    lazyJiuwenThisRun = inplaceEnv.SCIENCE_AGENT_LAZY_JIUWEN === "1";
     const extraEnv: NodeJS.ProcessEnv = {
       SCIENCE_DISCOVERY_DATA_DIR: dataDir,
       ...stackEnvForPorts(ports, process.env.SCIENCE_AGENT_RUNNER_HOST),
@@ -1237,7 +1547,7 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
     // the health port for the full 1200s budget while start-stack had
     // already fail-fasted (observed: 654s frozen on "step 8" with zero
     // feedback). The stderr tail names the failing step.
-    const up = await waitHealthyOrExited(handle, healthUrlForPorts(ports), WIZARD_BACKEND_TIMEOUT_MS, fetch);
+    const up = await waitHealthyOrExited(handle, healthUrlForPorts(ports, useJiuwenAdapter), WIZARD_BACKEND_TIMEOUT_MS, fetch);
     if (up.kind === "healthy") {
       settle("healthy", epoch);
       log(`wizard: backend healthy on epoch ${epoch}`);
@@ -1262,7 +1572,7 @@ async function startWizardBackend(dataDir: string, proxyEnv: NodeJS.ProcessEnv |
     // component checks), so one final snapshot names the state for field
     // debugging — "starting" vs "unreachable" vs a component-level answer,
     // no data-dir api.log needed.
-    const snapshot = await probeHealthSnapshot(healthUrlForPorts(ports));
+    const snapshot = await probeHealthSnapshot(healthUrlForPorts(ports, useJiuwenAdapter));
     log(`wizard: final health probe: ${snapshot}`);
     settle(
       "failed",
@@ -1317,6 +1627,24 @@ function registerWizardIpc(proxyEnv: NodeJS.ProcessEnv | null): void {
   ipcMain.handle("sd-shell:wizard-confirm-dir", async (_event, path: unknown) => {
     const clean = String(path ?? "").trim();
     if (!clean) return { ok: false, message: "路径不能为空。" };
+    // [SD-PERF-③] The START of the no-user-data cold start. The owner hand-
+    // times this span from the click on 「下一步」 to 「自定义模型配置」 appearing
+    // (18 s on the 2026-12-14 install), and neither end existed as an event:
+    // `wizard-mode-enter` fires when the wizard OPENS (before the user reads
+    // or types anything) and `UI-PAINTED` fires at the far end, so subtracting
+    // the two folded in however long a person sat on the wizard page.
+    //
+    // Stamped here, at the top of the handler, because this is the moment the
+    // click has actually reached the main process — the renderer's own click
+    // handler runs before the IPC round trip and would date the line earlier
+    // than the work it measures.
+    //
+    // The path is NOT interpolated verbatim: it is renderer-supplied text, and
+    // a value carrying a newline would let the renderer forge a second `[perf]`
+    // line in shell.log — the exact shape the `screen` whitelist on
+    // `sd-shell:ui-painted` refuses. Newlines become spaces and the value is
+    // length-capped, which keeps the line greppable and single.
+    SD_PERF("wizard-next-click", `dataDir=${clean.replace(/[\r\n]+/g, " ").slice(0, 260)}`);
     const check = probeDataDir(clean, installRootForWizard());
     if (!check.ok) return { ok: false, message: check.reason ?? "目录不可用。" };
     // Confirm-time creation: the input probe is deliberately mkdir-free
@@ -1349,35 +1677,11 @@ function registerWizardIpc(proxyEnv: NodeJS.ProcessEnv | null): void {
     wizardMode = false;
     startupProxyEnv = proxyEnv;
     startupFlowInFlight = true;
-    void Promise.resolve(startupFlow(proxyEnv)).finally(() => { startupFlowInFlight = false; });
+    void runStartupFlow(proxyEnv).finally(() => { startupFlowInFlight = false; });
     return { ok: true, takeover: true };
   });
 
   ipcMain.handle("sd-shell:wizard-backend-status", () => wizardBackend);
-
-  // One-click access to the shell log (first-run failures were
-  // undiagnosable without it). Opens <install>\logs in packaged builds —
-  // shell.log and install-diagnostics.log live there together.
-  // Service logs stay under <dataDir>\logs.
-  ipcMain.handle("sd-shell:wizard-open-logs", async () => {
-    const dir = shellLogDir();
-    mkdirSync(dir, { recursive: true });
-    // openPath failures are silent (returns an error string instead of
-    // throwing), which once left a tester with zero feedback after clicking
-    // the open-logs button. Surface them: the message names the folder so
-    // the tester can still reach it by hand.
-    const err = await electronShell.openPath(dir);
-    if (err) {
-      log(`open logs folder FAILED: ${dir} (${err})`);
-      dialog.showErrorBox(
-        "打开日志失败",
-        `无法打开日志目录：\n${dir}\n\n${err}\n\n可手动打开上述路径查看 shell.log 与 install-diagnostics.log。`,
-      );
-      return dir;
-    }
-    logToDisk(`logs folder opened: ${dir} (service logs: ${join(effectiveDataDir(process.env, wizardData) ?? "?", "logs")})`);
-    return dir;
-  });
 
   ipcMain.handle("sd-shell:wizard-backend-retry", (_event, path: unknown) => {
     const dir = String(path ?? wizardData.dataDir ?? "").trim();
@@ -1617,23 +1921,35 @@ function createWindow(): void {
   // on the dead error page until a manual reload. Retry the same URL (token
   // fragment included) until the adapter binds or the budget runs out; then
   // fall back to the loading page, which offers a manual retry.
-  let uiLoadRetries = 0;
-  mainWindow.webContents.on("did-finish-load", () => { uiLoadRetries = 0; });
-  mainWindow.webContents.on("did-fail-load", (_e, code, desc, url, isMainFrame) => {
+  const window = mainWindow;
+  window.webContents.on("did-finish-load", () => {
+    // [W41] Re-send the card: the updater's first push fires before this
+    // page (and therefore the overlay's listener) exists. Also covers a
+    // reload — the phase lives in the main process, so the card comes back
+    // exactly as it was, without re-checking the feed. A window that has
+    // been replaced no longer speaks for the UI, so it stays out.
+    if (window === mainWindow && lastUpdateCard) {
+      window.webContents.send("sd-shell:update-card", lastUpdateCard);
+    }
+  });
+  window.webContents.on("did-fail-load", (_e, code, desc, url, isMainFrame) => {
     logToDisk(`[renderer:load-fail] ${code} ${desc} ${url}`);
-    if (!currentEndpoints || !shouldRetryUiLoad(code, url, isMainFrame === true, currentEndpoints.ui)) return;
+    if (window !== mainWindow || !currentEndpoints || !shouldRetryUiLoad(code, url, isMainFrame === true, currentEndpoints.ui)) return;
     if (uiLoadRetries >= UI_LOAD_RETRY_LIMIT) {
       logToDisk(`[renderer:load-fail] ui origin still refusing after ${uiLoadRetries} retries; back to loading page`);
-      void showLoading();
-      pushStage("error", "界面服务未能就绪。可点击「重试」重新连接；若持续失败请查看日志。");
+      // Pass the initial error with the navigation so it survives an aborted
+      // Chromium error-page load and is rendered without waiting for IPC.
+      void showLoading(true).catch(() => { /* the window may have closed during navigation */ });
       return;
     }
+    if (uiLoadRetryTimer) return;
     uiLoadRetries += 1;
     const waitMs = uiLoadRetryDelayMs(uiLoadRetries);
     logToDisk(`[renderer:load-fail] ui origin not up yet; retry #${uiLoadRetries} in ${waitMs}ms`);
-    setTimeout(() => {
-      if (!mainWindow || quitConfirmed) return;
-      void mainWindow.loadURL(url);
+    uiLoadRetryTimer = setTimeout(() => {
+      uiLoadRetryTimer = undefined;
+      if (window !== mainWindow || quitConfirmed) return;
+      navigateUi(window, url);
     }, waitMs);
   });
   if (state.maximized) mainWindow.maximize();
@@ -1651,7 +1967,7 @@ function createWindow(): void {
       width, height, x, y, maximized: mainWindow?.isMaximized() === true,
     });
   });
-  mainWindow.on("closed", () => { mainWindow = null; });
+  mainWindow.on("closed", () => { resetUiLoadRetries(); mainWindow = null; });
 }
 
 /**
@@ -1742,7 +2058,93 @@ ipcMain.handle("sd-shell:save-token", async (_event, token: string) => {
 // follow it (the original consumer — the fail-closed page — is retired;
 // the handler keeps the bridge contract stable and mirrors best-effort).
 ipcMain.handle("sd-shell:report-locale", (_event, locale: unknown) => {
-  if (locale === "zh-CN" || locale === "en") writeShellLocale(locale);
+  if (locale === "zh-CN" || locale === "en") {
+    writeShellLocale(locale);
+    // [W41] A language switch repaints the visible update card with the new
+    // copy — the update surface is shell-owned, so the SPA's choice has to
+    // reach it explicitly. No-op while nothing is offered.
+    updateCardRepaint?.();
+  }
+  return true;
+});
+
+// [W41] The card overlay's two buttons, from the shell overlay (preload.ts).
+// Both are fire-and-forget: the updater owns the phase machine and pushes
+// the new model back, so the renderer never holds update state of its own.
+ipcMain.handle("sd-shell:update-card-action", () => {
+  updateCardAction?.();
+  return true;
+});
+ipcMain.handle("sd-shell:update-card-dismiss", () => {
+  updateCardDismiss?.();
+  return true;
+});
+/** Pull once on mount — the overlay subscribes after the first push. */
+ipcMain.handle("sd-shell:update-card-get", () => lastUpdateCard);
+
+// [W42] 设置 › 通用 ›「检查更新」. The click records "checking" immediately so
+// the page can paint a pending state, then the updater's onCheckResult
+// overwrites it. Both halves live here because the probe resolves in the
+// main process; the renderer only asks and then polls once.
+ipcMain.handle("sd-shell:update-check-now", () => {
+  if (updateCheckNow === null) {
+    // Dev build / updater not armed: answer honestly rather than pretending.
+    return { kind: "error", reason: "inactive" } satisfies CheckResult;
+  }
+  lastCheckResult = null;
+  lastCheckStep = null;
+  updateCheckNow();
+  return null;
+});
+ipcMain.handle("sd-shell:update-check-result", () => lastCheckResult);
+// [W45] Step of the running check, for the settings row's narration. Null
+// once the verdict landed, so the renderer stops narrating on its own without
+// a second piece of state to keep in sync.
+ipcMain.handle("sd-shell:update-check-progress", () => lastCheckStep);
+// Option A: 设置 › 关于 › 更新渠道. The setter is registered by
+// setupAutoUpdate; dev builds (updater not armed) still persist the choice.
+ipcMain.handle("sd-shell:update-channel-get", () => updateChannelStore.read());
+ipcMain.handle("sd-shell:update-channel-set", (_event, value: unknown) => {
+  const channel = parseUpdateChannel(value);
+  if (channel === null) throw new Error(`invalid update channel: ${String(value)}`);
+  if (updateChannelSet !== null) return updateChannelSet(channel);
+  updateChannelStore.write(channel);
+  return { ok: true, channel };
+});
+
+// [SD-PERF] The renderer says "the loading page is gone, the first real
+// screen is drawn" — the moment a user would call "the app is open". This is
+// the only event that marks it: `loadUi-loadURL` is stamped BEFORE navigateUi
+// and therefore marks the moment the UI ADDRESS started loading, after which
+// the frontend still fetches its bundle plus /api/models, /api/settings and
+// /api/providers. `AGENT-READY` is the other end of the same launch but means
+// "the agent cluster is reachable" — a different question, answered by an
+// independent poll (watchAgentReady) that runs in parallel with loadUi.
+//
+// The pair is deliberately shell-domain and same-origin as module-load, so
+// `ui-ready` subtracts offsets exactly (no wall-clock crossing). Once per
+// launch: a window reload re-renders the SPA and the renderer reports again,
+// so only the FIRST report in this process is stamped — the second belongs to
+// a reload, and `real-install-report.mjs` already cuts reload tails at the
+// second `loadUi`. Reporting twice would put a second UI-PAINTED after the
+// first launch's pair and let the reader misread it.
+let uiPaintedReported = false;
+ipcMain.handle("sd-shell:ui-painted", (_event, screen?: unknown) => {
+  if (uiPaintedReported) return true;
+  uiPaintedReported = true;
+  // WHICH screen was painted rides along, because the two usable boot states
+  // answer two different measurements. A machine with NO user data lands on
+  // 「自定义模型配置」 (`setup`) and a warm start lands on the workspace
+  // (`ready`); the owner's two hand-timed cold starts stop at those two
+  // different screens (18 s to the model-config page, 15.04 s to the chat UI).
+  // Without the label a single `UI-PAINTED` cannot tell them apart, and a
+  // no-data run's number would be read as a warm-start number.
+  //
+  // `screen` is untrusted renderer input, so it is whitelisted rather than
+  // interpolated: a renderer that sent a newline could otherwise forge a line
+  // in shell.log.
+  const which = screen === "setup" || screen === "ready" ? screen : "unknown";
+  SD_PERF("UI-PAINTED", `screen=${which}`);
   return true;
 });
 
@@ -2189,12 +2591,120 @@ ipcMain.handle("sd-shell:export-history-forget", async (_event, id: unknown) => 
   return { ok: exportHistory().forget(id) };
 });
 
+// --- external Project folders (issue #2142) -----------------------------------
+// The renderer never supplies a path of its own choosing to open: it may ask
+// for a native folder picker, and it may open a folder this process handed out
+// earlier (or one inside the current data dir). The server still validates the
+// folder before a Project uses it; this list only keeps "open in file manager"
+// from becoming an arbitrary-path primitive.
+interface RegisteredExternalRoots { roots: string[] }
+function registeredExternalRootsPath(): string {
+  return join(app.getPath("userData"), "external-workspaces.json");
+}
+function readRegisteredExternalRoots(): Set<string> {
+  try {
+    const parsed = JSON.parse(readFileSync(registeredExternalRootsPath(), "utf8")) as Partial<RegisteredExternalRoots>;
+    return new Set((Array.isArray(parsed.roots) ? parsed.roots : []).filter((root): root is string => typeof root === "string" && isAbsolute(root)));
+  } catch {
+    return new Set();
+  }
+}
+const registeredExternalRoots = readRegisteredExternalRoots();
+function saveRegisteredExternalRoots(): void {
+  try {
+    writeFileSync(registeredExternalRootsPath(), JSON.stringify({ roots: [...registeredExternalRoots] }, null, 2), "utf8");
+  } catch (error) {
+    log(`external folder registry could not be saved: ${String(error)}`);
+  }
+}
+function pathIsInside(path: string, parent: string): boolean {
+  const candidate = relative(parent, path);
+  return candidate === ""
+    || (candidate !== ".." && !candidate.startsWith(`..${sep}`) && !isAbsolute(candidate));
+}
+function registerExternalRoot(real: string): void {
+  if (registeredExternalRoots.has(real)) return;
+  registeredExternalRoots.add(real);
+  saveRegisteredExternalRoots();
+}
+
+ipcMain.handle("sd-shell:workspace-pick", async () => {
+  if (!mainWindow) return null;
+  const picked = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory", "createDirectory"] });
+  const chosen = picked.canceled ? undefined : picked.filePaths[0];
+  if (!chosen) return null;
+  try {
+    const real = await realpath(chosen);
+    registerExternalRoot(real);
+    return { path: real };
+  } catch {
+    return null;
+  }
+});
+
+ipcMain.handle("sd-shell:storage-open", async (_event, target: unknown) => {
+  if (typeof target !== "string" || !target.trim()) return { ok: false, reason: "invalid" };
+  let real: string;
+  try {
+    real = await realpath(target);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  const dataDir = effectiveDataDir(process.env, wizardData);
+  const allowed = (dataDir !== null && pathIsInside(real, resolve(dataDir)))
+    || [...registeredExternalRoots].some((root) => pathIsInside(real, root));
+  if (!allowed) return { ok: false, reason: "not-authorized" };
+  const failure = await electronShell.openPath(real);
+  return failure ? { ok: false, message: failure, reason: "unopenable" } : { ok: true };
+});
+
+// --- local read-only context (issue #2054) ----------------------------------
+// Paths are chosen only through the native dialogs and remembered by the main
+// process; the renderer gets narrowed IPC results (names, sizes, missing/bad
+// path reasons) and never receives Node fs. The sandbox read-only mount chain
+// remains #1767's; this handler owns selection and file-manager reveal only.
+let localContextService: LocalContextService | undefined;
+function localContext(): LocalContextService {
+  if (!localContextService) {
+    localContextService = createLocalContextService({
+      dialog,
+      getWindow: () => mainWindow,
+      log: (line) => log(`[local-context] ${line}`),
+      registryDir: app.getPath("userData"),
+      shell: electronShell,
+    });
+  }
+  return localContextService;
+}
+ipcMain.handle("sd-shell:local-context-pick-files", () => localContext().pickFiles());
+ipcMain.handle("sd-shell:local-context-pick-folder", () => localContext().pickFolder());
+ipcMain.handle("sd-shell:local-context-list-folder", (_event, target: unknown) => localContext().listFolder(target));
+ipcMain.handle("sd-shell:local-context-reveal", (_event, target: unknown) => localContext().reveal(target));
+
 const appStartAt = Date.now();
 void app.whenReady().then(async () => {
   // Second instance that failed to take the lock: it called app.quit() at
   // module load; never start windows/stack in a process that is leaving.
   if (!gotSingleInstanceLock) return;
+  // Issue #2610: before anything else, check whether the last quit handed
+  // the bundle to Squirrel's ShipIt. A fresh marker means the swap is still
+  // running: exit at once (no window, no backend) so ShipIt does not abort.
+  if (checkInstallMarkerEarly() === "exiting") {
+    app.exit(0);
+    return;
+  }
   SD_PERF("app-ready", `sinceModuleLoad=${Date.now() - sdPerfT0}ms`);
+  // A suspended machine does not run the renderer's refresh timer, so the
+  // access token can expire while the machine sleeps. Tell every window to
+  // renew as soon as the OS reports the session is usable again; the renderer
+  // owns the account session and its provider write.
+  const broadcastSessionWake = () => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send("sd-shell:session-wake");
+    }
+  };
+  powerMonitor.on("resume", broadcastSessionWake);
+  powerMonitor.on("unlock-screen", broadcastSessionWake);
   // Be explicit that renderer traffic follows the OS system proxy
   // (Chromium default, stated here so no one "fixes" it to direct; the
   // system source differs per platform — registry on win32, scutil on
@@ -2386,39 +2896,44 @@ void app.whenReady().then(async () => {
   buildTray();
   createWindow();
   SD_PERF("window-created");
+  // macOS Option A updater recovery: a failed/interrupted swap can leave
+  // `<App>.app.old-<pid>` or `.update-<pid>` beside the bundle. Sweep them
+  // asynchronously through original-fs AFTER the first window exists so a
+  // multi-thousand-file deletion cannot block launch/paint; best-effort and
+  // logged, never fatal.
+  if (IS_DARWIN && app.isPackaged) {
+    void cleanupStaleMacUpdateBundles(process.execPath, log).catch((error) => {
+      log(`update: startup cleanup failed: ${String(error)}`);
+    });
+  }
 
-  // Auto-update (B4-3, F11 conservative policy — D4 §5): armed only in
-  // packaged builds; the update-source URL comes from the publish section
-  // embedded by electron-builder (B4-2's yml block is the frozen truth).
-  // Dev builds never hit the feed.
+  // Auto-update (Option A): armed only in packaged builds; the check reads
+  // the OBS release.yaml manifest instead of electron-updater's frozen feed.
+  // The channel (正式版 / 开发版) comes from the user's About-page choice.
+  // Dev builds never hit the manifest.
   if (updateEnabled(app.isPackaged)) {
+    const releaseUpdater = createReleaseUpdater({
+      channel: () => updateChannelStore.read(),
+      readIdentity: readInstalledIdentity,
+      appVersion: () => app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      userDataDir: app.getPath("userData"),
+      log,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => net.fetch(input as never, init as never)) as typeof fetch,
+      quitApp: () => app.quit(),
+      // The swap clears the in-flight marker as soon as both renames succeed;
+      // app/build identity comparison is only the fallback if clearing fails.
+      clearInstallMarker: () => fileInstallMarkerStore(app.getPath("userData")).clear(),
+    });
     setupAutoUpdate({
       app,
-      autoUpdater,
+      autoUpdater: releaseUpdater,
       log,
-      prompt: async version => {
-        const answer = await dialog.showMessageBox({
-          type: "info",
-          title: "ScienceDiscovery 更新",
-          message: `新版本 ${version} 可用`,
-          detail: "下载并安装更新？你可以稍后再装——检查会定期重新提醒。",
-          buttons: ["下载并安装", "暂不更新"],
-          defaultId: 0,
-          cancelId: 1,
-          noLink: true,
-        });
-        return answer.response === 0;
-      },
-      notify: (kind, detail) => {
-        log(`update: ${kind} ${detail}`);
-        if (Notification.isSupported() && mainWindow) {
-          const body = kind === "downloading" ? `正在下载新版本 ${detail}…`
-            : kind === "ready" ? "更新已就绪，即将重启安装"
-            : kind === "drain-blocked" ? detail
-            : `更新失败：${detail}`;
-          new Notification({ title: "ScienceDiscovery 更新", body }).show();
-        }
-      },
+      // [W41] The ready card replaces the old modal prompt. The main process
+      // owns the model; the renderer (shell overlay in preload.ts) paints it.
+      onCard: (model) => { pushUpdateCard(model); },
+      locale: () => readShellLocale(),
       stackFacts: () => ({
         // F9: a reused (not spawned) backend is just as live — the drain
         // gate must block on it too, or the update swaps the .app under a
@@ -2429,20 +2944,30 @@ void app.whenReady().then(async () => {
       stopStack: async () => {
         const s = stack;
         if (s && stackOwnedByShell) {
-          stack = null;
           stackStopInFlight = true;
-          try { await s.stop(); } finally { stackStopInFlight = false; }
+          try {
+            await s.stop();
+            // F1 (review): the handle goes only once the stop SUCCEEDED. If
+            // stop() rejects the backend is still up — dropping the handle on
+            // entry would make stackFacts().hasHandle false, and the next
+            // click's drain gate would read "nothing running" and install
+            // over the live tree.
+            if (stack === s) stack = null;
+          } finally { stackStopInFlight = false; }
           return;
         }
         if (externalStackAlive) {
           // F9: the stack survived a previous shell (crash / force-quit) and
           // this session reused it. Stop it by pid so the install cannot
-          // race a live python tree. The flag clears optimistically; a
-          // still-healthy backend on the next start just re-marks it.
+          // race a live python tree. F1 (review): the flag clears only after
+          // the stop succeeded; a rejected stop keeps it set, so the gate
+          // still blocks a retry.
           const healthPort = parseInt(new URL(currentEndpoints?.health ?? "http://127.0.0.1:4410/api/health").port || "4410", 10);
           stackStopInFlight = true;
-          try { await stopExternalStack(healthPort, log); }
-          finally { stackStopInFlight = false; externalStackAlive = false; }
+          try {
+            await stopExternalStack(healthPort, log);
+            externalStackAlive = false;
+          } finally { stackStopInFlight = false; }
         }
       },
       // F8: "drain gate blocked" must not be a dead end — offer the stop-
@@ -2450,13 +2975,16 @@ void app.whenReady().then(async () => {
       // gone → the updater's pending install fires (visible restart).
       // F15: 「暂不安装」 → dropPending so the 6h checks resume (the
       // update re-offers next check) instead of freezing the session.
-      onDrainBlocked: (message) => {
+      onDrainBlocked: (reason) => {
+        // Issue #2546 small issue 3: the whole dialog copy (title, message,
+        // detail, buttons) follows the shell language, not only the message.
+        const copy = drainBlockedDialog(reason, readShellLocale(), IS_DARWIN);
         void dialog.showMessageBox(mainWindow!, {
           type: "warning",
-          title: "ScienceDiscovery 更新",
-          message: message,
-          detail: "选择「停止并安装」将停止后端进程并立即重启安装更新；选「暂不安装」将在下次检查时再次提醒。",
-          buttons: ["暂不安装", "停止并安装"],
+          title: copy.title,
+          message: copy.message,
+          detail: copy.detail,
+          buttons: copy.buttons,
           defaultId: 1,
           cancelId: 0,
           noLink: true,
@@ -2472,6 +3000,41 @@ void app.whenReady().then(async () => {
       },
       registerDrainRetry: (retry) => { drainRetryInstall = retry; },
       registerDrainDismiss: (dismiss) => { drainDropPending = dismiss; },
+      // [W41] The card's two buttons, routed from the renderer over IPC.
+      registerCardAction: (action) => { updateCardAction = action; },
+      registerCardDismiss: (dismiss) => { updateCardDismiss = dismiss; },
+      registerCardRepaint: (repaint) => { updateCardRepaint = repaint; },
+      // Design D2 place 1: "the user closed this version" outlives the
+      // session, so a restart does not bring a closed card back.
+      dismissStore: fileDismissStore(app.getPath("userData")),
+      // [W42] 设置 › 通用 ›「检查更新」. The result is stored so the page can
+      // pull it right after the click returns; a manual check is silent in
+      // the log-only sense the periodic one is, so this is the only channel.
+      registerCheckNow: (checkNow) => { updateCheckNow = checkNow; },
+      // Option A: About › 更新渠道. The setter owns channel persistence,
+      // resets any old-channel offer, and immediately re-checks the new one.
+      channelStore: updateChannelStore,
+      registerChannelSetter: (setter) => { updateChannelSet = setter; },
+      onCheckResult: (result) => {
+        // Clear the step in the SAME assignment as the verdict: the renderer
+        // reads both, and a verdict paired with a leftover step would keep the
+        // row narrating a request that already finished.
+        lastCheckStep = null;
+        lastCheckResult = result;
+      },
+      onCheckProgress: (step) => { lastCheckStep = step; },
+      // Issue #2610: macOS closes the app and swaps the bundle under ShipIt
+      // with no window for about a minute — the dialog copy says so, the
+      // install is recorded in a marker and announced before quitAndInstall,
+      // and a stale marker turns into the 「上次更新未完成」 note.
+      platform: IS_DARWIN ? "darwin" : "win32",
+      onInstallHandoff: () => { notifyInstallInProgress(); },
+      installMarkerStore: fileInstallMarkerStore(app.getPath("userData")),
+      readBuildIdentity: () => {
+        const installed = readInstalledIdentity();
+        return { repoCommit: installed.repoCommit, builtAt: installed.builtAt };
+      },
+      initialInstallAborted: installAbortedThisSession,
     });
   }
 
@@ -2490,23 +3053,64 @@ void app.whenReady().then(async () => {
     void mainWindow?.loadFile(join(distDir, "wizard.html"));
     SD_PERF("wizard-mode-enter");
   } else {
+    // The signed-in SPA can reopen model setup after the shell wizard is done.
+    // Its Back action still runs the environment check. Read the current
+    // backend here rather than the retired wizard's idle/spawn state.
+    ipcMain.handle("sd-shell:wizard-backend-status", async () => {
+      const endpoints = currentEndpoints;
+      const healthy = endpoints ? await waitHealthy(endpoints.health, 1_000, fetch) : false;
+      return { status: healthy ? "healthy" : startupFlowInFlight ? "starting" : "failed", epoch: endpoints?.epoch ?? null };
+    });
+    ipcMain.handle("sd-shell:wizard-self-check", async () => {
+      const base = wizardApiBase();
+      if (!base) throw new Error("后端尚未就绪，请稍候重试。");
+      const token = readToken(effectiveDataDir(process.env, persistedWizard)) ?? "";
+      return runSelfCheck(base, token, wizardRunnerBase(), fetch);
+    });
     // The window shows the local loading page while we probe and (if needed)
     // cold-start the stack; loadUi replaces it once healthy.
     // Extracted into startupFlow so the loading page's retry button reruns
     // the exact same flow.
     startupProxyEnv = proxyEnv;
     startupFlowInFlight = true;
-    await startupFlow(proxyEnv).finally(() => { startupFlowInFlight = false; });
+    await runStartupFlow(proxyEnv).finally(() => { startupFlowInFlight = false; });
   }
 
   app.on("activate", () => openMainWindow());
-});
+}).catch((err) => surfaceStartupFailure(err));
+// [2506 F2] The whole ready handler is covered, not just startupFlow: a throw
+// from the tray/window setup or the wizard IPC registration used to land in
+// the unhandledRejection net below with no reason surfaced. With this catch in
+// place that net is a last resort rather than the primary path — and it stays
+// log-only on purpose (Electron reports a main-process rejection without
+// exiting; the listener only routes it to shell.log instead of the console).
 
 app.on("window-all-closed", () => {
   // win32 convention: stay alive in tray until the user quits from the
   // tray. darwin: stay alive too — Dock icon + backend keep running; the
   // activate handler recreates the window (decision in shell-platform.ts).
   if (shouldQuitOnAllWindowsClosed(IS_DARWIN ? "darwin" : "win32", tray !== null)) app.quit();
+});
+
+if (IS_DARWIN) {
+  process.on("SIGTERM", () => {
+    if (quitConfirmed) return;
+    quitConfirmed = true;
+    app.quit();
+  });
+}
+
+// [2506] Last-resort reporting: a main-process rejection with no handler of
+// its own used to exist only in the console the packaged app hides. Log it —
+// shell.log is what the loading page's "打开日志" opens, and what a support
+// report can carry. Startup rejections are already caught by runStartupFlow;
+// this net is for the rest and deliberately does not touch the loading page
+// (it may be a healthy window at that point). No uncaughtException twin on
+// purpose: installing one suppresses Node's crash-and-exit, leaving a broken
+// main process alive.
+process.on("unhandledRejection", (reason) => {
+  const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+  log(`unhandledRejection: ${detail}`);
 });
 
 app.on("will-quit", event => {

@@ -30,11 +30,15 @@ Installation, building and starting the workbench do not require a usable local 
 
 Each Runner probes its own executable and sandbox profile. Authenticated `GET /health` includes `execution` with `instanceId`, `checkedAt`, dependency availability, sandbox usability, readiness and a diagnostic reason. Authenticated `GET /execution-capability` reads the cached report; `POST` refreshes it after repair, including the shared sandbox profile cache. API exposes these operations at `/api/runners/{runnerId}/execution-capability`. Older Runners without this endpoint have unknown readiness and must be upgraded, not assumed safe.
 
-Runner settings show readiness and a **Recheck** button. The Agent can call `check_runner(runner_id?)` to refresh the same target-side capability report without using a sandbox. This tool is diagnostic only: it does not execute code or request user input. An unavailable pre-dispatch execution returns `RUNNER_UNAVAILABLE`, `dispatched: false`, an `operationId`, diagnostics and repair suggestions. The call is finished, not queued. The Agent chooses to continue other work, explain the blocker and finish, or explicitly call `wait_for_runner(operation_id)`.
+Runner settings show readiness and a **Recheck** button. The Agent can call `check_runner(runner_id?)` to refresh the target-side capability report without using a sandbox. This tool is diagnostic only: it does not execute code or request user input.
 
-When the Agent chooses to wait for the user's decision, it must call the waiting tool; a final response saying “paused” does not create a pending operation. Displaying the card does not repair, install, switch machines or execute code, so showing requested choices does not require extra confirmation even when those actions are prohibited. Those user constraints still apply after a decision is returned. The framework does not force every Runner failure into a waiting state.
+Session `runnerRecovery` selects pre-dispatch failure handling, and applies to the main Agent and its children. Omitted or `"fail"` preserves immediate `RUNNER_UNAVAILABLE` results without an automatic card; the Agent can explain the blocker and finish, continue unrelated work, or explicitly use `wait_for_runner`. Set `runnerRecovery: "ask"` through Session creation or `PATCH /api/sessions/{sessionId}` to opt in for subsequent runs. This is separate from execution authorization and has no settings UI.
 
-Only `wait_for_runner` creates a conversation card and pauses the Agent's external-wait deadlines. The card identifies the Agent and attempted operation and offers repair/recheck, an available authorized Runner, or cancel-operation. Each operation has its own decision. All choices return to the Agent; retry and switch perform a fresh check but **never execute or replay code**. The Agent must issue a new execution call, preparing inputs and environments if the Runner changed. A failed recheck returns diagnostics; waiting again requires another explicit Agent call. There is no automatic repair polling. Run cancellation, process shutdown or a ten-minute decision timeout clears the wait. Cards survive browser reloads via `GET /api/sessions/{sessionId}/execution-blocks`; responses use `POST /api/sessions/{sessionId}/execution-blocks/{id}`. These are in-memory waits, not recovery across API restarts. Repeated/stale responses cannot dispatch code. Runner settings periodically read the cached report so Agent-initiated checks are reflected there too.
+With `"ask"`, when execution readiness fails before dispatch, the framework automatically pauses the execution tool, suspends its external-wait deadlines and displays a recovery card. This does not depend on the model calling `wait_for_runner` or saying it is waiting. The card identifies the Agent and attempted operation and offers repair/recheck, an available authorized Runner, or cancel-operation. Displaying these choices does not repair, install, switch machines or execute code. Each operation has its own decision.
+
+Recheck and switch refresh readiness. If the selected route remains unavailable, the framework keeps the operation paused with updated diagnostics until another user decision; it does not poll automatically. Once ready or cancelled, the original call returns `RUNNER_UNAVAILABLE`, `dispatched: false`, an `operationId`, diagnostics and a `recovery` decision. It **never executes or replays the old call**. A new execution requires a new Agent tool call, with inputs and environments prepared on a switched Runner and normal permissions still enforced. After cancellation, the Agent must not resubmit the operation without a new user request. `wait_for_runner` remains available for unresolved operation IDs returned under `"fail"`.
+
+Run cancellation, process shutdown or a ten-minute decision timeout clears the wait. Cards survive browser reloads via `GET /api/sessions/{sessionId}/execution-blocks`; responses use `POST /api/sessions/{sessionId}/execution-blocks/{id}`. These are in-memory waits, not recovery across API restarts. Repeated/stale responses cannot dispatch code. Runner settings periodically read the cached report so Agent-initiated checks are reflected there too.
 
 The Runner also rejects unavailable sandbox execution with HTTP 503 and `EXECUTION_UNAVAILABLE`, before reserving the execution ID. Read/cancel/management endpoints remain accessible. There is **no unsandboxed fallback**, and Always Allow does not disable sandboxing. A successful probe verifies sandbox construction, not every scientific package or GPU dependency. Tool trajectories record checks and blocked outcomes; API operational logs contain `runner_wait_requested` and `execution_decision`; Runner logs contain `execution_unavailable`. Direct host execution requires the separate explicit consent flow described below on a reachable local or configured remote Runner.
 
@@ -59,6 +63,10 @@ bind Agent×Runner Workspace read-write at /workspace
 ```
 
 Legacy synchronous requests abort on disconnect. Managed Shell Executions survive a client waiting deadline or disconnect; cancellation is explicit through the Execution management endpoint.
+
+The macOS Seatbelt backend has no mount step at all: it denies by default and grants read/execute on the system trees instead. Its Shell `PATH` ends with `/usr/bin:/bin:/sbin`, assembled by `sandboxPathEntries` (`services/runner/src/executor.ts`); the Command Line Tools directory, or a selected environment's `bin`, comes before those entries when present. `/sbin` is included because macOS keeps `md5` and the other BSD checksum tools there and the profile already allows executing that subtree, so omitting it only turned a working binary into `command not found` (#2072). Only name resolution changes: an `/sbin` tool that needs something the sandbox blocks still fails, as `ping` does with `ping: sendto: Operation not permitted`. `/usr/sbin`, where `sysctl` lives, stays off `PATH`. The Linux sandbox keeps `/usr/bin:/bin`, so a command that depends on an `/sbin` tool is not portable between the two; use `cksum`, `shasum` or `python3 -c 'import hashlib …'` when it must run on both.
+
+The Seatbelt profile also lets a command use its own file descriptors. `/dev/fd/N` is readable and writable, which is where `/dev/stdin`, `/dev/stdout` and `/dev/stderr` resolve, and `/dev/zero` is readable, so process substitution (`cat <(…)`), a redirect to `/dev/stdout` and `dd if=/dev/zero` work inside the sandbox. Nothing else under `/dev` is granted and `/dev/zero` stays read-only (#2280). `node test/api/sandbox-shell-idioms-journey.mjs` runs these idioms against a production Runner on a Mac.
 
 ### 3.1 Sandbox network access
 
@@ -86,7 +94,8 @@ Properties:
 - **The host socket lives in a short runtime directory**, not in the data directory: `$RUNTIME_DIRECTORY` (systemd `RuntimeDirectory=`), `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, `/tmp` in that order, with `<dataDir>/eg` only when none of them is usable. Each candidate is created `0700` and checked for ownership before use, so the length of `SCIENCE_DISCOVERY_DATA_DIR` no longer decides whether network access works; the sandbox always sees the fixed `/run/sciencediscovery/egress.sock`.
 - The bridge listens before it forks and runs the real workload as its child with inherited stdio; the child's exit status is passed through.
 - seccomp switches to the network profile: it allows only the socket family (`socket/connect/bind/listen/accept/accept4/socketpair`) and keeps denying ptrace, mount, setns, bpf, keyring, io_uring and the rest. Raw and packet sockets need `CAP_NET_RAW`, which `--cap-drop ALL` already removes.
-- Entries are `example.org` or `*.example.org` (label-boundary match, never the apex), optionally with `:443` to pin a port. IP literals are rejected both as entries and as request targets.
+- Entries are `example.org` or `*.example.org` (label-boundary match, never the apex), optionally with `:443` to pin a port. IP literals are rejected both as entries and as request targets, **except the loopback hosts** `127.0.0.1` and `localhost` (with an optional `:port`), which are accepted as explicit loopback entries.
+- **Loopback entries (#2817)** authorize exactly one loopback host and port: `127.0.0.1:8000` allows `127.0.0.1:8000` only, a portless `127.0.0.1` allows any port on that host, and `localhost` never authorizes `127.0.0.1` (or vice versa) — the entry matches the host string the program itself calls. Nothing is resolved: the gateway dials `127.0.0.1` on the runner's host, which is how a local scoring service (an `npu_job` evaluator calling `http://127.0.0.1:<port>`) becomes reachable from a sandboxed program. The same bridge and audit log carry the request, and the entry is a standing grant like any other allowlist entry: sandboxed code can reach that host:port, so only add one when the service at that port is meant to be reachable by sandboxed workloads. Under `none` mode nothing changes — a loopback call there is refused by the sandbox's own empty namespace (`Connection refused`, reported with a `SANDBOX_LOOPBACK_REFUSED` diagnostic naming the allowlist path).
 - The gateway resolves the name, classifies the addresses, rejects loopback, link-local and private space by default, and connects to the approved address so DNS cannot change between check and connect. An internal mirror can be enabled explicitly.
 - Boundary: **TLS is not intercepted**. Filtering is by CONNECT / absolute-URI host name, so a broad entry remains a broad grant.
 - Changing the policy rotates the Permission Epoch; new executions use the new policy snapshot.
@@ -105,7 +114,10 @@ An explicit tool request declares hosts up front; an attributed allowlist denial
 can also create that request after the failed execution. It returns a token
 without replaying the execution. Only newly approved hosts are added; configured
 allowlist entries remain allowed, and configured `open` remains open. Wildcards,
-URLs and IP literals are not accepted by this consent path.
+URLs and IP literals are not accepted by this consent path — a local scoring
+service is authorized through the allowlist's loopback entries (above), not
+through in-conversation consent, because evolve scoring executions read the
+session's standing epoch rather than a one-use consent epoch.
 
 Declare **all known required hosts together up front**. For example, if a script
 needs both `a.example.org` and `b.example.org`, request both in one `hosts` list.
@@ -154,10 +166,112 @@ mode the baseline socket filter, private namespace and absence of a bridge are
 unchanged. An opaque script cannot reliably reveal its intended hosts there:
 its failure remains visible, and the Agent/Skill must explicitly declare known
 hosts to request access. Automatic host-specific discovery is **not promised**.
+Because the socket filter rejects outbound connections below the gateway, a
+blocked command can look like a DNS outage (`curl: (6) Could not resolve
+host: …`). When such a resolver or unreachable wording appears in a failed
+Shell execution under `none`, the result carries a stable
+`SANDBOX_NETWORK_DISABLED` diagnostic whose `instruction` says that sandbox
+network access is disabled for this execution and how to request access, and
+the `run_shell` model view includes the effective `networkPolicy`. The
+diagnostic reports the policy, not a host: `networkDeniedHosts` stays absent
+because no gateway observed a denial. Successful commands and failures without
+such wording do not receive this diagnostic.
 Skill authors should identify required hosts and instruct the Agent to request
 them before running their scripts. MCP/Web host-side access and durable System
 configuration → Sandbox network settings remain separate. A preflight banner
 may assist discovery but does not replace live conversation consent.
+
+#### In-conversation directory consent (D1, read-only)
+
+When the user asks the Agent to read a host path outside the sandbox (for
+example `/HyperAI-Data/.../report.md`), the bwrap mount allowlist leaves that
+path invisible (`ENOENT`) by default. The Agent calls `request_directory_access`
+with the exact **absolute directory paths** the user named (1–8 per
+declaration), a short `purpose` and the target `runner_id`. In Ask mode this
+pauses on a conversation permission card; the user **approves (read-only) or
+denies** — no read-write option exists (host writes go through
+`request_direct_execution`).
+
+Approval returns a one-use `authorizationId`, passed as
+`directory_authorization_id` on a **new** `run_shell` call. The Runner
+re-validates each mount before binding: `realpath` canonicalization, must be a
+directory, denied roots (the root itself and every directory under it — a mount
+of `/etc/ssh` or `/root/.ssh` is the credential read the root refusal exists to
+stop; macOS denies the whole `/private` tree and its data-volume alias
+`/System/Volumes/Data`, because realpath resolves `/etc` and `/var` underneath
+it; the service account's home tree; the Runner data dir and its parents), no
+overlap with the data dir, a mount path that never collides with a
+sandbox-reserved root or subtree (`/workspace`, `/skills`, `/tmp`, `/usr`, …
+— `/workspace/sub` would shadow a workspace subtree the launch owns), no
+`.`/`..` segments in the approved path, at most 16 mounts, deduplicated by
+mount path. The bind is `--ro-bind <realpath> <approved path>` — **the sandbox
+tree sees the bind exactly at the path the user's card showed**, even when the
+approved path is a host symlink. The mount is **read-only**: writes fail at
+the filesystem layer (EROFS) with no interception code. Inputs that need
+changes should be copied into `/workspace` first. The denied-root list is
+defined once in the schema package (`DENIED_DIRECTORY_MOUNT_ROOTS` /
+`DENIED_DIRECTORY_MOUNT_ROOT_ALIASES`) and imported by both the API consent
+gate and the Runner guard, so the two layers cannot drift apart.
+
+Token semantics mirror the network consent: the token belongs to this Agent,
+run and Runner; it is consumed before submission and cannot be replayed or
+accumulated across executions; the authorized snapshot lands on a derived
+Permission Epoch's `directoryMounts` (epoch id gains a `:directory:` suffix),
+which restarts persistent kernels/shell sessions onto the new binding.
+Persistent sessions do not accept request-level one-use tokens. Denied,
+consumed, foreign or revoked tokens are rejected before any card appears.
+Old epochs / old Runners (no `directoryMounts` field) keep their behaviour
+(readers degrade to "no extra mounts"). One deliberate difference from network
+consent: **directory consent is never auto-approved** — even under
+`always_allow` (Full access) the card must appear (like `direct_code`: this
+grant hands host data to a model-driven caller and requires a human decision),
+so no `permission.auto_authorized` timeline path exists.
+
+Windows (provider `none`) does not resolve POSIX mounts and is unchanged; on
+macOS the Seatbelt side adds consented directories to `readPaths`, preserving
+the readable-not-writable cross-platform semantics.
+
+#### Local context selected in the composer (read-only Session mounts)
+
+This is separate from Agent-initiated D1 consent above. When the user attaches a
+local file or folder through the composer's **Files** / **Folder** picker, the
+desktop records a `local_path` composer reference. The path is read-only context,
+not a workspace copy: `localContextMountsFromReferences` validates the approved
+spelling and its canonical target (absolute, no `.`/`..` segments, length and
+control-character limits, exists, file/folder kind matches, not a denied root or
+reserved sandbox path, and not a home/credential refusal), then the API adds
+`{ kind, path }` entries to the Session's Permission Epoch through
+`extendSessionPermissionEpoch`.
+
+- **Home rule.** The user-selected path may be under the service account's home
+  directory. The home directory itself, any ancestor of home, and every
+  credential subtree in `DENIED_HOME_CONTEXT_SUBTREES` (`.ssh`, `.gnupg`, `.aws`,
+  `.azure`, `.kube`, `.docker`, `.config/gcloud`, `.config/gh`, `.netrc`,
+  `.git-credentials`, `.npmrc`, `.pypirc`, `Library/Keychains`) are refused,
+  together with any ancestor of a credential subtree: `~/.config` and `~/Library`
+  are refused because binding them would expose `~/.config/gcloud`,
+  `~/.config/gh` or `~/Library/Keychains`. Paths such as `~/.config/other` and
+  `~/Documents` remain allowed. `homeContextPathDenial` in the schema package is
+  the single shared gate used by the API admission check and the Runner guard.
+- **When it is added.** A normal run extends the epoch only after validation and
+  just before the message is persisted, so a rejected message (including one over
+  the 16-item cap) widens nothing. A queued message consumed by a running turn
+  never starts its own run; its delivery path validates the references and
+  extends the Session epoch before the message is handed to the model at the next
+  turn boundary. If validation or extension fails, the queued run fails with
+  that error and the message is not written. Mounts are Session-scoped,
+  deduplicated by kind and path, pruned when a file is already inside a mounted
+  folder, and limited to 16 items. Removing a composer chip does not revoke a
+  mount, and later epoch rotations keep the accumulated set.
+- **Runner and remote filtering.** The local Runner re-validates every mount
+  before binding: `realpath`, existence and kind must match; D1 denied roots,
+  reserved sandbox paths, home/credential denials and the Runner dataDir overlap
+  are refused; bind is `--ro-bind <realpath> <approved path>` on Linux and
+  read-only Seatbelt paths on macOS. `permissionEpochForRunner` hands the epoch
+  unchanged only to the local Runner (`LOCAL_RUNNER_ID`); a remote Runner gets the
+  epoch with `directoryMounts` entries that have `kind` stripped, leaving only
+  D1 ticket mounts. Windows (provider `none`) has no OS sandbox and cannot
+  enforce read-only, which the composer warns about.
 
 ### 3.2 Ascend NPU inside the sandbox
 
@@ -189,15 +303,50 @@ Separately from the above, Runner still exposes an opt-in Host NPU Broker for al
 
 The exception is “allowlisted host model job,” not “host shell for the Agent.” NPU deployment variables live in [Configuration reference](../reference/configuration.md#environment-variables-local-mode), and the model-visible tool contract lives in [Built-in tools](../reference/builtin-tools.md#other-conditional-tools).
 
+### 3.4 Read-only GitHub token in the sandbox
+
+A person can register a repository-scoped, read-only fine-grained token (Pull requests / Issues / Contents set to Read-only) under **Settings → Connection → GitHub access**. The API stores it encrypted and hands it to the local Runner; inside the sandbox `gh` reads it as `GH_TOKEN`, so read-only queries no longer need to escalate to host direct execution. It is an explicit choice: with no token configured nothing changes.
+
+- **Settings and storage**: `GET /api/github-access-settings` answers only `tokenConfigured` and an optional `updatedAt`; the token itself is never returned. `PUT` accepts exactly `{ "token": string | null }` — a string replaces, `null` removes. The token is stored AES-256-GCM encrypted with the shared master key under a dedicated context in the `github_sandbox_secret` table, never in plain text. Validation is format only (fine-grained `github_pat_…` or classic `gh[pousr]_…`), with no network probe; malformed tokens and unknown fields are refused with 400.
+- **Changes take effect immediately**: adding, replacing or removing the token calls `teardownKernels` for every unarchived Session. Persistent shells and kernels receive `GH_TOKEN` once at launch and would otherwise keep using the old value. If that teardown does not reach the Runner, before reusing a persistent shell the Runner compares the token it was launched with against the token of the current request; when they differ (added, replaced or removed) it stops the old shell and starts a new one with the current token, reporting `memoryStateLost` in the result.
+- **Where it is injected**: only the local Runner (`runnerId === "local"`) reads the token; a remote Runner never receives it, because the token belongs to this host. It is injected only into `run_shell` (one-shot executions and persistent shells at launch). `run_direct_shell` (explicitly authorized host direct execution) and `direct_code` never receive it, and neither do standalone Python/R kernels. The token is not written to the host environment and never appears in a permission card; `prepareShellExecutionContext` and the execution digest drop the field before anything is persisted.
+- **Environment profiles**: the token is set after the Session env profile, so the profile can neither overwrite nor clear it; `GH_TOKEN`, `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` are reserved keys, so a persistent shell's exported environment and `env -0` never sediment the token into the Session profile.
+- **Per platform**: on Linux bubblewrap passes `--setenv GH_TOKEN` (because of `--clearenv` this is the only way the token enters the sandbox; the host `/proc/<pid>/cmdline` shows it while the execution runs — see residual risks); on macOS Seatbelt injects it through `launchEnvironment` (spawn environment, not argv); on Windows / the `none` provider `buildDirectLaunch` injects it for `run_shell` through m2-bash.
+- **Network prerequisite**: sandbox network access defaults to `none`. Even with a token, `gh` needs `api.github.com:443` to be allowed — set Sandbox network to open, or list `api.github.com` in the domain allowlist (`*.github.com` covers it too; a port-qualified entry matches only that port, so `api.github.com:8443` does not cover HTTPS). The settings page warns when the sandbox cannot reach GitHub and links to the Sandbox network page.
+- **Redaction**: the token value is replaced with `[REDACTED]` in storage, output streams, execution results, returned environment variables, persistent-shell evaluation results and provenance snapshots; persistent-shell evaluations redact both the token of the current request and the token the shell was launched with; the `github_pat_` shape is redacted by pattern in logs and feedback text; new Runner and API logs record status only, never the token or request body.
+- **Residual risks**: a process inside the sandbox can read `GH_TOKEN` and write it into workspace files or output — the token is read-only, scoped to this repository and removable in one click, which bounds the exposure; on Linux bubblewrap arguments expose the token in cmdline to the same user while the process lives (the Runner data directory and master key are already readable by that user, so the trust model is unchanged); `adoptShellOutcome` results adopted from outside have no token value to redact and rely on Runner-side redaction plus key-name fallback for `GH_TOKEN` and friends.
+- **Auto-approval read-only `gh` allowlist**: in the Auto approve permission mode, read-only `gh` subcommands (`pr`/`issue` list, view, status, diff, checks; `repo view`; list and view commands under `label`/`release`/`run`/`workflow`/`search`/`cache`/`variable`/`secret`/`project`/`gist`/`org`; `auth status`; `status`) are approved directly under rule `github-read-only` with no permission card. Write commands, `gh api` writes or field-carrying requests, `--web`, `--show-token` and unknown flags still go through the ordinary authorization flow. The default Ask mode is unaffected, and shells on a remote Runner are not part of this automatic decision.
+
+### 3.5 Governed Programmatic Tool Calling (PTC)
+
+When a `run_shell` call passes `ptc_sources` (for example `["pubmed", "pdb", "uniprot"]`), the API starts an ephemeral, per-execution HTTP/1.1 JSON bridge backed by `McpGovernanceBroker` and injects a read-only stdlib Python client (`sd_tools`) via `PYTHONPATH` without modifying `/opt/science-env`. This lets scripts batch, filter, and join read-only MCP queries in one shell call while keeping credentials, rate limits, caching, and provenance in the API.
+
+`sd_tools.batch_call` splits large lists into sequential requests (20 calls each by default) and preserves input order, including individual failures. Each request uses the supplied timeout. All requests share the execution budget. A request failure stops further dispatch and exposes completed batches through `PtcToolError.partial_results`.
+
+Each entry in a supported `queries` array consumes one unit. Other calls cost one unit each. The bridge reserves the full cost before dispatch, including cache hits and partial failures. A group that exceeds the remaining budget returns `CALL_BUDGET_EXCEEDED` without consuming units. For multiple literature queries in one call, PTC defaults to `detail="compact"` when supported. Request `detail="full"` for abstracts and check `result.data.groups` for individual failures.
+
+- **Independent of `networkPolicy`:** PTC reaches enabled built-in MCP sources through the API broker even when `networkPolicy` is `none`. PTC is off by default and enabled per `run_shell` call. The approval card warns that queries may reach external sources even when sandbox networking is disabled. The expanded details explain that the API makes the queries while the script retains its network restrictions.
+- **Platform matrix and transport:** One unified HTTP/1.1 JSON + 256-bit CSPRNG Bearer token protocol (`timingSafeEqual`) serves all supported local Runner modes:
+  - **Linux / Docker bubblewrap:** bind-mounts a per-execution Unix domain socket (`0700` dir / `0600` socket, ≤100-byte `sun_path` guard) at `/run/sciencediscovery/ptc.sock` and the helper at `/opt/sciencediscovery-ptc` (`--ro-bind`). Switches seccomp to the `"ptc"` variant (`multiarch-v1-ptc-af-unix`), which uses argument-aware BPF on `socket` / `socketpair` to allow `AF_UNIX` only (checking both halves of `args[0]`) while keeping `--unshare-all`, no egress bridge, and `AF_INET` / `AF_INET6` blocked with `EPERM`.
+  - **macOS Seatbelt:** uses a loopback TCP listener (`127.0.0.1:0`) and grants only `(allow network-outbound (remote ip "localhost:<port>"))`, plus read-only access to the staged helper directory.
+  - **Windows / POSIX direct execution (`sandbox: "none"`):** uses `127.0.0.1:0` loopback TCP with `NO_PROXY=127.0.0.1,localhost`. The card discloses the lack of sandbox isolation and possible external queries before expansion. Details explain that the API enforces tool permissions and limits.
+  - **Remote SSH Runners and unknown sandbox kinds:** fail closed before any consent card with `PTC_UNSUPPORTED`.
+- **Two-gate pre-authorization:** Keeping `action: "code"` (`workspace-code`) and `action: "connector"` (`ptc:<sha256-24>`) separate preserves least privilege and prevents shell `always_allow` grants from silently authorizing MCP data access. The hash lives in the second colon-separated segment so `permissionMatcherResource` and Desktop `permissionMatchingKey` keep distinct PTC scopes separate instead of collapsing them onto a shared prefix. In Auto mode, `ptc:<hash>` always asks. Both Hyperbot and JiuwenSwarm forward `ptc_sources` unchanged through `run_shell` and execute the same `prepareShell` gate; no mid-script permission cards are raised.
+- **Read-only allowlist (fail-closed):** Only manually reviewed built-in `sourceId:toolId` pairs with explicit `readOnly: true`, `kind !== "artifact-plan"`, and `permission.action === "connector"` are admitted (`packages/mcp-sources/src/ptc-allowlist.ts`). All `artifact-plan` / download-preparation tools, omitted/`false` `readOnly` tools, and custom MCP connectors are rejected.
+- **Budgets, cancellation, and secrets:** Per-execution API limits default to 100 units, concurrency 4, batch size 20, 256 KiB request body, 10 MiB cumulative response bytes, 60 s per-call timeout, and 10 min TTL. The bridge closes on `finally` and on parent abort, unlinking Unix sockets. `SD_PTC_SOCKET`, `SD_PTC_TOKEN`, and `SD_PTC_URL` are reserved from Session env profile overrides (`PROFILE_RESERVED_KEYS`). `ptcBridge` is stripped from restart-safe `ShellExecutionContext` snapshots, and `token` is redacted by both the Runner and `ProvenanceRecorder`.
+- **Audit and Memory Graph:** Nested calls write full `McpInvocation` records (live, cached, and failed) linked via `parentToolCallId` and `ptcExecutionId` with unique synthetic child `toolCallId` values; trajectory attribution resolves owners through `parentToolCallId` without fake model tool steps. Registered tools mirror up to 20 records per call and 200 per execution in call order, including cache hits. PTC waits up to three seconds for each graph write acknowledgement. Check result warnings for truncated or unconfirmed registration. Retrieve omitted records separately with a registered tool before citing them. Graph failures do not discard MCP results.
+
 ## 4. Execution model and quotas
 
+The workspace path contract depends on the target Runner's sandbox. Bubblewrap mounts the workspace read-write at `/workspace`, so `run_shell` rewrites a host workspace path in the command to that mounted spelling. Seatbelt and direct execution (`sandbox: "none"`, including the Windows desktop Runner) mount nothing: `pwd`, `workingDirectory` and the Session env profile carry the workspace's host path, and `run_shell` passes a host path through instead of rewriting it to `/workspace` (#2071, #2283). Use the host path or a path relative to the cwd there; outside bubblewrap `/workspace` neither exists nor is synthesized.
+
 - Writes to the same physical Workspace serialize across processes. Different Workspaces can execute concurrently. The lease remains held until the workload exits and CAS snapshot/ref publication completes; status and logs do not take the write lease.
-- Runner workspace defaults to 10 GiB and is checked before and every 100 ms during execution; `0` is unlimited.
+- Runner workspace defaults to 10 GiB and is checked before and every 100 ms during execution; `0` is unlimited. A workspace that is already over the limit is not refused (#2279). An execution there may remove content, or replace a file with one of the same or smaller size, but it may not leave the workspace larger than the size the workspace had when it first went over the limit. The Runner remembers that size for the workspace and only lowers it. An execution that leaves the workspace larger fails, and the files it created are removed. When files that already existed were made larger, no other execution can start in the workspace until that content is removed outside an execution or the quota is raised.
 - Runner has no per-file execution quota (`maxFileBytes=0`).
 - Retained stdout+stderr defaults to 1 GiB; excess is head/tail truncated but does not fail the run; `0` disables truncation.
 - API upload limits are separate: 1 GiB per file and 10 GiB per multipart request.
 - Legacy synchronous endpoints support a wall-clock execution limit (unlimited by default). Managed Shell Executions have no automatic kill at the client waiting deadline.
-- There is no CPU or memory cgroup quota.
+- There is no cgroup CPU or memory quota (`RESOURCE_LIMIT_MODE = "none"`). On Linux, Runner CPU cores can be limited through `taskset -c` affinity: a count of the first N allowed cores (`SCIENCE_AGENT_MAX_CPU_CORES` / request `maxCpuCores`) or an explicit core ID list (`SCIENCE_AGENT_CPU_CORE_IDS`, such as `0-1,4` / request `cpuCoreIds`), mutually exclusive. All tasks share the selected cores, non-Linux platforms ignore the limit, and changing it rebuilds persistent kernels/shells on the next execution.
 
 ### Inspect or modify quotas
 
@@ -206,13 +355,13 @@ curl -s -H "authorization: Bearer $TOKEN" http://127.0.0.1:4310/health | jq '.wo
 curl -s -H "authorization: Bearer $TOKEN" http://127.0.0.1:4310/api/quota-settings
 ```
 
-The Web Quotas settings persist values for new executions. Environment seeds are `SCIENCE_AGENT_MAX_WORKSPACE_BYTES`, `SCIENCE_AGENT_MAX_OUTPUT_BYTES`, `SCIENCE_AGENT_WORKSPACE_MAX_BYTES`, and the upload file/request limits; `0` means unlimited for the relevant dimension.
+The Desktop Quotas settings persist values for new executions. Environment seeds are `SCIENCE_AGENT_MAX_WORKSPACE_BYTES`, `SCIENCE_AGENT_MAX_OUTPUT_BYTES`, `SCIENCE_AGENT_WORKSPACE_MAX_BYTES`, and the upload file/request limits; `0` means unlimited for the relevant dimension.
 
 ## 5. Language runtimes
 
 | Entry | Process |
 |---|---|
-| Ordinary `run_shell` | Fresh strict Bash; may launch Python modules/files, Rscript and other selected-environment tools |
+| Ordinary `run_shell` | Fresh strict Bash; `scriptPath` accepts Bash scripts only, while `command` may launch Python modules/files, Rscript and other selected-environment tools |
 | Legacy Python HTTP execution | Ephemeral `python3 -I -` |
 | Legacy R HTTP execution | Ephemeral `R --vanilla --slave` |
 
@@ -233,13 +382,17 @@ Interpreters come from host `/usr/bin` or managed `/opt/science-env/bin`.
 
 HTTP `/execute`, `/execute-shell` and `/shell-executions` reject `kernelMode=persistent` before creating a Workspace or starting code. Once-scoped permission does not silently downgrade that request. Omit the field or use `ephemeral`; use a managed Shell Execution for a long-running task.
 
-A resident interpreter could otherwise leave a thread or subprocess writing after a call returned and the Workspace lease was released. On Linux, ephemeral executions end their Bubblewrap PID namespace before the final snapshot and lease release. A managed background Execution instead retains ownership while its workload runs; it is not a reusable interactive Shell.
+A resident interpreter could otherwise leave a thread or subprocess writing after a call returned and the Workspace lease was released. On Linux, ephemeral executions end their Bubblewrap PID namespace before the final snapshot and lease release. On macOS, and with the `none` provider on POSIX, each execution runs in its own process group, and the Runner kills the rest of that group once the command has exited, so a background process cannot outlive the execution there either; a process that starts its own session is the exception (#2278). The Windows `none` provider has no process groups and keeps ending the process tree. A managed background Execution instead retains ownership while its workload runs; it is not a reusable interactive Shell.
+
+A service stop (`SIGTERM` or `SIGINT`) cancels every execution still running and records each one as cancelled before the process leaves, through the same path as a request to cancel. The Runner waits up to eight seconds for that. An execution that has not ended by then stays as it was, and the Runner exits with status 1. `SIGHUP` stops a socket-mode Runner in the same way, because that Runner belongs to the SSH session that started it; a Runner that listens on a port does not handle `SIGHUP`. A Runner that is killed outright cannot cancel anything: on macOS and with the `none` provider, the processes of its running executions stay until they end on their own, and the next start marks those executions `unknown` and quarantines their workspaces.
 
 Historical Session profiles are not injected. Select cwd and environment on every call; put required exports and commands in the same script. Python/R memory is not retained between calls. Notebook-style shared memory is outside this implementation.
 
+A terminal Execution record carries two verdicts, not one. `state` says whether the execution ended with a published result; `outcome` says what the command's own exit code meant (`succeeded`, `command-failed`, `network-denied`, `infrastructure-failed`, `cancelled`). A non-zero exit is `completed` with `outcome: "command-failed"`, never `state: "failed"`. For a record that carries `outcome`, that state means the execution ended without a published result: nothing ran, such as a rejected submission or a sandbox that never started, or the result could not be committed — and then the record ends `failed` with `outcome: "infrastructure-failed"` and still holds its result. Records written before `outcome` existed stored a command that ran and exited non-zero as `state: "failed"` plus a non-zero exit code, and are read through the same rule. Read `outcome` and the result before concluding that nothing ran. Checkpoint continuation reads `outcome` for the same reason: it resumes only from a command that ran and failed, because a sandbox that never started leaves nothing to resume.
+
 ## 8. Real-model Runner recovery E2E
 
-[`test/journey-runner-recovery-real.spec.ts`](../../../test/journey-runner-recovery-real.spec.ts)
+[`apps/desktop/e2e-real/runner.real.spec.ts`](../../../apps/desktop/e2e-real/runner.real.spec.ts)
 contains two `tier:l3` real-model journeys. The existing merge-queue `merge`
 profile selects both into the serialized basic worker; daily and release inherit
 them. Ordinary PR L2 does not make these paid model calls.
@@ -265,7 +418,7 @@ Run against an isolated prepared stack with `E2E_API_TOKEN`, `E2E_BASE_URL`
 
 ```bash
 cd .e2e
-E2E_REAL=1 npx playwright test ../test/journey-runner-recovery-real.spec.ts --project=real
+E2E_REAL=1 npx playwright test ../apps/desktop/e2e-real/runner.real.spec.ts --project=real
 ```
 
 Each case has a four-minute deadline and no automatic retry. The standard journey
@@ -308,14 +461,24 @@ Bare `python3` only searches the minimal PATH; on macOS it may select the system
 stub or fail instead of using the intended installation. Changing the interpreter
 changes the command and requires matching direct-execution consent.
 
-Sandbox Always Allow and JiuwenSwarm's normal tool authorization cannot grant this
-permission. Allow matching covers only the exact command, target instance,
-account, workspace/cwd, Session, Agent and run. There is no fixed TTL. Grants can
-be revoked through the existing permission controls; they cannot authorize a
-later run or a child Agent. Each returned authorization is consumed before
-submission, including unsuccessful submissions. Run completion/cancellation
-invalidates unused consent. A Runner restart changes its target instance identity
-and requires new consent. Direct execution uses the existing OS account without elevation.
+Always Allow authorizes host execution like any other action, and switching to it
+settles a host request that is already waiting. Allow matching keeps a
+Session-scoped grant on the command's class: the program plus the subcommands
+its CLI declares — `gh issue edit …` shares `gh issue edit`, `kubectl get pods …`
+shares `kubectl get pods`, while `gh issue close …` is its own class. A program
+with no declared subcommand is matched by its exact line, so `rm -rf build` does
+not cover `rm -rf build /etc`, and every `git` line is its own class (git declares
+none, because its destructive power sits in flags and later operands). A flag before the subcommand is complete
+(`gh --repo x issue edit …`), a line that chains commands, redirects,
+substitutes or quotes, or runs under a wrapper (`sudo`, `env`, `sh -c`), is
+matched only as itself. The grant is bound to the Runner, target,
+account, workspace and cwd the command was approved on — the same words on
+another Builder or workspace ask again — and covers later runs and child Agents
+of that Session until it is revoked through the existing permission controls,
+with no fixed TTL. Each returned authorization is consumed before submission,
+including unsuccessful submissions. Run completion/cancellation invalidates
+unused consent. A Runner restart changes its target instance identity and
+requires new consent. Direct execution uses the existing OS account without elevation.
 
 The normal Execution ID, logs, cancellation, timeout, workspace publication and
 artifact provenance remain available. Execution records identify `sandbox: none`,
@@ -325,7 +488,8 @@ approval nor recovery replays a command. Use `execution_status`, `execution_logs
 and `execution_cancel` to observe or cancel accepted work.
 
 This is **not equivalent to sandbox execution**: host files, processes, credentials
-and network can be accessed; CPU, memory and network isolation are unavailable.
+and network can be accessed; CPU bandwidth, memory and network isolation are unavailable.
+A configured CPU core count or core ID affinity limit still applies on Linux.
 The shell receives a minimal environment without injected Runner credentials, but
 this does not protect credentials stored on the host. Workspace quotas and artifact
 tracking cover only the workspace, not all host effects. Cancellation kills the

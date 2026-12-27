@@ -196,13 +196,13 @@ def test_capped_empty_reply_is_not_retried_by_openevolve():
     collector = _Collector()
     reporter = _Reporter(spec, None, MagicMock(), MagicMock(), usage, collector)
     engine = OpenEvolveEngine(completion_factory=factory)
-    assert engine._model_call(spec, usage, reporter, lambda: False)("mutate", 1) == ("", "")
+    assert engine._model_call(spec, reporter, lambda: False)("mutate", 1) == ("", "")
     assert calls == [1]
     assert usage.of(1).total == 16010
     assert "16000 output tokens" in next(e for e in collector.events if e["type"] == "expanded")["error"]
     assert [e["tokens"] for e in collector.events if e["type"] == "cost"] == [16010]
     assert all("usageUnknown" not in e for e in collector.events if e["type"] == "cost")
-    assert engine._model_call(spec, usage, reporter, lambda: False)("mutate again", 2) == ("", "")
+    assert engine._model_call(spec, reporter, lambda: False)("mutate again", 2) == ("", "")
     assert calls == [1, 1]
     assert [e["tokens"] for e in collector.events if e["type"] == "cost"] == [16010, 32020]
 
@@ -643,7 +643,7 @@ def test_an_abandoned_call_is_cancelled_rather_than_an_empty_reply():
     reporter = _Reporter(spec, None, MagicMock(), MagicMock(), usage, collector, gate)
     engine = OpenEvolveEngine(completion_factory=factory)
 
-    assert engine._model_call(spec, usage, reporter, gate)("mutate", 1) == ("", "")
+    assert engine._model_call(spec, reporter, gate)("mutate", 1) == ("", "")
     # The call was dropped, so nothing may be published that blames the model.
     assert collector.types() == []
     assert reporter._empty == {}
@@ -664,7 +664,7 @@ def test_a_call_that_never_starts_is_cancelled_too():
     reporter = _Reporter(spec, None, MagicMock(), MagicMock(), usage, collector, gate)
     engine = OpenEvolveEngine(completion_factory=factory)
 
-    assert engine._model_call(spec, usage, reporter, gate)("mutate", 1) == ("", "")
+    assert engine._model_call(spec, reporter, gate)("mutate", 1) == ("", "")
     assert collector.types() == []
     assert 1 in reporter._cancelled
 
@@ -686,7 +686,7 @@ def test_a_failed_call_without_usage_marks_the_run_unknown():
     reporter = _Reporter(spec, None, MagicMock(), MagicMock(), usage, collector)
     engine = OpenEvolveEngine(completion_factory=factory)
 
-    assert engine._model_call(spec, usage, reporter, lambda: False)("mutate", 1) == ("", "")
+    assert engine._model_call(spec, reporter, lambda: False)("mutate", 1) == ("", "")
     assert usage.unknown is True, "a call with no usage is not a call that cost nothing"
 
     reporter.finish("failed")
@@ -709,7 +709,7 @@ def test_a_successful_reply_with_no_usage_is_unknown_in_openevolve():
     reporter = _Reporter(spec, None, MagicMock(), MagicMock(), usage, collector)
     engine = OpenEvolveEngine(completion_factory=factory)
 
-    engine._model_call(spec, usage, reporter, lambda: False)("mutate", 1)
+    engine._model_call(spec, reporter, lambda: False)("mutate", 1)
     assert usage.unknown is True
     reporter.finish("failed")
     assert [e for e in collector.events if e["type"] == "cost"][-1]["usageUnknown"] is True
@@ -727,7 +727,7 @@ def test_a_preflight_stop_keeps_a_fully_reported_total_known():
     reporter = _Reporter(spec, None, MagicMock(), MagicMock(), usage, collector)
     engine = OpenEvolveEngine(completion_factory=factory)
 
-    assert engine._model_call(spec, usage, reporter, lambda: False)("mutate", 1) == ("", "")
+    assert engine._model_call(spec, reporter, lambda: False)("mutate", 1) == ("", "")
     assert usage.unknown is False
     assert reporter._cancelled[1], "the attempt is still classified as cancelled"
 

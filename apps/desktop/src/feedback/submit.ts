@@ -12,12 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Shared with apps/web so a change to the wire handling lands once.
+// The wire handling follows the shared feedback contract.
 
-export { FEEDBACK_TIMEOUT_MS, submitFeedback } from "@sciencediscovery/operational-logging/feedback-client";
+export {
+  FEEDBACK_TIMEOUT_MS,
+  fetchFeedbackStatus,
+  submitFeedback,
+  submitFeedbackFollowUp,
+} from "@sciencediscovery/operational-logging/feedback-client";
 
 export type {
   FeedbackFailure,
+  FeedbackStatusFailure,
+  FetchFeedbackStatusOptions,
+  FetchFeedbackStatusResult,
+  FeedbackFollowUpFailure,
+  SubmitFeedbackFollowUpResult,
   SubmitFeedbackOptions,
   SubmitFeedbackResult,
 } from "@sciencediscovery/operational-logging/feedback-client";

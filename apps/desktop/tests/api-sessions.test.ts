@@ -32,6 +32,25 @@ function oneFile(body: string, headers: Record<string, string>): Parameters<type
   } as never;
 }
 
+/** A client whose one streamed file has no body at all. */
+function emptyFile(headers: Record<string, string>): Parameters<typeof sessions.readWorkspaceFile>[0] {
+  return {
+    fetchStream: async () => new Response(null, { headers }),
+  } as never;
+}
+
+/** A client whose file arrives in chunks, with no declared length. */
+function chunkedFile(chunks: readonly string[], headers: Record<string, string>): Parameters<typeof sessions.readWorkspaceFile>[0] {
+  return {
+    fetchStream: async () => new Response(new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    }), { headers }),
+  } as never;
+}
+
 describe("project and session reads", () => {
   it("lists projects and creates one with the name in the body", async () => {
     const stub = new StubClient().reply([]).reply({ firstSession: {}, project: {} });
@@ -46,6 +65,23 @@ describe("project and session reads", () => {
     assert.equal(stub.calls[1]!.path, "/api/projects");
     assert.equal(stub.calls[1]!.init.method, "POST");
     assert.deepEqual(json(stub.calls[1]!), { name: "材料筛选" });
+  });
+
+  it("sends an external folder only with the explicit external Project request", async () => {
+    const stub = new StubClient().reply({ firstSession: {}, project: {} }).reply({});
+    const client = stub.asClient();
+
+    await sessions.createProject(client, "我的仓库", "/home/me/repo");
+    await sessions.updateProjectWorkspace(client, "project/one", "/home/me/other");
+
+    assert.deepEqual(json(stub.calls[0]!), {
+      externalRoot: "/home/me/repo",
+      name: "我的仓库",
+      workspaceKind: "external",
+    });
+    assert.equal(stub.calls[1]!.path, "/api/projects/project%2Fone/workspace");
+    assert.equal(stub.calls[1]!.init.method, "PUT");
+    assert.deepEqual(json(stub.calls[1]!), { externalRoot: "/home/me/other" });
   });
 
   it("names the project and the list state, defaulting to active", async () => {
@@ -186,6 +222,28 @@ describe("workspace files and artifacts", () => {
     const within = oneFile("12345", { "content-length": "5", "content-type": "image/png" });
     const file = await sessions.readWorkspaceFile(within, "s1", "small.png", 5);
     assert.equal(new TextDecoder().decode(file.bytes), "12345");
+  });
+
+  it("refuses a chunked file that crosses the bound while it streams", async () => {
+    const oversized = chunkedFile(["123", "456"], { "content-type": "image/png" });
+    await assert.rejects(
+      sessions.readWorkspaceFile(oversized, "s1", "big.png", 5),
+      (reason: unknown) => reason instanceof ApiRequestError && reason.code === "FILE_TOO_LARGE",
+    );
+  });
+
+  it("reads a bounded response with no body as empty bytes", async () => {
+    const empty = emptyFile({ "content-type": "image/png" });
+    const file = await sessions.readWorkspaceFile(empty, "s1", "empty.png", 5);
+    assert.equal(file.bytes.byteLength, 0);
+    assert.equal(file.mediaType, "image/png");
+  });
+
+  it("reads a chunked file that stays within the bound", async () => {
+    const within = chunkedFile(["12", "345"], { "content-type": "image/png" });
+    const file = await sessions.readWorkspaceFile(within, "s1", "small.png", 5);
+    assert.equal(new TextDecoder().decode(file.bytes), "12345");
+    assert.equal(file.mediaType, "image/png");
   });
 });
 

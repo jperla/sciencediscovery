@@ -14,7 +14,7 @@
 
 # ScienceDiscovery — one image carrying the whole local stack. The container uses
 # start-stack.sh --mode docker for the same two-process order as local mode
-# (bubblewrap runner → control API with the web UI), so no cross-container
+# (bubblewrap runner → control API with the Desktop client), so no cross-container
 # rewiring of the loopback runner URL is needed.
 #
 # The uv-managed Python environments are baked into the image under
@@ -23,10 +23,9 @@
 # only. Creating the managed starter Python environment remains a separate,
 # channel-dependent step unless an offline package cache is supplied.
 #
-# JiuwenSwarm and the adapter are baked in the same way (also under
-# /opt/sciencediscovery, read-only) and run agent turns by default. JiuwenSwarm's
-# own instance state still lives under the bind-mounted data directory — see
-# scripts/jiuwenswarm.sh and docs/en/getting-started/deployment.md.
+# Hyperbot is bundled under /opt/sciencediscovery and starts on container
+# loopback. JiuwenSwarm and its adapter remain available as a backend option.
+# Both backends keep their writable state in the bind-mounted data directory.
 
 ARG NODE_BUILD_IMAGE=node:22-bookworm
 ARG NODE_RUNTIME_IMAGE=node:22-bookworm-slim
@@ -104,6 +103,7 @@ RUN node scripts/fetch-model-catalog.mjs \
 
 # ---------------------------------------------------------------- builder ---
 FROM ${NODE_BUILD_IMAGE} AS builder
+ARG TARGETARCH
 ARG PNPM_VERSION
 ARG PYTHON_VERSION
 ARG JIUWENSWARM_TAG
@@ -132,6 +132,7 @@ WORKDIR /app
 # package.json).
 COPY --from=manifests /manifests/ ./
 COPY pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY vendor/hyperbot/ ./vendor/hyperbot/
 RUN pnpm install --frozen-lockfile --ignore-scripts
 
 # Install managed Python and the third-party Python dependencies before
@@ -236,6 +237,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
  && UV_PROJECT_ENVIRONMENT=/opt/sciencediscovery/envs/evolve \
       uv sync --project services/evolve --locked --extra candidates --python "${PYTHON_VERSION}"
 
+# Use the same pinned runtime and Worker dependencies as the Linux release binary.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv --python "${PYTHON_VERSION}" --managed-python /opt/sciencediscovery/envs/hyperbot \
+ && node scripts/binary-release/bundle-payload-hyperbot.mjs \
+      --arch "$TARGETARCH" \
+      --python /opt/sciencediscovery/envs/hyperbot/bin/python \
+      --destination /opt/sciencediscovery/hyperbot \
+      --cache /tmp/hyperbot-build \
+ && rm -rf /tmp/hyperbot-build
+
 # ---------------------------------------------------------------- runtime ---
 FROM ${NODE_RUNTIME_IMAGE} AS runtime
 
@@ -243,7 +254,8 @@ FROM ${NODE_RUNTIME_IMAGE} AS runtime
 # also probed at startup by services/api/src/environment.ts. git: authorized
 # skill imports. openssh-client: remote compute via /usr/bin/ssh. curl: the
 # entry point's health waits and the health check. tini: PID 1 signal forwarding
-# and zombie reaping for the three services.
+# and zombie reaping for the three services. util-linux: taskset for Runner CPU
+# affinity limits.
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
       bubblewrap \
@@ -254,6 +266,7 @@ RUN apt-get update \
       procps \
       python3 \
       tini \
+      util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 # In-container defaults. Everything the runner needs stays on container
@@ -269,6 +282,8 @@ ENV NODE_ENV=production \
     SCIENCE_AGENT_PROVISIONER_SEED_PATH=/opt/sciencediscovery/provisioner/micromamba \
     SCIENCE_AGENT_MODEL_CATALOG_PATH=/opt/sciencediscovery/resources/model-catalog/models-dev.json \
     SCIENCE_AGENT_ENVS_ROOT=/opt/sciencediscovery/envs \
+    SCIENCE_AGENT_BUNDLED_HYPERBOT_HOME=/opt/sciencediscovery/hyperbot \
+    SCIENCE_AGENT_BUNDLED_HYPERBOT_PYTHON=/opt/sciencediscovery/envs/hyperbot/bin/python \
     SCIENCE_AGENT_PAPER_PYTHON_PATH=/opt/sciencediscovery/envs/paper/bin/python \
     SCIENCE_AGENT_GATEWAY_PYTHON_PATH=/opt/sciencediscovery/envs/gateway/bin/python \
     SCIENCE_AGENT_ADAPTER_PYTHON_PATH=/opt/sciencediscovery/envs/adapter/bin/python \

@@ -27,35 +27,46 @@ import {
   type ShellExecutionResult,
 } from "@sciencediscovery/schema";
 
+import { redactSecretEnvironment, redactSecretValues } from "@sciencediscovery/operational-logging";
 import type { EgressGatewayRegistry } from "./egress-gateway.js";
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_MAX_WORKSPACE_BYTES,
   assertSandboxWorkspaceLinks,
+  assertSingleWorkspaceMount,
   RESOURCE_LIMIT_MODE,
   RUNNER_VERSION,
   executorSandboxKind,
   executionTimeoutMs,
+  directoryMountsKeyOf,
+  resolveDirectoryMounts,
   resolveHostRuntimeSupport,
   prepareSandboxEgress,
   prepareSandboxLaunch,
   resolveSandboxSkillRoots,
   resolveQuotaBytes,
+  sandboxPathEntries,
   seccompVariantFor,
   spawnSandboxProcess,
   killSandboxProcess,
   truncateToBudget,
+  authorizedWorkspaceRoots,
+  effectiveWorkspaceQuota,
   validatedWorkspace,
   workspaceBindArguments,
   workspaceQuotaExceededMessage,
-  workspaceQuotaPrecheckMessage,
+  settleWorkspace,
+  workspaceLimitFor,
+  workspaceRecoveryLimitMessage,
   workspaceSnapshot,
   workspaceUsageBytes,
   type SandboxLaunch,
   type SandboxSkillRoots,
+  type ValidatedDirectoryMount,
 } from "./executor.js";
 import { agentExecutionKey, KeyedTaskQueue } from "./agent-execution.js";
 import { SessionEnvProfileStore } from "./session-env-profile.js";
+import { resolveRunnerCpuAffinity, type ResolvedCpuAffinity } from "./cpu-affinity.js";
 
 /**
  * Persistent shell worker. The driver loop runs inside
@@ -154,6 +165,10 @@ class ManagedShellSession {
     readonly workspaceRoot: string,
     readonly readOnlyWorkspaceRoot: string | undefined,
     readonly skillPackagesRoot: string | undefined,
+    /** The GitHub read token this shell was launched with, if any. */
+    readonly githubReadToken: string | undefined,
+    /** D1: joined read-only host-directory mounts this session was started with. */
+    readonly directoryMountsKey: string,
     private idleTimeoutMs: number,
     /** Invoked exactly once, on every stop path (idle, teardown, exit, error). */
     private readonly onStopped: (shellSession: ManagedShellSession, reason: string) => void,
@@ -308,6 +323,29 @@ class ManagedShellSession {
   }
 }
 
+/** Value-level redaction for one persistent-shell evaluation result. */
+export function redactShellEvaluation<T extends { env: Record<string, string>; stderr: string; stdout: string }>(
+  response: T,
+  secrets: readonly string[],
+): T {
+  if (secrets.length === 0) return response;
+  return {
+    ...response,
+    env: redactSecretEnvironment(response.env, secrets),
+    stderr: redactSecretValues(response.stderr, secrets),
+    stdout: redactSecretValues(response.stdout, secrets),
+  };
+}
+
+/**
+ * A persistent shell receives GH_TOKEN once at launch. A later request with a
+ * different token (added, replaced or removed — `undefined` means no token)
+ * must not reuse it. Exported for tests.
+ */
+export function shellTokenChanged(launchToken: string | undefined, requestToken: string | undefined): boolean {
+  return launchToken !== requestToken;
+}
+
 export interface ShellSessionManagerConfig {
   bwrapPath: string;
   sandboxProvider?: SandboxKind;
@@ -320,6 +358,8 @@ export interface ShellSessionManagerConfig {
   idleTimeoutMs?: number;
   maxOutputBytes?: number;
   maxWorkspaceBytes?: number;
+  maxCpuCores?: number;
+  cpuCoreIds?: number[];
 }
 
 /**
@@ -361,23 +401,27 @@ export class ShellSessionManager {
       ? SYSTEM_SHELL_SEATBELT_ENVIRONMENT_REVISION_ID
       : SYSTEM_SHELL_ENVIRONMENT_REVISION_ID;
     const queueKey = agentExecutionKey(request.permissionEpoch.sessionId, request.agentId);
-    const runtimeKey = JSON.stringify([
-      request.permissionEpoch.sessionId,
-      request.agentId,
-      "shell",
-      environmentRevisionId,
-      request.permissionEpoch.id,
-    ]);
-    return await this.executionQueue.run(
-      queueKey,
-      () => this.executeSerialized(request, runtimeKey, signal),
-    );
+    return await this.executionQueue.run(queueKey, async () => {
+      // Resolve affinity inside the queue so asynchronous host reads cannot
+      // reorder concurrent calls before serialization.
+      const cpuAffinity = await resolveRunnerCpuAffinity(request, this.config);
+      const runtimeKey = JSON.stringify([
+        request.permissionEpoch.sessionId,
+        request.agentId,
+        "shell",
+        environmentRevisionId,
+        request.permissionEpoch.id,
+        cpuAffinity?.cpuAffinity ?? "unlimited",
+      ]);
+      return await this.executeSerialized(request, runtimeKey, signal, cpuAffinity);
+    });
   }
 
   private async executeSerialized(
     request: ShellExecutionRequest,
     key: string,
     signal?: AbortSignal,
+    cpuAffinity?: ResolvedCpuAffinity,
   ): Promise<ShellExecutionResult> {
     if ((request.kernelMode ?? "ephemeral") !== "persistent") {
       throw new Error("Shell session manager requires persistent mode");
@@ -387,29 +431,24 @@ export class ShellSessionManager {
       throw new Error("Persistent shell sessions are not allowed for once-scoped execute grants");
     }
     const networkAccess = epochSandboxNetworkAccess(request.permissionEpoch);
-    if (request.permissionEpoch.mounts.length !== 1
-      || request.permissionEpoch.mounts[0]?.source !== "workspace"
-      || request.permissionEpoch.mounts[0]?.mode !== "read-write") {
-      throw new Error("Persistent shell sessions accept exactly one read-write workspace mount");
-    }
-    const workspaceRoot = await validatedWorkspace(this.config.dataDir, request.workspaceRoot, this.config.extraWorkspaceRoots);
+    assertSingleWorkspaceMount(request.permissionEpoch, "Persistent shell sessions");
+    const workspaceRoot = await validatedWorkspace(this.config.dataDir, request.workspaceRoot, authorizedWorkspaceRoots(this.config, request));
     const readOnlyWorkspaceRoot = request.readOnlyWorkspaceRoot
-      ? await validatedWorkspace(this.config.dataDir, request.readOnlyWorkspaceRoot, this.config.extraWorkspaceRoots)
+      ? await validatedWorkspace(this.config.dataDir, request.readOnlyWorkspaceRoot, authorizedWorkspaceRoots(this.config, request))
       : undefined;
     const skillRoots = await resolveSandboxSkillRoots(this.config.dataDir, workspaceRoot, request.skillPackagesRoot);
-    const maxWorkspaceBytes = resolveQuotaBytes(
+    const maxWorkspaceBytes = effectiveWorkspaceQuota(resolveQuotaBytes(
       request.maxWorkspaceBytes,
       this.config.maxWorkspaceBytes ?? DEFAULT_MAX_WORKSPACE_BYTES,
       "maxWorkspaceBytes",
-    );
+    ), request);
     const maxOutputBytes = resolveQuotaBytes(
       request.maxOutputBytes,
       this.config.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
       "maxOutputBytes",
     );
-    if (maxWorkspaceBytes > 0 && await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-      throw new Error(workspaceQuotaPrecheckMessage(maxWorkspaceBytes));
-    }
+    // A workspace already over its quota is admitted with its current size as the limit (#2279).
+    const workspaceLimit = await workspaceLimitFor(this.config.dataDir, workspaceRoot, maxWorkspaceBytes);
 
     const sessionId = request.permissionEpoch.sessionId;
     const agentKey = agentExecutionKey(sessionId, request.agentId);
@@ -440,12 +479,37 @@ export class ShellSessionManager {
       this.profiles.clear(sessionId, request.agentId, request.permissionEpoch.id);
       shellSession = undefined;
     }
+    // A persistent shell receives GH_TOKEN once at launch. If the credential
+    // changed and the API's teardown did not reach this Runner, never evaluate
+    // with the stale token: stop the shell and start a fresh one with the
+    // current request's token (the caller sees the environment loss).
+    if (shellSession
+      && shellTokenChanged(shellSession.githubReadToken, request.githubReadToken)
+      && shellSession.workspaceRoot === workspaceRoot
+      && shellSession.readOnlyWorkspaceRoot === readOnlyWorkspaceRoot
+      && shellSession.skillPackagesRoot === skillRoots?.packagesRoot) {
+      await shellSession.stop("GitHub access credential changed; persistent memory was lost");
+      this.lostState.set(agentKey, shellSession.session.memoryLostReason
+        ?? "GitHub access credential changed; persistent memory was lost");
+      this.sessions.delete(key);
+      this.profiles.clear(sessionId, request.agentId, request.permissionEpoch.id);
+      shellSession = undefined;
+    }
+    if (request.directoryMounts?.length) {
+      throw new Error("One-use directory authorizations are not supported on persistent shell sessions; pass the mounts via the Permission Epoch or use ephemeral mode");
+    }
+    // D1: a persistent session is a resident sandbox; its mount set is fixed
+    // at start. The epoch snapshot is the standing authorization, so resolve
+    // it here once — a re-used session must see exactly the same set.
+    const directoryMounts = await resolveDirectoryMounts(this.config.dataDir, request);
+    const directoryMountsKey = directoryMountsKeyOf(directoryMounts);
     if (!shellSession) {
-      shellSession = await this.startSession(request, key, workspaceRoot, readOnlyWorkspaceRoot, skillRoots, networkAccess);
+      shellSession = await this.startSession(request, key, workspaceRoot, readOnlyWorkspaceRoot, skillRoots, networkAccess, directoryMounts, cpuAffinity);
       this.sessions.set(key, shellSession);
     } else if (shellSession.workspaceRoot !== workspaceRoot
       || shellSession.readOnlyWorkspaceRoot !== readOnlyWorkspaceRoot
-      || shellSession.skillPackagesRoot !== skillRoots?.packagesRoot) {
+      || shellSession.skillPackagesRoot !== skillRoots?.packagesRoot
+      || shellSession.directoryMountsKey !== directoryMountsKey) {
       throw new Error("Persistent shell Session-Agent identity cannot be reused with different workspace mounts");
     }
     // Snapshot before evaluating: a loss caused by THIS evaluation (e.g. user
@@ -456,12 +520,16 @@ export class ShellSessionManager {
     const before = await workspaceSnapshot(workspaceRoot);
     const startedAt = new Date().toISOString();
     let checkingQuota = false;
-    const quotaTimer = maxWorkspaceBytes > 0
+    const quotaTimer = workspaceLimit.whileRunning > 0
       ? setInterval(() => {
           if (checkingQuota) return;
           checkingQuota = true;
           void workspaceUsageBytes(workspaceRoot).then((bytes) => {
-            if (bytes > maxWorkspaceBytes) void shellSession!.stop(workspaceQuotaExceededMessage(maxWorkspaceBytes));
+            if (bytes > workspaceLimit.whileRunning) {
+              void shellSession!.stop(workspaceLimit.recovery
+                ? workspaceRecoveryLimitMessage(workspaceLimit.ceiling, 0, false)
+                : workspaceQuotaExceededMessage(workspaceLimit.ceiling));
+            }
           }).finally(() => { checkingQuota = false; });
         }, 100)
       : undefined;
@@ -474,12 +542,21 @@ export class ShellSessionManager {
         maxOutputBytes,
         signal,
       );
+    } catch (error) {
+      // A recovery execution that was stopped must not keep what it created either.
+      await settleWorkspace(this.config.dataDir, workspaceRoot, workspaceLimit).catch(() => undefined);
+      throw error;
     } finally {
       if (quotaTimer) clearInterval(quotaTimer);
     }
-    if (maxWorkspaceBytes > 0 && await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-      throw new Error(workspaceQuotaExceededMessage(maxWorkspaceBytes));
-    }
+    // The token is a profile-reserved key so it never sediments, but a command
+    // may still echo it into stdout/stderr or export a copy under another name:
+    // the returned result and the stored profile only see redacted text. The
+    // launch token is included as well so a stale shell (if one is ever reused)
+    // cannot echo the value it was started with.
+    const secrets = [request.githubReadToken, shellSession.githubReadToken].filter((value): value is string => Boolean(value));
+    response = redactShellEvaluation(response, secrets);
+    await settleWorkspace(this.config.dataDir, workspaceRoot, workspaceLimit);
     // Sediment the post-eval shell state for later cross-language injection.
     // Skipped when the session died mid-eval (the exit trap still reported).
     if (!shellSession.isStopped) {
@@ -487,7 +564,7 @@ export class ShellSessionManager {
         sessionId,
         request.agentId,
         request.permissionEpoch.id,
-        shellSession.launch.toLogicalPath?.(response.cwd) ?? response.cwd,
+        response.cwd,
         response.env,
       );
     }
@@ -499,6 +576,9 @@ export class ShellSessionManager {
       .toSorted();
     return {
       cgroupMode: RESOURCE_LIMIT_MODE,
+      ...(shellSession.launch.cpuAffinity !== undefined
+        ? { assignedCpuCores: shellSession.launch.assignedCpuCores, cpuAffinity: shellSession.launch.cpuAffinity }
+        : {}),
       createdFiles,
       environmentRevisionId: executorSandboxKind(this.config) === "seatbelt"
         ? SYSTEM_SHELL_SEATBELT_ENVIRONMENT_REVISION_ID
@@ -518,8 +598,9 @@ export class ShellSessionManager {
       sandbox: executorSandboxKind(this.config),
       startedAt,
       stderr: response.stderr,
+      ...(shellSession.launch.writableRoots ? { writableRoots: shellSession.launch.writableRoots } : {}),
       stdout: response.stdout,
-      workingDirectory: shellSession.launch.toLogicalPath?.(response.cwd) ?? response.cwd,
+      workingDirectory: response.cwd,
     };
   }
 
@@ -562,6 +643,8 @@ export class ShellSessionManager {
     readOnlyWorkspaceRoot: string | undefined,
     skillRoots: SandboxSkillRoots | undefined,
     networkAccess: SandboxNetworkAccess,
+    directoryMounts: ValidatedDirectoryMount[],
+    cpuAffinity?: ResolvedCpuAffinity,
   ): Promise<ManagedShellSession> {
     const id = `shell-${randomUUID()}`;
     const workspaceBinds = workspaceBindArguments(workspaceRoot, readOnlyWorkspaceRoot);
@@ -576,21 +659,26 @@ export class ShellSessionManager {
     }
     const launch = await prepareSandboxLaunch(this.config, {
       chdir: workspaceBinds.chdir,
+      cpuAffinity: cpuAffinity?.cpuAffinity,
+      assignedCpuCores: cpuAffinity?.assignedCpuCores,
+      directoryBinds: directoryMounts,
       egress: await prepareSandboxEgress(this.config.dataDir, networkAccess, this.gateways, sandbox, request.sandboxEgressProxy),
       environmentBinds: [],
       environmentPaths: [],
+      githubReadToken: request.githubReadToken,
       hostInterpreterMasks: [],
       hostRuntimeSupport: await resolveHostRuntimeSupport(),
       language: "shell",
-      pathEnv: "/usr/bin:/bin",
+      pathEnv: sandboxPathEntries(sandbox).join(":"),
       readOnlyWorkspaceRoot,
       skillRoots,
       workspaceBindArgs: workspaceBinds.args,
+      workspaceMount: workspaceBinds.chdir,
       workspaceRoot,
     });
     const commandArguments = [
       sandbox === "seatbelt" ? "/bin/bash" : "/usr/bin/bash",
-      "--noprofile", "--norc", "-c", `${launch.shellPrelude ?? ""}${SHELL_SESSION_WORKER}`,
+      "--noprofile", "--norc", "-c", SHELL_SESSION_WORKER,
     ];
     const child = await spawnSandboxProcess(
       this.config,
@@ -626,6 +714,8 @@ export class ShellSessionManager {
       workspaceRoot,
       readOnlyWorkspaceRoot,
       skillRoots?.packagesRoot,
+      request.githubReadToken,
+      directoryMountsKeyOf(directoryMounts),
       idleTimeoutMs,
       (shellSession, reason) => {
         if (this.sessions.get(key) === shellSession) this.sessions.delete(key);

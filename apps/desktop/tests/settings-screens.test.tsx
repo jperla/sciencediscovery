@@ -27,7 +27,7 @@ import type { ReactTestRenderer } from "./support/dom-renderer.js";
 import type { ModelProfile, ModelProvider } from "../src/api/types.js";
 import type { WorkspaceActions, WorkspaceState } from "../src/app/use-workspace.js";
 import { CREDITS_PROVIDER_NAME } from "../src/auth/credits-model.js";
-import { TEXT } from "../src/text.js";
+import { setLanguage, TEXT } from "../src/text.js";
 import { SystemSettingsDialog } from "../src/views/SystemSettingsDialog.js";
 import { ModelSettings } from "../src/views/settings/ModelSettings.js";
 import { McpServers } from "../src/views/settings/system/McpServers.js";
@@ -46,8 +46,8 @@ const actions = {
   toast: noop,
 } as unknown as WorkspaceActions;
 
-function profile(id: string, name: string, model: string): ModelProfile {
-  return { id, model, name } as unknown as ModelProfile;
+function profile(id: string, name: string, model: string, over: Partial<ModelProfile> = {}): ModelProfile {
+  return { id, model, name, ...over } as unknown as ModelProfile;
 }
 
 function state(over: Partial<WorkspaceState> = {}): WorkspaceState {
@@ -58,6 +58,17 @@ function state(over: Partial<WorkspaceState> = {}): WorkspaceState {
     ...over,
   } as unknown as WorkspaceState;
 }
+
+// Skills / MCP / Specialists moved to the primary rail (#2404), so they are no
+// longer directory entries. The directory carries every other group.
+const DIRECTORY_GROUPS = Object.entries(TEXT.settings.system.groups)
+  .filter(([key]) => !["skills", "mcp", "specialists"].includes(key))
+  .map(([, group]) => group);
+// The Hyperbot page is listed only when the backend reports the Hyperbot
+// executor (#2580); these cases render a non-Hyperbot state.
+const NON_HYPERBOT_GROUPS = Object.entries(TEXT.settings.system.groups)
+  .filter(([key]) => !["skills", "mcp", "specialists", "hyperbot"].includes(key))
+  .map(([, group]) => group);
 
 describe("the model list", () => {
   it("marks exactly one default and offers to change it on the others", () => {
@@ -114,7 +125,7 @@ describe("the model list", () => {
       name: "华为账号积分模型",
       providerId: "p-credits",
     } as unknown as ModelProfile;
-    const renderCredits = (signedIn: boolean) =>
+    const renderCredits = (signedIn: boolean, staleModelIds?: ReadonlySet<string>) =>
       renderToStaticMarkup(
         <ModelSettings
           actions={actions}
@@ -122,6 +133,7 @@ describe("the model list", () => {
           client={client}
           onAddingChange={noop}
           signedIn={signedIn}
+          staleModelIds={staleModelIds}
           state={state({ models: [creditsProfile], providers: [creditsProvider] })}
         />,
       );
@@ -133,10 +145,174 @@ describe("the model list", () => {
     assert.ok(!signedOut.includes(`aria-label="${TEXT.settings.model.test}"`));
     assert.ok(!signedOut.includes(TEXT.settings.model.setDefault));
 
+    // Signed out, no account's gateway has answered, so a stale id handed down
+    // from the last session must not read as 已下线: one state per row, and
+    // still no delete — the account decides on the next sign-in.
+    const signedOutStale = renderCredits(false, new Set(["m-credits"]));
+    assert.ok(signedOutStale.includes("is-unavailable"));
+    assert.ok(signedOutStale.includes(TEXT.settings.model.requiresSignIn));
+    assert.ok(!signedOutStale.includes(TEXT.settings.model.retired));
+    assert.ok(!signedOutStale.includes(`aria-label="${TEXT.settings.model.delete}"`));
+    assert.match(signedOutStale, /class="model-row-main"[^>]*disabled=""/);
+
     const signedIn = renderCredits(true);
     assert.ok(!signedIn.includes("is-unavailable"));
     assert.ok(!signedIn.includes(TEXT.settings.model.requiresSignIn));
     assert.ok(signedIn.includes(`aria-label="${TEXT.settings.model.test}"`));
+  });
+
+  it("keeps a retired credits model's row closed: its only action is the delete", () => {
+    const creditsProvider = { id: "p-credits", name: CREDITS_PROVIDER_NAME } as unknown as ModelProvider;
+    const creditsProfile = {
+      id: "m-credits",
+      model: "credits-retired",
+      name: "华为账号积分模型",
+      providerId: "p-credits",
+    } as unknown as ModelProfile;
+    const markup = renderToStaticMarkup(
+      <ModelSettings
+        actions={actions}
+        adding={false}
+        client={client}
+        onAddingChange={noop}
+        signedIn
+        staleModelIds={new Set(["m-credits"])}
+        state={state({ models: [creditsProfile], providers: [creditsProvider] })}
+      />,
+    );
+
+    assert.ok(markup.includes(TEXT.settings.model.retired));
+    assert.equal(markup.split(`aria-label="${TEXT.settings.model.delete}"`).length - 1, 1);
+    // The row never opens, so its main button is disabled rather than a press that does nothing.
+    assert.ok(!markup.includes('aria-expanded="true"'));
+    assert.match(markup, /class="model-row-main" disabled=""/);
+  });
+
+  it("groups a provider's models into one card headed by the provider's state", () => {
+    const provider = {
+      hasApiToken: true,
+      id: "p1",
+      name: "DeepSeek",
+      tokenOptional: false,
+    } as unknown as ModelProvider;
+    const tested = (latencyMs: number, testedAt: string) => ({
+      category: "ok",
+      destination: { apiProtocol: "openai-chat-completions", baseUrl: "https://api.example.test/v1" },
+      latencyMs,
+      message: "ok",
+      ok: true,
+      testedAt,
+      timeoutMs: 30_000,
+    });
+    const markup = renderToStaticMarkup(
+      <ModelSettings
+        actions={actions}
+        adding={false}
+        client={client}
+        onAddingChange={noop}
+        signedIn
+        state={state({
+          defaultModelId: "m1",
+          models: [
+            profile("m1", "DeepSeek · probe-x", "probe-x", {
+              lastConnectivityTest: tested(99, "2026-12-01T00:00:00.000Z"),
+              providerId: "p1",
+            }),
+            profile("m2", "DeepSeek · probe-y", "probe-y", {
+              lastConnectivityTest: tested(12, "2026-12-10T00:00:00.000Z"),
+              providerId: "p1",
+            }),
+          ],
+          providers: [provider],
+        })}
+      />,
+    );
+
+    // Two models, one provider: one card and two rows inside it.
+    assert.equal(markup.split('class="model-provider-card').length - 1, 1);
+    assert.equal(markup.match(/class="model-row(?: |")/gu)?.length, 2);
+    assert.match(markup, /class="model-provider-title"><h3>DeepSeek<\/h3>/u);
+    assert.ok(markup.includes(TEXT.settings.model.modelCount(2)));
+    assert.ok(markup.includes(TEXT.settings.model.tokenSaved));
+    // The heading states the newest probe, not the first model's result.
+    const head = markup.slice(markup.indexOf("model-provider-head"), markup.indexOf("model-provider-rows"));
+    assert.ok(head.includes(TEXT.settings.model.testOk(12)));
+    assert.ok(!head.includes(TEXT.settings.model.testOk(99)));
+    // The actions stayed on the rows: the default tag and the test/delete
+    // controls are still per model.
+    assert.equal(markup.split(`settings-tag is-primary">${TEXT.settings.model.default}<`).length - 1, 1);
+    assert.equal(markup.split(`aria-label="${TEXT.settings.model.test}"`).length - 1, 2);
+    assert.equal(markup.split(`aria-label="${TEXT.settings.model.delete}"`).length - 1, 2);
+  });
+
+  it("resolves equal probe timestamps to the later model row", () => {
+    const provider = { hasApiToken: true, id: "p1", name: "DeepSeek", tokenOptional: false } as unknown as ModelProvider;
+    const testAt = "2026-12-10T00:00:00.000Z";
+    const test = (latencyMs: number) => ({
+      category: "ok",
+      destination: { apiProtocol: "openai-chat-completions", baseUrl: "https://api.example.test/v1" },
+      latencyMs,
+      message: "ok",
+      ok: true,
+      testedAt: testAt,
+      timeoutMs: 30_000,
+    });
+    const markup = renderToStaticMarkup(
+      <ModelSettings
+        actions={actions}
+        adding={false}
+        client={client}
+        onAddingChange={noop}
+        signedIn
+        state={state({
+          models: [
+            profile("m1", "DeepSeek · first", "first", { lastConnectivityTest: test(11), providerId: "p1" }),
+            profile("m2", "DeepSeek · second", "second", { lastConnectivityTest: test(22), providerId: "p1" }),
+          ],
+          providers: [provider],
+        })}
+      />,
+    );
+    const head = markup.slice(markup.indexOf("model-provider-head"), markup.indexOf("model-provider-rows"));
+    // Equal timestamps resolve to the later row by design; the tie-break is
+    // explicit so the heading cannot silently follow the loop's last-wins order.
+    assert.ok(head.includes(TEXT.settings.model.testOk(22)));
+    assert.ok(!head.includes(TEXT.settings.model.testOk(11)));
+  });
+
+  it("keeps a profile with no provider record and shows a provider with no models", () => {
+    const emptyProvider = {
+      hasApiToken: false,
+      id: "p-empty",
+      name: "Empty gateway",
+      tokenOptional: false,
+    } as unknown as ModelProvider;
+    const markup = renderToStaticMarkup(
+      <ModelSettings
+        actions={actions}
+        adding={false}
+        client={client}
+        onAddingChange={noop}
+        signedIn
+        state={state({
+          models: [profile("m1", "Probe 不可达 · probe-model", "probe-model", { providerId: "gone" })],
+          providers: [emptyProvider],
+        })}
+      />,
+    );
+
+    // The provider record still gets its card, and the providerless profile
+    // keeps its own card with the actions it had (#2368).
+    assert.equal(markup.split('class="model-provider-card').length - 1, 2);
+    assert.match(markup, /class="model-provider-card is-standalone"/u);
+    // Without a provider record the stored name is the only name there is:
+    // the heading and the row keep its provider half too (#2368 review F1).
+    assert.match(markup, /class="model-provider-title"><h3>Probe 不可达 · probe-model<\/h3>/u);
+    assert.ok(markup.includes("<strong>Probe 不可达 · probe-model</strong>"));
+    assert.ok(markup.includes(TEXT.settings.model.providerEmpty));
+    assert.ok(markup.includes(TEXT.settings.model.tokenMissing));
+    assert.ok(markup.includes(TEXT.settings.model.setDefault));
+    assert.equal(markup.split(`aria-label="${TEXT.settings.model.test}"`).length - 1, 1);
   });
 
   it("explains an empty catalog instead of showing an empty list", () => {
@@ -198,9 +374,11 @@ describe("the settings dialog", () => {
     for (const category of Object.values(TEXT.settings.system.categories)) {
       assert.ok(markup.includes(category), `missing category ${category}`);
     }
-    for (const group of Object.values(TEXT.settings.system.groups)) {
+    for (const group of NON_HYPERBOT_GROUPS) {
       assert.ok(markup.includes(group.label), `missing group ${group.label}`);
     }
+    assert.ok(!markup.includes(TEXT.settings.system.groups.hyperbot.label),
+      "the Hyperbot page is listed on a non-Hyperbot backend");
     assert.match(markup, /aria-current="page"[^>]*class="active"/);
     assert.ok(markup.includes(TEXT.settings.model.add));
   });
@@ -315,9 +493,12 @@ describe("the directory's search box", () => {
     return view;
   };
   const box = (view: ReactTestRenderer) => view.root.findByProps({ className: "settings-nav-search" }).findByType("input");
+  // A page button is whatever sits directly inside the directory's `li`. The
+  // count must not depend on the tooltip: an entry without a sentence (关于,
+  // design D4) has nothing to say on hover and gets no `title`, and would be
+  // left out of the count.
   const pageButtons = (view: ReactTestRenderer) =>
-    view.root.findAll((node) => node.type === "button" && String(node.props["title"] ?? "") !== "")
-      .filter((node) => node.parent?.type === "li");
+    view.root.findAll((node) => node.type === "button" && node.parent?.type === "li");
   const type = async (view: ReactTestRenderer, value: string) => {
     await act(async () => box(view).props.onChange({ target: { value } }));
   };
@@ -325,7 +506,7 @@ describe("the directory's search box", () => {
   it("keeps the pages a query matches, and opens their category", async () => {
     const view = await mountDialog();
     try {
-      assert.equal(pageButtons(view).length, Object.keys(TEXT.settings.system.groups).length,
+      assert.equal(pageButtons(view).length, NON_HYPERBOT_GROUPS.length,
         "the whole directory is drawn before anything is typed");
 
       await type(view, "超时");
@@ -334,7 +515,7 @@ describe("the directory's search box", () => {
       assert.ok(JSON.stringify(view.toJSON()).includes(TEXT.settings.system.groups.timeouts.label));
 
       await type(view, "");
-      assert.equal(pageButtons(view).length, Object.keys(TEXT.settings.system.groups).length,
+      assert.equal(pageButtons(view).length, NON_HYPERBOT_GROUPS.length,
         "clearing the box brings the directory back");
     } finally {
       await act(async () => view.unmount());
@@ -354,7 +535,7 @@ describe("the directory's search box", () => {
       });
       assert.equal(box(view).props.value, "", "Escape empties the box");
       assert.equal(stopped, true, "and keeps the key from the surface's own Escape");
-      assert.equal(pageButtons(view).length, Object.keys(TEXT.settings.system.groups).length,
+      assert.equal(pageButtons(view).length, NON_HYPERBOT_GROUPS.length,
         "the directory is back");
     } finally {
       await act(async () => view.unmount());
@@ -458,6 +639,33 @@ describe("the directory's search box", () => {
       assert.equal(list.props["hidden"], false, "the category is still expanded once the query is gone");
     } finally {
       await act(async () => view.unmount());
+    }
+  });
+
+  it("describes the search box without advertising the panel's slash shortcut", async () => {
+    const view = await mountDialog();
+    try {
+      const placeholder = String(box(view).props.placeholder);
+      assert.equal(placeholder, "搜索设置页");
+      assert.equal(TEXT.settings.system.navSearchPlaceholder, "搜索设置页");
+      assert.doesNotMatch(placeholder, /\/|聚焦/);
+    } finally {
+      await act(async () => view.unmount());
+    }
+
+    setLanguage("en");
+    try {
+      const english = await mountDialog();
+      try {
+        const placeholder = String(box(english).props.placeholder);
+        assert.equal(placeholder, "Search settings");
+        assert.equal(TEXT.settings.system.navSearchPlaceholder, "Search settings");
+        assert.doesNotMatch(placeholder, /\/|press/i);
+      } finally {
+        await act(async () => english.unmount());
+      }
+    } finally {
+      setLanguage("zh-CN");
     }
   });
 

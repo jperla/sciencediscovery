@@ -1,10 +1,8 @@
 # apps/desktop E2E
 
-A browser entry for the desktop front end, separate from the repository-wide
-`.e2e` suite. The shared suite drives `apps/web` against a real stack and a
-fixture workspace; the desktop journeys here start from the states that suite
-cannot provide — no token, no project, no model — so each spec owns its
-workspace instead.
+A browser entry for the desktop front end. Each spec owns an isolated workspace
+and starts from the desktop states it needs, including no token, no project and no
+model.
 
 This is the **L2** entry: every `/api/**` response is mocked, so it runs on a
 PR without credentials. The real-model counterpart lives in
@@ -66,16 +64,20 @@ never be counted as mock evidence.
 | `failure-cards.spec.ts` | timeout cards, keyboard diagnostics, narrow layout, persisted replay, repeated failures, recovery and language switch |
 | `failed-skill-cards.spec.ts` | a skipped bundled skill stays visible as a failed card in 设置 › 技能, and is offered by neither the `/` palette nor the specialist picker, in Chinese and English |
 | `conversation.spec.ts` | compose, Enter vs Shift+Enter, SSE answer, persisted transcript |
+| `run-progress.spec.ts` | a live turn's stage line, elapsed-vs-expected idle budget, overdue notice, and reopening a quiet run in zh-CN and en |
 | `sessions.spec.ts` | rename and delete, both proved across a reload |
 | `settings.spec.ts` | default model and interface language surviving a reload |
 | `workspace.spec.ts` | file picker upload, and the health-reported size ceiling |
+| `uploaded-artifacts.spec.ts` | an uploaded Artifact without a turn appears in 产物 and opens from its citation chip, in Chinese and English |
+| `session-environment.spec.ts` | a Session follows the global environment by default and pins an external environment from its settings |
+| `sketch-reading.spec.ts` | write on the composer's sketchpad, read it, correct and insert it; read an attached photo; no model that reads images, and reading not installed |
 
 `failure-cards.spec.ts` uses the same per-page API isolation and shares only the
 step reporter with `test/helpers/journey-report.ts`. It requires no API server,
 model stub or global timeout changes. The main journey’s five steps check Desktop rendering of
 mocked SSE failures and replay; they do not verify real backend timeout
 classification or persistence. Run it with the Desktop config above, appending
-`failure-cards.spec.ts`. It is intentionally outside the Web E2E catalogue.
+`failure-cards.spec.ts`. It is part of the standalone Desktop E2E suite.
 
 Three additional cases cover standalone tool, kernel and untyped timeout notices
 beside a later completed answer. Each reloads in Chinese and English, checks the

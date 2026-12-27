@@ -21,12 +21,15 @@ import { readFileSync } from "node:fs";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { takeFeedbackTab } from "../src/feedback/open.js";
 import type { WorkspaceActions } from "../src/app/use-workspace.js";
 import { EN } from "../src/text/en.js";
 import { TEXT } from "../src/text.js";
+import { RowMenu } from "../src/views/RowMenu.js";
 import { searchShortcutLabel, Sidebar } from "../src/views/Sidebar.js";
 
 import { act, create } from "./support/dom-renderer.js";
+import { sidebarResize } from "./support/sidebar-resize.js";
 import type { ReactTestRenderer } from "./support/dom-renderer.js";
 
 // `act` states its warnings only when the environment says it may be used; the
@@ -45,7 +48,7 @@ function project(id: string, name: string) {
 
 function render(over: Partial<Parameters<typeof Sidebar>[0]> = {}): string {
   return renderToStaticMarkup(
-    <Sidebar actions={actions} projects={[]} recent={[]} sessionsByProject={{}} {...over} />,
+    <Sidebar actions={actions} projects={[]} recent={[]} resize={sidebarResize()} sessionsByProject={{}} {...over} />,
   );
 }
 
@@ -82,22 +85,24 @@ test("a project lists its sessions most recently used first", () => {
   assert.ok(markup.indexOf("较新的会话") < markup.indexOf("较早的会话"));
 });
 
-test("the title row carries the 搜索 magnifier, and the column spends no row on it", () => {
+test("Search follows Import in the new-session group and retains its dialog shortcut", () => {
   const markup = render({ onSearch: () => {}, recent: [session("s1", "结构比对")] });
-  const button = markup.indexOf('class="side-head-button"');
-  assert.ok(button >= 0, "the magnifier is missing from the title row");
+  const button = markup.indexOf('class="side-new side-search-entry"');
+  assert.ok(button >= 0, "the labelled Search row is missing");
   assert.match(markup.slice(Math.max(0, button - 240), button + 240), /aria-label="搜索"/u, "it is named for a screen reader");
   // #1864: the only global shortcut used to be invisible — no label said it
   // existed, so only people who read the source could find it.
   assert.match(markup.slice(Math.max(0, button - 240), button + 300), /aria-keyshortcuts="Control\+K Meta\+K"/u, "the key is announced to assistive tech");
   assert.ok(markup.includes(`title="${TEXT.sidebar.searchLabelWithShortcut("Ctrl+K")}"`), "and the tooltip names it");
-  assert.doesNotMatch(markup, /side-search-entry/, "the old 搜索 row is gone");
+  assert.ok(button < markup.indexOf('class="side-scroll"'), "Search stays in the top action group");
+  assert.ok(markup.indexOf('class="side-new side-import-button"') < button, "Import precedes Search in the original action group");
+  assert.match(markup.slice(button, button + 700), /<span>搜索<\/span>/u);
   assert.doesNotMatch(markup, /type="search"/, "and no field is drawn in the column at all");
   assert.doesNotMatch(markup, /search-panel/, "the dialog is not part of the resting markup");
 
   // A column rendered without a workspace has nothing to search.
   const bare = render({ recent: [session("s1", "结构比对")] });
-  assert.doesNotMatch(bare, /side-head-button/);
+  assert.doesNotMatch(bare, /side-search-entry/);
 });
 
 test("a session row carries the double-click rename as its own tooltip", () => {
@@ -149,7 +154,7 @@ test("the running session is marked on its own row, not in a section of its own"
   const markup = render({
     activeSessionId: "s1",
     recent: [session("s1", "结构比对"), session("s2", "文献综述")],
-    running: true,
+    sessionRuns: { s1: { id: "r1", status: "running" } },
   });
   // One row, one spinner: the run belongs to the Session the user is looking
   // at, not to a section of its own.
@@ -160,6 +165,93 @@ test("the running session is marked on its own row, not in a section of its own"
   assert.ok(active < spinner, "the spinner is not inside the running session's row");
   // The idle row after it carries none.
   assert.ok(spinner < markup.indexOf("文献综述"));
+});
+
+test("a background session keeps its own run indicator when another session is open", () => {
+  const markup = render({
+    activeSessionId: "s2",
+    recent: [session("s1", "后台运行的会话"), session("s2", "正在看的会话")],
+    sessionRuns: { s1: { id: "run-a", status: "running" } },
+  });
+  // The run belongs to s1 even though s2 is the row the reader is on. Before
+  // #2167 the spinner was keyed to `active`, so switching away hid it.
+  assert.equal(markup.split("side-spinner").length - 1, 1);
+  const backgroundName = markup.indexOf("后台运行的会话");
+  const spinner = markup.indexOf("side-spinner");
+  const openName = markup.indexOf("正在看的会话");
+  assert.ok(backgroundName < spinner && spinner < openName, "the spinner left the background row");
+  assert.match(markup.slice(spinner - 180, spinner), new RegExp(`aria-label="${TEXT.sidebar.runStatus.running}"`, "u"));
+});
+
+test("two running sessions each show their own spinner, and the idle one shows none", () => {
+  const markup = render({
+    recent: [session("s1", "会话 A"), session("s2", "会话 B"), session("s3", "会话 C")],
+    sessionRuns: {
+      s1: { id: "run-a", status: "running" },
+      s2: { id: "run-b", status: "running" },
+    },
+  });
+  assert.equal(markup.split("side-spinner").length - 1, 2);
+  assert.equal(markup.split('class="side-session-name"').length - 1, 3);
+  // The third row is idle: its name and stamp, no icon or placeholder.
+  const idle = markup.slice(markup.indexOf("会话 C"), markup.indexOf("</button>", markup.indexOf("会话 C")));
+  assert.doesNotMatch(idle, /side-spinner|side-run-indicator/u);
+});
+
+test("blocked and queued are static, distinguishable marks rather than the running spinner", () => {
+  const markup = render({
+    recent: [session("s1", "等待授权"), session("s2", "排队中"), session("s3", "运行中")],
+    sessionRuns: {
+      s1: { id: "run-blocked", status: "blocked" },
+      s2: { id: "run-queued", status: "queued" },
+      s3: { id: "run-running", status: "running" },
+    },
+  });
+  assert.equal(markup.split("side-run-blocked").length - 1, 1);
+  assert.equal(markup.split("side-run-queued").length - 1, 1);
+  assert.equal(markup.split("side-spinner").length - 1, 1);
+  assert.match(markup, new RegExp(`aria-label="${TEXT.sidebar.runStatus.blocked}"`, "u"));
+  assert.match(markup, new RegExp(`aria-label="${TEXT.sidebar.runStatus.queued}"`, "u"));
+  // A blocked mark carries a glyph; the queued one is a hollow ring with no text.
+  assert.match(markup, /side-run-blocked" role="img" title="[^"]+">!<\/span>/u);
+  assert.match(markup, /side-run-queued" role="img" title="[^"]+"><\/span>/u);
+});
+
+test("a background run makes that session's archive entry inert and says why", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: false })) as unknown as typeof fetch;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <Sidebar
+          actions={actions}
+          projects={[]}
+          recent={[session("s1", "后台运行的会话"), session("s2", "正在看的会话")]}
+          resize={sidebarResize()}
+          sessionRuns={{ s1: { id: "run-a", status: "running" } }}
+          sessionsByProject={{}}
+        />,
+      );
+    });
+    const [backgroundMenu] = renderer!.root.findAll(
+      (node) => node.type === "button" && node.props["aria-label"] === TEXT.sessionBar.sessionMenu,
+    );
+    assert.ok(backgroundMenu, "the background row has no menu trigger");
+    await act(async () => { backgroundMenu.props.onClick({ clientX: 10, clientY: 10 }); });
+
+    const note = renderer!.root.findAll((node) => node.props.className === "ctx-note");
+    assert.equal(note[0]?.children[0], TEXT.errors.archiveBlockedByRun, "the reason is on screen, not only after a 409");
+    const entries = renderer!.root.findAllByProps({ role: "menuitem" });
+    const archive = entries.find((entry) =>
+      entry.findAll((node) => node.type === "span" && node.props.className === "ctx-item-label")
+        .some((label) => label.children.includes(TEXT.menu.archive)));
+    assert.ok(archive, "the archive entry is missing");
+    assert.equal(archive.props.disabled, true, "a background run's archive entry is still pressable");
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("a session the service still calls untitled reads in the interface language", () => {
@@ -203,11 +295,22 @@ test("the section labels take a row title's size, not its weight, in the muted c
   // muted asides whose contrast hint-contrast.test.ts holds at WCAG AA.
   assert.match(label, /color: var\(--text-hint\);/);
   assert.doesNotMatch(label, /color: #[0-9a-f]{3,6};/i);
-  // The `+` beside 项目 is the label's own size and weight, so it reads as a mark
-  // on the heading rather than as a louder control beside it.
+  // The `+` beside 项目 is the shared 16px / 1.8-stroke glyph, not a text `+`
+  // sized by the heading's own type: it has to match 新建会话 and a Project row's
+  // `+` (#2213). So the rule no longer sizes a glyph, and the control itself is
+  // drawn with the same SVG as the other two add buttons.
   const add = rule(".side-label-row .side-mini-button.is-add");
-  assert.equal(size(add), "14");
-  assert.match(add, /font-weight: 400;/);
+  assert.doesNotMatch(add, /font-size:|font-weight:/, "the rule no longer sizes a glyph");
+  const addMarkup = render({ projects: [project("p1", "Catalyst")] })
+    .split("<button")
+    .map((chunk) => chunk.split("</button>")[0]!)
+    .find((chunk) => chunk.includes("is-add") && chunk.includes(`aria-label="${TEXT.sidebar.newProject}"`));
+  assert.ok(addMarkup, "the heading draws its add control");
+  assert.match(addMarkup!, /<svg[^>]*height="16"[^>]*width="16"/u, "it is the shared 16x16 glyph");
+  assert.match(addMarkup!, /viewBox="0 0 24 24"/u, "with the shared viewBox");
+  assert.match(addMarkup!, /stroke-width="1.8"/u, "and the shared stroke");
+  assert.match(addMarkup!, /<path d="M12 5v14M5 12h14"/u, "with the same path");
+  assert.doesNotMatch(addMarkup!, />\s*\+\s*</u, "not a text plus");
   // 新建项目 waits out of the way until the heading is pointed at, and comes
   // back for the keyboard too: `opacity` keeps it in the tab order, where
   // `display: none` would not.
@@ -216,6 +319,32 @@ test("the section labels take a row title's size, not its weight, in the muted c
   assert.match(rule(".side-label-row:hover .side-mini-button.is-add"), /opacity: 1;/);
   assert.match(rule(".side-label-row:focus-within .side-mini-button.is-add"), /opacity: 1;/);
   assert.match(rule(".side-label-row .side-mini-button.is-add:focus-visible"), /opacity: 1;/);
+});
+
+test("the section headings take a tighter top band without widening the action group", () => {
+  // 项目 and 会话 are quiet captions: their top padding was the largest blank
+  // above the list and pushed sessions out of the first screen (#2133). The
+  // action group above keeps its 2px gap — it must not be widened to mimic the
+  // old spacing. Row heights and truncation stay untouched.
+  const read = (file: string) =>
+    readFileSync(new URL(`../src/styles/${file}`, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//gu, "");
+  const ruleIn = (css: string, selector: string) => {
+    for (const match of css.matchAll(/^([^{}\n][^{}]*?)\{([^{}]*)\}/gmu)) {
+      const selectors = match[1]!.split(",").map((part) => part.trim());
+      if (selectors.includes(selector)) return `${match[1]}{${match[2]}}`;
+    }
+    assert.fail(`${selector} has no rule`);
+  };
+  const design = read("design.css");
+  assert.match(ruleIn(design, ".side-label"), /padding: 16px 12px 8px;/);
+  assert.match(ruleIn(design, ".side-label-spaced"), /padding-top: 16px;/);
+  assert.match(ruleIn(design, ".side-row"), /min-height: 36px;/);
+  assert.match(ruleIn(design, ".side-session"), /height: 36px;/);
+  assert.match(design, /\.side-session-name\s*\{[^}]*text-overflow:\s*ellipsis;/u);
+  assert.match(design, /\.side-row\.side-sub\.is-active\s*\{[^}]*background:\s*#e8e8e8;/u);
+  const actions = read("research-package.css");
+  assert.match(ruleIn(actions, ".side-new-split"), /gap:2px;/);
+  assert.match(ruleIn(actions, ".side-new-split .side-new"), /margin-top:0;/);
 });
 
 test("a row's own actions wait for the pointer, on Project rows and Session rows alike", () => {
@@ -321,6 +450,7 @@ test("pressing a project's name folds and unfolds its sessions, and aria-expande
           actions={actions}
           projects={[project("p1", "脓毒症研究")]}
           recent={[]}
+          resize={sidebarResize()}
           sessionsByProject={{ p1: [session("s1", "文献综述", undefined, "p1")] }}
         />,
       );
@@ -346,6 +476,197 @@ test("pressing a project's name folds and unfolds its sessions, and aria-expande
   }
 });
 
+test("信息反馈 opens a two-item menu whose rows pick the dialog's view", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: false })) as unknown as typeof fetch;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <Sidebar actions={actions} projects={[]} recent={[]} resize={sidebarResize()} sessionsByProject={{}} />,
+      );
+    });
+    const entry = () => renderer!.root.findAllByType("button")
+      .find((node) => node.props.className === "side-feedback");
+    assert.ok(entry(), "the sidebar lost its feedback entry");
+    assert.equal(entry()!.props["aria-label"], "信息反馈");
+    assert.equal(entry()!.props["aria-haspopup"], "menu");
+
+    const clickEntry = async () => {
+      await act(async () => {
+        entry()!.props.onClick({
+          currentTarget: { getBoundingClientRect: () => ({ left: 24, top: 640, width: 96, height: 32 }) },
+        });
+      });
+    };
+    await clickEntry();
+    assert.equal(entry()!.props["aria-expanded"], true, "the entry does not report its menu as open");
+    const menuNode = renderer!.root.findAllByProps({ className: "ctx-menu feedback-menu" })[0]!;
+    assert.equal(menuNode.props.style.width, 96, "the panel does not share the entry's width");
+    assert.equal(menuNode.props.style.minWidth, 0);
+    const items = () => renderer!.root.findAllByProps({ role: "menuitem" });
+    assert.equal(items().length, 2, "the menu does not offer exactly two rows");
+    assert.ok(JSON.stringify(renderer!.toJSON()).includes("填写反馈"));
+    assert.ok(JSON.stringify(renderer!.toJSON()).includes("我的反馈"));
+
+    await act(async () => { items()[1]!.props.onClick(); });
+    assert.equal(takeFeedbackTab(), "history", "我的反馈 did not open the history view");
+
+    await clickEntry();
+    await act(async () => { items()[0]!.props.onClick(); });
+    assert.equal(takeFeedbackTab(), "compose", "填写反馈 did not open the compose view");
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("ArrowDown and ArrowUp open the feedback menu at the first or last entry", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: false })) as unknown as typeof fetch;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <Sidebar actions={actions} projects={[]} recent={[]} resize={sidebarResize()} sessionsByProject={{}} />,
+      );
+    });
+    const entry = () => renderer!.root.findAllByType("button")
+      .find((node) => node.props.className === "side-feedback");
+    const press = async (key: string) => {
+      let prevented = 0;
+      const trigger = { getBoundingClientRect: () => ({ left: 24, top: 640, width: 96, height: 32 }) };
+      await act(async () => {
+        entry()!.props.onKeyDown({
+          currentTarget: trigger,
+          key,
+          preventDefault() { prevented += 1; },
+        });
+      });
+      return prevented;
+    };
+    const currentMenu = () => renderer!.root.findByType(RowMenu).props.menu;
+
+    assert.equal(await press("ArrowDown"), 1);
+    assert.equal(currentMenu().keyboard, true);
+    assert.equal(currentMenu().initialFocus, "first");
+    assert.equal(currentMenu().width, 96);
+
+    assert.equal(await press("ArrowUp"), 1);
+    assert.equal(currentMenu().initialFocus, "last");
+
+    assert.equal(await press("End"), 1);
+    assert.equal(currentMenu().initialFocus, "last");
+
+    assert.equal(await press("Home"), 1);
+    assert.equal(currentMenu().initialFocus, "first");
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("a keyboard feedback menu focuses, cycles entries, and Escape returns focus to the trigger", async () => {
+  let active: { focus(): void } | undefined;
+  const focused: string[] = [];
+  const entries: Array<{ focus(): void }> = [];
+  for (const name of ["compose", "history"]) {
+    const entry = { focus() { active = entry; focused.push(name); } };
+    entries.push(entry);
+  }
+  const anchor = { focus() { focused.push("trigger"); } };
+  const rootNode = {
+    getBoundingClientRect: () => ({ bottom: 73, height: 73, left: 0, right: 96, top: 0, width: 96 }),
+    querySelectorAll: () => entries,
+    style: {} as CSSStyleDeclaration,
+  };
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const menu = (initialFocus?: "first" | "last") => ({
+    above: true,
+    anchor: anchor as unknown as HTMLElement,
+    className: "feedback-menu",
+    initialFocus,
+    items: [
+      { label: "填写反馈", onSelect: () => {} },
+      { label: "我的反馈", onSelect: () => {} },
+    ],
+    keyboard: true,
+    width: 96,
+    x: 20,
+    y: 20,
+  });
+  const mountOptions = {
+    createNodeMock: (node: { props: { className?: string } }) =>
+      node.props.className === "ctx-menu feedback-menu" ? rootNode : undefined,
+  };
+  let view: ReactTestRenderer | undefined;
+  let lastView: ReactTestRenderer | undefined;
+  let closed = 0;
+  try {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { innerHeight: 800, innerWidth: 1200 },
+    });
+    await act(async () => {
+      view = create(<RowMenu menu={menu()} onClose={() => { closed += 1; }} />, mountOptions);
+    });
+    assert.deepEqual(focused, ["compose"], "the first entry does not take focus on open");
+
+    await act(async () => {
+      lastView = create(<RowMenu menu={menu("last")} onClose={() => {}} />, mountOptions);
+    });
+    assert.deepEqual(focused, ["compose", "history"], "initialFocus=last does not focus the last entry");
+    await act(async () => lastView!.unmount());
+    active = entries[0];
+
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        get activeElement() { return active; },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    const panel = () => view!.root.findAllByProps({ role: "menu" })[0]!;
+    const press = async (key: string) => {
+      let prevented = 0;
+      let stopped = 0;
+      await act(async () => {
+        panel().props.onKeyDown({
+          key,
+          preventDefault() { prevented += 1; },
+          stopPropagation() { stopped += 1; },
+        });
+      });
+      return { prevented, stopped };
+    };
+
+    await press("ArrowDown");
+    assert.equal(active, entries[1], "ArrowDown did not move to the second entry");
+    await press("ArrowDown");
+    assert.equal(active, entries[0], "ArrowDown did not wrap to the first entry");
+    await press("ArrowUp");
+    assert.equal(active, entries[1], "ArrowUp did not wrap to the last entry");
+    await press("Home");
+    assert.equal(active, entries[0], "Home did not move to the first entry");
+    await press("End");
+    assert.equal(active, entries[1], "End did not move to the last entry");
+    const escape = await press("Escape");
+    assert.equal(escape.prevented, 1);
+    assert.equal(escape.stopped, 1);
+    assert.equal(closed, 1, "Escape did not close the menu");
+    assert.equal(focused.at(-1), "trigger", "Escape did not return focus to the trigger");
+  } finally {
+    if (lastView) await act(async () => lastView!.unmount());
+    if (view) await act(async () => view!.unmount());
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else delete (globalThis as { window?: unknown }).window;
+    if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
+    else delete (globalThis as { document?: unknown }).document;
+  }
+});
+
 test("the project the open session belongs to is the only fold marked active", () => {
   const markup = render({
     activeProjectId: "p2",
@@ -354,14 +675,32 @@ test("the project the open session belongs to is the only fold marked active", (
   assert.equal(markup.split("side-project is-open is-active").length - 1, 1);
 });
 
-test("the project row's add control is the same 16px glyph as 新建会话", () => {
+test("the active project is an edge mark, so the selected session stays the only filled row", () => {
+  const css = readFileSync(new URL("../src/styles/design.css", import.meta.url), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//gu, "");
+  // #2166: both rows used to paint a fill. The Project keeps a 2px edge so a
+  // folded Project still says which one holds the open conversation; the
+  // Session row is the one surface with a fill.
+  assert.match(css, /\.side-row\.side-project\.is-active\s*\{[^}]*background:\s*transparent;/u);
+  assert.match(css, /\.side-row\.side-project\.is-active::before\s*\{[^}]*width:\s*2px;[^}]*background:\s*#191919;/u);
+  assert.match(css, /\.side-row\.side-sub\.is-active\s*\{[^}]*background:\s*#e8e8e8;/u);
+  // Hover has to stay visible on the active fold even though the transparent
+  // rest state outranks the shared `.side-row:hover` rule.
+  assert.match(css, /\.side-row\.side-project\.is-active:hover\s*\{[^}]*background:\s*rgba\(25, 25, 25, 0\.04\);/u);
+  // The spinner is the one animated mark; reduced motion keeps a static one.
+  assert.match(css, /\.side-run-blocked\s*\{[^}]*background:\s*#b45309;/u);
+  assert.match(css, /\.side-run-queued\s*\{[^}]*border:\s*1\.5px solid/u);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.side-spinner\s*\{[\s\S]*?animation:\s*none;/u);
+});
+
+test("the project add control stays a 16px plus beside the designed new-session icon", () => {
   // It used to be a text `+` sized by font-size, which paints ~10px of ink
   // beside the 16px stroked icon and read a size smaller (#1708).
   const markup = render({ projects: [project("p1", "Catalyst")] });
 
   const newTask = /<button class="side-new"[^>]*>(.*?)<span>/u.exec(markup);
   assert.ok(newTask, "the new-session button renders");
-  assert.match(newTask![1]!, /<svg[^>]*height="16"[^>]*width="16"/u, "its glyph is 16x16");
+  assert.match(newTask![1]!, /<img[^>]*src="[^"]*new-session\.svg"/u, "New session uses the supplied design asset");
 
   // The label row has its own `is-add` (新projects); the one that belongs to a
   // project names it in its aria-label, so select by that, not by class.
@@ -400,4 +739,53 @@ test("the advertised shortcut follows the platform, and both keys really open th
   // naming only one of them is not a lie.
   const source = readFileSync(new URL("../src/views/Sidebar.tsx", import.meta.url), "utf8");
   assert.match(source, /event\.metaKey \|\| event\.ctrlKey/u, "Meta+K still works next to Ctrl+K");
+});
+
+test("the splitter states the bounds it moves between", () => {
+  // The separator is the only control that changes the column's width, so its
+  // accessible values have to describe the same range the drag enforces.
+  const markup = render({ resize: sidebarResize({ width: 360 }) });
+  assert.match(markup, /class="sidebar-splitter"/u);
+  assert.match(markup, /role="separator"/u);
+  assert.match(markup, /aria-orientation="vertical"/u);
+  assert.match(markup, /aria-valuemin="240"/u);
+  assert.match(markup, /aria-valuemax="480"/u);
+  assert.match(markup, /aria-valuenow="360"/u);
+  assert.match(markup, /aria-label="调整任务列表宽度"/u);
+});
+
+test("the splitter's keys ask for the width they name", async () => {
+  const calls: string[] = [];
+  const resize = sidebarResize({
+    jumpTo: (width) => calls.push(`jump:${width}`),
+    nudge: (delta) => calls.push(`nudge:${delta}`),
+    reset: () => calls.push("reset"),
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <Sidebar actions={actions} projects={[]} recent={[]} resize={resize} sessionsByProject={{}} />,
+      );
+    });
+    const splitter = renderer!.root.findAll(
+      (node) => (node.props as { className?: string }).className === "sidebar-splitter",
+    )[0];
+    assert.ok(splitter, "the splitter is not rendered");
+    const press = (key: string, shiftKey = false) => {
+      splitter.props.onKeyDown({ key, preventDefault() {}, shiftKey });
+    };
+    press("ArrowRight");
+    press("ArrowLeft");
+    press("ArrowRight", true);
+    press("Home");
+    press("End");
+    press("Enter");
+    splitter.props.onDoubleClick();
+    assert.deepEqual(calls, [
+      "nudge:16", "nudge:-16", "nudge:64", "jump:240", "jump:480", "reset", "reset",
+    ]);
+  } finally {
+    await act(async () => { renderer?.unmount(); });
+  }
 });

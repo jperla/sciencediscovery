@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 
 import type {
+  DisabledMcpSource,
   McpCatalog,
   McpCatalogTool,
   McpSourceManifest,
@@ -66,6 +67,14 @@ export function inputSchemasCompatible(
   return true;
 }
 
+/** What an app-supplied readiness probe can say about a ready source. */
+export interface SourceReadinessOverride {
+  error?: string;
+  /** `waiting` means the service the source needs has not been started yet;
+   *  it is a hint, not a configuration fault. */
+  status: "misconfigured" | "unavailable" | "waiting";
+}
+
 function statusFor(manifest: McpSourceManifest, catalog: McpCatalog): McpSourceStatus {
   const toolIds = Object.keys(manifest.tools);
   const server = catalog.servers.find((candidate) => candidate.id === manifest.transport.mcpServerId);
@@ -114,11 +123,20 @@ export class McpSourceCatalog {
     private readonly outages: SourceOutages = sourceOutages,
     /** Reject discovery results captured before a configuration/auth mutation. */
     private readonly configurationRevision?: () => string,
+    /** Per-source readiness supplied by the app layer: the shared catalog knows
+     *  nothing about one connector's configuration or the environment it reads
+     *  (review F3). Returning an override replaces the listed status; throwing
+     *  marks the source unavailable with the thrown message. */
+    private readonly readinessProbe?: (sourceId: string) => Promise<SourceReadinessOverride | undefined> | SourceReadinessOverride | undefined,
+    /** App-layer configuration lookup for genuinely switched-off custom MCP servers.
+     *  Kept separate from `statuses`: an enabled server can also be unavailable. */
+    private readonly disabledSourceLookup?: () => readonly DisabledMcpSource[],
   ) {}
 
   private apply(catalog: McpCatalog): McpCatalog {
     this.onCatalog?.(catalog);
     this.catalog = catalog;
+    this.statusGeneration += 1;
     this.statuses.clear();
     for (const source of this.registry.list()) {
       this.statuses.set(source.manifest.id, statusFor(source.manifest, catalog));
@@ -126,17 +144,53 @@ export class McpSourceCatalog {
     return structuredClone(catalog);
   }
 
+  /** Ask the app layer whether each ready source is actually usable. The
+   *  catalog stays a generic status table; the probe owns any connector-specific
+   *  configuration and upstream request (review F3). */
+  private async probeReadiness(statuses: Map<string, McpSourceStatus> = this.statuses): Promise<void> {
+    if (!this.readinessProbe) return;
+    for (const source of this.registry.list()) {
+      const id = source.manifest.id;
+      const current = statuses.get(id);
+      if (!current) continue;
+      const down = (status: SourceReadinessOverride["status"], error?: string): void => {
+        statuses.set(id, {
+          ...current, availableTools: [], missingTools: Object.keys(source.manifest.tools),
+          status, ...(error ? { error } : {}),
+        });
+      };
+      try {
+        // Probes run for every source, not only the ready ones: a connector whose
+        // transport the catalog could not start (an unconfigured Wiki hides its
+        // server from the bundled gateway) is exactly the state the app layer has
+        // to explain, and skipping it made that override unreachable (#2043 F3/F5).
+        const override = await this.readinessProbe(id);
+        if (override) down(override.status, override.error);
+      } catch (error) {
+        if (current.status === "ready") down("unavailable", error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+
   async refresh(signal?: AbortSignal): Promise<McpCatalog> {
     const revision = this.configurationRevision?.();
     const run = this.gateway.catalog(signal, this.proxyMapProvider?.())
-      .then((catalog) => this.applyCurrent(catalog, revision));
+      .then(async (catalog) => {
+        const applied = this.applyCurrent(catalog, revision);
+        if (revision === this.configurationRevision?.()) await this.probeReadiness();
+        return applied;
+      });
     return this.trackInFlight(run);
   }
 
   async reload(signal?: AbortSignal): Promise<McpCatalog> {
     const revision = this.configurationRevision?.();
     const run = this.gateway.reload(this.proxyMapProvider?.(), signal)
-      .then((catalog) => this.applyCurrent(catalog, revision));
+      .then(async (catalog) => {
+        const applied = this.applyCurrent(catalog, revision);
+        if (revision === this.configurationRevision?.()) await this.probeReadiness();
+        return applied;
+      });
     return this.trackInFlight(run);
   }
 
@@ -175,10 +229,55 @@ export class McpSourceCatalog {
     if (this.inFlight) await this.inFlight.catch(() => undefined);
     const liveRevision = this.configurationRevision?.();
     if (this.catalog && liveRevision !== undefined && this.catalogRevision === liveRevision) {
+      // A source waiting for a local service changes no configuration: the
+      // cached snapshot would otherwise stay `waiting` for this explicit
+      // reload path until some unrelated read re-probes it.
+      if (this.listStatuses().some((status) => status.status === "waiting")) await this.reprobeReadiness();
       return this.getCatalog()!;
     }
     return this.reload(signal);
   }
+
+  /** Re-run the app-layer readiness probe against the CURRENT catalog snapshot.
+   *
+   * `refresh` and `reload` probe right after re-reading the catalog, and
+   * `reloadIfChanged` returns the snapshot without either when the
+   * configuration revision is unchanged. A source whose readiness depends on
+   * something outside the configuration — LLM Wiki waits for a local service
+   * the reader starts later — changes without a revision bump, so a settings
+   * page poll can ask again here without rebuilding connections. The snapshot's
+   * own statuses are derived again first, so a source that now answers returns
+   * to ready. */
+  async reprobeReadiness(): Promise<void> {
+    if (this.inFlight) await this.inFlight.catch(() => undefined);
+    if (this.readinessRun) return this.readinessRun;
+    const catalog = this.catalog;
+    if (!catalog || !this.readinessProbe) return;
+    this.readinessRun = (async () => {
+      // Derive the next status map off to the side and publish it only once
+      // the probe has settled: a reader during the probe keeps seeing the
+      // previous status (e.g. `waiting`) instead of an unverified, catalog-
+      // derived `ready`.
+      const generation = this.statusGeneration;
+      const next = new Map<string, McpSourceStatus>();
+      for (const source of this.registry.list()) next.set(source.manifest.id, statusFor(source.manifest, catalog));
+      await this.probeReadiness(next);
+      // A refresh/reload that landed while the probe was in flight has already
+      // published newer statuses (and possibly a different source set): this
+      // map was derived from the superseded catalog, so discard it.
+      if (this.statusGeneration !== generation) return;
+      this.statuses.clear();
+      for (const [id, status] of next) this.statuses.set(id, status);
+    })().finally(() => { this.readinessRun = undefined; });
+    return this.readinessRun;
+  }
+
+  /** The in-flight `reprobeReadiness` call, so concurrent polls share one probe. */
+  private readinessRun?: Promise<void>;
+
+  /** Bumped whenever a catalog is applied, so a stale re-probe can tell its
+   *  status map no longer describes the current catalog. */
+  private statusGeneration = 0;
 
   /** Revision of the configuration that produced the CURRENT catalog snapshot
    * (undefined until the first refresh/reload lands). [W31-④] */
@@ -219,5 +318,21 @@ export class McpSourceCatalog {
 
   listStatuses(): McpSourceStatus[] {
     return this.registry.list().map((source) => this.getStatus(source.manifest.id));
+  }
+
+  /** Genuinely switched-off sources among this selection, as reported by the
+   *  app layer's server configuration. Never inferred from catalog `status`:
+   *  an enabled server that failed or has not been discovered stays out. */
+  disabledSources(selectedSourceIds: readonly string[]): DisabledMcpSource[] {
+    if (!this.disabledSourceLookup) return [];
+    const selected = new Set(selectedSourceIds);
+    const seen = new Set<string>();
+    const result: DisabledMcpSource[] = [];
+    for (const source of this.disabledSourceLookup()) {
+      if (!selected.has(source.sourceId) || seen.has(source.sourceId)) continue;
+      seen.add(source.sourceId);
+      result.push({ sourceId: source.sourceId, name: source.name });
+    }
+    return result;
   }
 }

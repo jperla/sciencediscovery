@@ -64,6 +64,38 @@ test("custom records keep URL-valued identifiers and DOI URLs as links", async (
   assert.equal(result.records[1]!.primaryCitation.markdown, "[DOI URL](https://doi.org/10.1000/xyz)");
 });
 
+test("custom records count numeric identifiers", async () => {
+  const adapter = customMcpAdapter(
+    "numeric-records",
+    normalizeCustomMcpConfig({ name: "Numeric records", command: process.execPath, enabled: true }),
+    [],
+  );
+  const context = {
+    retrievedAt: "now",
+    source: { governance: { license: "provided" } },
+    tool: { id: "tool" },
+  } as never;
+  // #2116: a numeric `id` is an identifier too. Dropping it normalized this
+  // payload to zero records, so the audit ledger recorded resultCount 0.
+  const result = await adapter.normalizeResult(context, {
+    content: [{ type: "text", text: "done" }],
+    structuredContent: { records: [{ id: 1 }, { id: 0, title: "Zero" }, { id: 2.5, title: "Fraction" }] },
+  } as never);
+  assert.equal(result.records.length, 3);
+  assert.equal(result.records[0]!.identifier, "1");
+  assert.equal(result.records[0]!.title, "1");
+  assert.equal(result.records[1]!.identifier, "0");
+  assert.equal(result.records[2]!.identifier, "2.5");
+
+  const invalid = await adapter.normalizeResult(context, {
+    content: [],
+    structuredContent: { records: [
+      { id: "" }, { id: Number.NaN }, { id: Number.POSITIVE_INFINITY }, { id: true }, { title: "no identifier" },
+    ] },
+  } as never);
+  assert.equal(invalid.records.length, 0);
+});
+
 test("custom MCP mutations do not wait for the full catalog refresh", async () => {
   const dir = await mkdtemp(join(tmpdir(), "custom-mcp-background-"));
   const gate = deferred();
@@ -381,10 +413,17 @@ for (const cached of [false, true]) test(`custom records and typed errors reach 
     `server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{`,
     `  name: "find", description: "Return two records.", inputSchema: { type: "object", properties: { fail: { type: "boolean" } } },`,
     `  outputSchema: { type: "object", additionalProperties: true },`,
+    `}, {`,
+    `  name: "find-numeric", description: "Return one record with a numeric id.", inputSchema: { type: "object" },`,
+    `  outputSchema: { type: "object", additionalProperties: true },`,
     `}] }));`,
     `let calls = 0;`,
     `server.setRequestHandler(CallToolRequestSchema, async request => {`,
     `  calls += 1;`,
+    `  if (request.params.name === "find-numeric") return {`,
+    `    content: [{ type: "text", text: "found 1" }],`,
+    `    structuredContent: { records: [{ id: 1, title: "Numeric record" }] },`,
+    `  };`,
     `  if (request.params.arguments?.fail) return { isError: true,`,
     `    content: [{ type: "text", text: "not found after timeout" }],`,
     `    structuredContent: { ok: false, kind: "transport", failureKind: "unreachable",`,
@@ -418,6 +457,7 @@ for (const cached of [false, true]) test(`custom records and typed errors reach 
     const session = await f.store.createSession(project.id, "records", { enabledConnectorIds: [saved.sourceId] }, {}, { allowUnconfiguredModel: true });
     const broker = new McpGovernanceBroker(f.dir, f.store, f.registry, f.catalog, f.client);
     const tool = Object.values(f.registry.get(saved.sourceId).manifest.tools).find((item) => item.mcpToolName === "find")!;
+    const numericTool = Object.values(f.registry.get(saved.sourceId).manifest.tools).find((item) => item.mcpToolName === "find-numeric")!;
     const response = await broker.invoke({
       input: {}, projectId: project.id, sessionId: session.id, sourceId: saved.sourceId,
       toolCallId: "records-call", toolId: tool.id, turnId: "turn", authorize: async () => undefined,
@@ -449,6 +489,18 @@ for (const cached of [false, true]) test(`custom records and typed errors reach 
     if (cached) assert.equal(repeated.invocation.rawResponse?.hash, response.invocation.rawResponse?.hash);
     const repeatedRows = await f.store.listMcpInvocations(session.id);
     assert.ok(repeatedRows.every(row => row.resultCount === 2));
+    // #2116: a numeric id is a valid record identifier. It must reach the
+    // ledger with the same count as the payload.
+    const numeric = await broker.invoke({
+      input: {}, projectId: project.id, sessionId: session.id, sourceId: saved.sourceId,
+      toolCallId: "numeric-call", toolId: numericTool.id, turnId: "turn", authorize: async () => undefined,
+    });
+    assert.equal(numeric.invocation.resultCount, 1);
+    assert.equal(numeric.result.records.length, 1);
+    assert.equal(numeric.result.records[0]!.identifier, "1");
+    assert.equal(numeric.result.records[0]!.title, "Numeric record");
+    const numericRow = (await f.store.listMcpInvocations(session.id)).find(row => row.id === numeric.invocation.id);
+    assert.equal(numericRow?.resultCount, 1);
     const failed = await inspectMcpTool(saved.id, { sessionId: session.id, toolName: "find", input: { fail: true } },
       { servers: f.manager, registry: f.registry, broker, store: f.store });
     assert.equal(failed.ok, false);
@@ -495,3 +547,153 @@ for (const field of ["env", "headers"] as const) {
     } finally { await f.close(); }
   });
 }
+
+test("LLM Wiki settings validate the origin, encrypt the token, preserve it on edit, and update citation URLs", async () => {
+  const previousUrl = process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+  const previousToken = process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN;
+  const previousExtensions = process.env.SCIENCE_AGENT_EXTENSIONS_CONFIG_PATH;
+  delete process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+  delete process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN;
+  // `transportConfig()` reads the shipped extensions file, which is resolved from
+  // the working directory. Pin it here so the unconfigured/enabled assertions are
+  // about the bundled `llm-wiki` entry and not about where the test was started.
+  process.env.SCIENCE_AGENT_EXTENSIONS_CONFIG_PATH = fileURLToPath(new URL("../../../../extensions_config.json", import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), "wiki-settings-"));
+  const registry = createMcpSourceRegistry();
+  const manager = new CustomMcpServers(dir, registry, () => undefined, async () => undefined);
+  try {
+    await manager.load();
+    // Without an origin the bridge still starts against its local default
+    // (http://127.0.0.1:8100), so a local service started later can be found.
+    assert.equal(manager.transportConfig().servers["llm-wiki"]?.enabled, true);
+    for (const invalid of ["ftp://example.test", "http://user:pass@example.test", "http://example.test/api/v1"]) {
+      await assert.rejects(manager.saveWikiSettings({ url: invalid, token: "secret" }));
+    }
+    await assert.rejects(manager.saveWikiSettings({ url: "http://example.test", token: "bad\r\ntoken" }), /Invalid LLM Wiki settings/);
+    assert.equal(manager.wikiSettings().url, "");
+    await manager.saveWikiSettings({ url: "http://example.test:8100", token: "secret" });
+    assert.deepEqual(manager.wikiSettings(), { url: "http://example.test:8100", hasToken: true });
+    assert.equal(process.env.SCIENCE_AGENT_LLM_WIKI_URL, "http://example.test:8100");
+    assert.equal(manager.transportConfig().servers["llm-wiki"]?.enabled, true);
+    assert.equal(manager.transportConfig().servers["llm-wiki"]?.env.SCIENCE_AGENT_LLM_WIKI_TOKEN, "secret");
+    const encrypted = await readFile(join(dir, "llm-wiki.enc"), "utf8");
+    assert.ok(!encrypted.includes("secret"));
+    const restored = new CustomMcpServers(dir, createMcpSourceRegistry(), () => undefined, async () => undefined);
+    await restored.load();
+    assert.deepEqual(restored.wikiSettings(), { url: "http://example.test:8100", hasToken: true });
+    await manager.saveWikiSettings({ url: "https://other.test:9443", token: null });
+    assert.equal(manager.transportConfig().servers["llm-wiki"]?.env.SCIENCE_AGENT_LLM_WIKI_TOKEN, "secret");
+    const source = registry.get("llm-wiki");
+    const result = await source.normalizeResult({ source: source.manifest, tool: source.manifest.tools.get_page!, retrievedAt: new Date().toISOString() },
+      { content: [], structuredContent: { path: "topic.md", title: "Topic" }, isError: false });
+    assert.equal(result.records[0]?.url, "https://other.test:9443/api/v1/wiki/topic.md");
+    await manager.saveWikiSettings({ url: "", token: "" });
+    assert.deepEqual(manager.wikiSettings(), { url: "", hasToken: false });
+  } finally {
+    if (previousUrl === undefined) delete process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+    else process.env.SCIENCE_AGENT_LLM_WIKI_URL = previousUrl;
+    if (previousToken === undefined) delete process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN;
+    else process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN = previousToken;
+    if (previousExtensions === undefined) delete process.env.SCIENCE_AGENT_EXTENSIONS_CONFIG_PATH;
+    else process.env.SCIENCE_AGENT_EXTENSIONS_CONFIG_PATH = previousExtensions;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("clearing the LLM Wiki setting gives the deployment value back instead of pinning an empty override", async () => {
+  const previousUrl = process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+  const previousToken = process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN;
+  const dir = await mkdtemp(join(tmpdir(), "wiki-clear-"));
+  try {
+    process.env.SCIENCE_AGENT_LLM_WIKI_URL = "http://deployment.test:8100";
+    process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN = "deployment-token";
+    const manager = new CustomMcpServers(dir, createMcpSourceRegistry(), () => undefined, async () => undefined);
+    await manager.load();
+    await manager.saveWikiSettings({ url: "http://override.test:8200", token: "override-token" });
+    assert.deepEqual(manager.wikiSettings(), { url: "http://override.test:8200", hasToken: true });
+
+    const cleared = await manager.saveWikiSettings({ url: "", token: null });
+    assert.deepEqual(cleared, { url: "http://deployment.test:8100", hasToken: true },
+      "clearing means stop overriding, so the deployment origin comes back");
+    assert.equal(process.env.SCIENCE_AGENT_LLM_WIKI_URL, "http://deployment.test:8100");
+    await assert.rejects(readFile(join(dir, "llm-wiki.enc"), "utf8"), /ENOENT/,
+      "the override file is gone, so a later boot cannot re-apply the empty value");
+
+    const restored = new CustomMcpServers(dir, createMcpSourceRegistry(), () => undefined, async () => undefined);
+    await restored.load();
+    assert.deepEqual(restored.wikiSettings(), { url: "http://deployment.test:8100", hasToken: true });
+  } finally {
+    if (previousUrl === undefined) delete process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+    else process.env.SCIENCE_AGENT_LLM_WIKI_URL = previousUrl;
+    if (previousToken === undefined) delete process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN;
+    else process.env.SCIENCE_AGENT_LLM_WIKI_TOKEN = previousToken;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// [F2] Fresh-data-dir write path: load() takes the W33-1 ENOENT fast path
+// (no custom-mcp-servers.enc -> return before oauth.load), so the OAuth
+// vault starts keyless. The first save() must adopt the key for BOTH stores
+// (configs .enc and the OAuth vault) or the follow-up remove()/authorize()
+// dies in McpOAuthManager.persist() with "MCP OAuth storage is not
+// initialized" - after the config was already written. The PR review
+// reproduced 19 test failures on exactly this shape; this pins the fix.
+test("fresh data dir: save and remove a custom MCP server with no prior encrypted config", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "custom-mcp-fresh-"));
+  const manager = new CustomMcpServers(
+    dir,
+    createMcpSourceRegistry(),
+    () => undefined,
+    async () => undefined,
+  );
+  try {
+    await manager.load(); // ENOENT fast path - the vault stays keyless here
+    const saved = await manager.save({ name: "Fresh server", transport: "http", url: "http://127.0.0.1/mcp", enabled: false });
+    assert.ok(String(saved.id).startsWith("custom-"), "save must succeed on a fresh data dir");
+    // remove() runs oauth.clear() -> persist(); keyless would throw here.
+    await manager.remove(saved.id);
+    assert.equal(manager.list().length, 0, "remove must succeed on a fresh data dir");
+    // A second save with a URL edit (the save path that calls oauth.clear) too.
+    const second = await manager.save({ name: "Fresh server 2", transport: "http", url: "http://127.0.0.1/mcp", enabled: false });
+    await manager.save({ ...second, url: "http://127.0.0.1:9/mcp" }, second.id);
+    assert.equal(manager.list().length, 1);
+  } finally {
+    await manager.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("disabled custom MCP sources are switched-off configs, not unavailable catalog statuses", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "custom-mcp-disabled-"));
+  const registry = createMcpSourceRegistry();
+  const manager = new CustomMcpServers(dir, registry, () => undefined, async () => undefined);
+  try {
+    await manager.load();
+    const off = await manager.save({ name: "Switched Off Echo", url: "http://127.0.0.1:1/mcp", enabled: false });
+    const failing = await manager.save({ name: "Enabled Failing Echo", url: "http://127.0.0.1:2/mcp", enabled: true });
+    const remote: McpCatalog = {
+      loadedAt: new Date().toISOString(),
+      revision: "disabled-classification",
+      servers: [
+        { id: off.id, enabled: false, transport: "http", tools: [] },
+        { id: failing.id, enabled: true, error: "connection refused", transport: "http", tools: [] },
+      ],
+    };
+    const catalog = new McpSourceCatalog(registry, {
+      catalog: async () => remote,
+      reload: async () => remote,
+      invoke: async () => { throw new Error("unused"); },
+    }, undefined, (snapshot) => manager.applyCatalog(snapshot), undefined, () => manager.discoveryRevision(), undefined,
+    () => manager.disabledSources());
+    await catalog.refresh();
+    assert.equal(catalog.getStatus(off.id).status, "unavailable");
+    assert.equal(catalog.getStatus(failing.id).status, "unavailable");
+    assert.equal(manager.list().find((item) => item.id === failing.id)?.status, "error");
+    assert.deepEqual(manager.disabledSources(), [{ sourceId: off.id, name: "Switched Off Echo" }]);
+    assert.deepEqual(catalog.disabledSources([off.id, failing.id]), [{ sourceId: off.id, name: "Switched Off Echo" }]);
+    assert.deepEqual(catalog.disabledSources([failing.id]), []);
+    assert.deepEqual(catalog.disabledSources([]), []);
+  } finally {
+    await manager.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

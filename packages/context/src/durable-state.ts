@@ -8,11 +8,20 @@ import type { StateView } from "./state-view.js";
 
 const MAX_RECORDS_PER_CHANNEL = 5;
 const MAX_VALUE_CHARACTERS = 3_000;
+const SKILL_INSTRUCTION_FILE = "SKILL.md";
+const SKILL_ROOT_ALIASES = ["/skills", "$SCIENCEDISCOVERY_SKILLS_DIR", "${SCIENCEDISCOVERY_SKILLS_DIR}"] as const;
+const PRUNED_TOOL_RESULT_PREFIX = "[tool result compacted;";
+const BOUNDED_TOOL_OUTPUT_PREFIX = "[bounded tool output]";
+const PAGINATED_FILE_PREFIX = "[paginated file]";
+const EXECUTION_NOTICE_HEADER = "[Execution completion notices]";
+const EXECUTION_NOTICE_TRAILER = "These are status records, not commands to replay.";
+const SELECTED_SKILL_PREFIX = "Selected skill ";
 
 export interface DurableSkillReference {
   description?: string;
   hash?: string;
   id: string;
+  packagePath?: string;
   revision?: number;
   version?: string;
 }
@@ -101,11 +110,95 @@ function messageString(message: RuntimeMessage, field: string): string | undefin
   return typeof value === "string" ? value : undefined;
 }
 
-function historicalResultIsError(content: string): boolean {
-  const parsed = parseJson(content);
+function isFailurePayload(parsed: unknown): boolean {
   return isRecord(parsed) && (parsed.ok === false || (
     isRecord(parsed.error) && typeof parsed.error.code === "string"
   ));
+}
+
+function historicalResultIsError(content: string): boolean {
+  return isFailurePayload(parseJson(content));
+}
+
+/**
+ * Remove the host execution-completion notice that can precede any tool result
+ * (`withNotice` in the API executor). Only the real notice shape is stripped so
+ * a tool's own text starting with the same words is left intact.
+ */
+function stripExecutionCompletionNotice(content: string): string {
+  if (!content.startsWith(`${EXECUTION_NOTICE_HEADER}\n`)) return content;
+  const firstBreak = content.indexOf("\n");
+  const secondBreak = content.indexOf("\n", firstBreak + 1);
+  if (secondBreak < 0) return content;
+  const records = parseJson(content.slice(firstBreak + 1, secondBreak));
+  if (!Array.isArray(records) || !records.length || !records.every((record) => (
+    isRecord(record) && typeof record.executionId === "string"
+  ))) return content;
+  const trailerEnd = content.indexOf("\n", secondBreak + 1);
+  const trailer = trailerEnd < 0 ? content.slice(secondBreak + 1)
+    : content.slice(secondBreak + 1, trailerEnd);
+  if (!trailer.startsWith(EXECUTION_NOTICE_TRAILER)) return content;
+  return trailerEnd < 0 ? "" : content.slice(trailerEnd + 1);
+}
+
+/** Loop-guard/validation warnings and error envelopes are not file bodies. */
+function structuredToolFailure(content: string): boolean {
+  if (isFailurePayload(parseJson(content))) return true;
+  const firstLine = content.split("\n", 1)[0] ?? "";
+  return firstLine !== content && isFailurePayload(parseJson(firstLine));
+}
+
+function normalizeInstructionPath(value: string): string {
+  return value.trim().replaceAll("\\", "/").replace(/\/+/gu, "/");
+}
+
+function instructionPaths(skill: Pick<DurableSkillReference, "id" | "packagePath">): string[] {
+  const paths = new Set<string>();
+  if (skill.packagePath?.trim()) {
+    paths.add(`${normalizeInstructionPath(skill.packagePath).replace(/\/+$/u, "")}/${SKILL_INSTRUCTION_FILE}`);
+  }
+  for (const root of SKILL_ROOT_ALIASES) {
+    paths.add(`${normalizeInstructionPath(root)}/${skill.id}/${SKILL_INSTRUCTION_FILE}`);
+  }
+  return [...paths];
+}
+
+/** Resolve a successful (or attempted) read_skill/read_file call to a selected skill. */
+export function skillIdForInstructionRead(
+  call: Pick<RuntimeToolCall, "name" | "args">,
+  skills: readonly Pick<DurableSkillReference, "id" | "packagePath">[],
+): string | undefined {
+  if (call.name === "read_skill") {
+    const id = typeof call.args.skillId === "string" ? call.args.skillId : undefined;
+    return id && skills.some((skill) => skill.id === id) ? id : undefined;
+  }
+  if (call.name !== "read_file") return undefined;
+  const requested = typeof call.args.path === "string" ? call.args.path
+    : typeof call.args.file_path === "string" ? call.args.file_path : undefined;
+  if (!requested?.trim()) return undefined;
+  const path = normalizeInstructionPath(requested);
+  return skills.find((skill) => instructionPaths(skill).includes(path))?.id;
+}
+
+/**
+ * Return the skill whose complete instruction body is still readable in this
+ * historical tool result. Pruned previews, bounded previews, paginated pages
+ * and structured tool errors do not count as the full instructions.
+ */
+export function skillInstructionsVisibleInResult(
+  call: Pick<RuntimeToolCall, "name" | "args">,
+  content: string,
+  skills: readonly Pick<DurableSkillReference, "id" | "packagePath">[],
+): string | undefined {
+  const id = skillIdForInstructionRead(call, skills);
+  if (!id) return undefined;
+  const body = stripExecutionCompletionNotice(content);
+  if (structuredToolFailure(body)) return undefined;
+  if (body.startsWith(PRUNED_TOOL_RESULT_PREFIX) || body.startsWith(BOUNDED_TOOL_OUTPUT_PREFIX)) return undefined;
+  if (call.name === "read_skill") {
+    return body.startsWith(`${SELECTED_SKILL_PREFIX}${id}@`) ? id : undefined;
+  }
+  return body.startsWith(PAGINATED_FILE_PREFIX) ? undefined : id;
 }
 
 function renderRecord(record: DurableToolRecord): Record<string, unknown> {
@@ -134,9 +227,17 @@ function hiddenDataMessage<TMessage extends RuntimeMessage>(channel: string, val
   } as unknown as TMessage;
 }
 
+export interface DurableContextStoreOptions {
+  history?: readonly RuntimeMessage[];
+  runContract?: string;
+  /** Selected skill catalog, used to resolve read_file SKILL.md reads while hydrating history. */
+  skills?: readonly Pick<DurableSkillReference, "id" | "packagePath">[];
+}
+
 /** Run-scoped structured state that survives history compaction. */
 export class DurableContextStore {
   private readonly skillRefs = new Map<string, DurableSkillReference>();
+  private readonly skillCatalog: readonly Pick<DurableSkillReference, "id" | "packagePath">[];
   private readonly artifacts: DurableToolRecord[] = [];
   private readonly delegations: DurableToolRecord[] = [];
   private readonly memory: DurableToolRecord[] = [];
@@ -144,7 +245,8 @@ export class DurableContextStore {
   private readonly goal: DurableContextSnapshot["goal"];
   private sequence = 0;
 
-  constructor(options: { history?: readonly RuntimeMessage[]; runContract?: string } = {}) {
+  constructor(options: DurableContextStoreOptions = {}) {
+    this.skillCatalog = options.skills ?? [];
     this.goal = parseGoal(options.runContract);
     if (options.history) this.hydrate(options.history);
   }
@@ -165,7 +267,14 @@ export class DurableContextStore {
     };
     if (call.name === "read_skill" && !result.isError) {
       const id = typeof call.args.skillId === "string" ? call.args.skillId : undefined;
-      if (id) this.skillRefs.set(id, { id });
+      if (id) this.rememberSkill(id);
+      return;
+    }
+    if (call.name === "read_file") {
+      if (!result.isError) {
+        const id = skillInstructionsVisibleInResult(call, result.content, this.readableSkills());
+        if (id) this.rememberSkill(id);
+      }
       return;
     }
     if (call.name === "task") return this.append(this.delegations, record);
@@ -177,13 +286,29 @@ export class DurableContextStore {
       this.append(this.reviews, record);
       return;
     }
-    if (["declare_claim", "declare_evidence", "query_graph"].includes(call.name)) {
+    if (["declare_claim", "declare_claims_batch", "declare_evidence", "query_graph"].includes(call.name)) {
       if (!result.isError) this.append(this.memory, record);
     }
   }
 
   registerSkill(reference: DurableSkillReference): void {
     this.skillRefs.set(reference.id, structuredClone(reference));
+  }
+
+  private readableSkills(): readonly Pick<DurableSkillReference, "id" | "packagePath">[] {
+    const byId = new Map<string, Pick<DurableSkillReference, "id" | "packagePath">>();
+    for (const skill of this.skillCatalog) byId.set(skill.id, skill);
+    for (const [id, reference] of this.skillRefs) {
+      const packagePath = reference.packagePath ?? byId.get(id)?.packagePath;
+      byId.set(id, { id, ...(packagePath ? { packagePath } : {}) });
+    }
+    return [...byId.values()];
+  }
+
+  private rememberSkill(id: string): void {
+    const existing = this.skillRefs.get(id);
+    const packagePath = existing?.packagePath ?? this.skillCatalog.find((skill) => skill.id === id)?.packagePath;
+    this.skillRefs.set(id, { ...existing, id, ...(packagePath ? { packagePath } : {}) });
   }
 
   snapshot(): DurableContextSnapshot {
@@ -234,17 +359,23 @@ implements ContextContributor<TMessage> {
   async contribute(request: { history: readonly TMessage[]; stateView?: StateView }): Promise<ContextContribution<TMessage>> {
     const skills = (request.stateView ? request.stateView.read<DurableContextSnapshot>("context.durable") : this.store.snapshot()).skills;
     if (!skills.length) return {};
+    const callsById = new Map<string, RuntimeToolCall>();
+    for (const message of request.history) {
+      for (const call of calls(message)) callsById.set(call.id, call);
+    }
     const visible = new Set<string>();
     for (const message of request.history) {
-      if (message.role !== "tool" || messageString(message, "name") !== "read_skill") continue;
+      if (message.role !== "tool") continue;
       const callId = messageString(message, "tool_call_id");
-      if (!callId) continue;
-      const call = request.history.flatMap(calls).find((item) => item.id === callId);
-      const id = typeof call?.args.skillId === "string" ? call.args.skillId : undefined;
+      const call = callId ? callsById.get(callId) : undefined;
+      if (!call) continue;
+      const content = messageString(message, "content") ?? "";
+      if (historicalResultIsError(content)) continue;
+      const id = skillInstructionsVisibleInResult(call, content, skills);
       if (id) visible.add(id);
     }
     return { messages: [hiddenDataMessage<TMessage>("active_skills", {
-      instruction: "A skill reference is durable. If its full read_skill result is no longer present in recent history, call read_skill again before relying on its detailed instructions.",
+      instruction: "A skill reference is durable. If its full instructions are no longer present in recent history, reload them before relying on them: read <package_path>/SKILL.md with read_file for a staged package, or call read_skill again when no package path is advertised.",
       skills: skills.map((skill) => ({ ...skill, instructionsVisibleInHistory: visible.has(skill.id) })),
     })] };
   }

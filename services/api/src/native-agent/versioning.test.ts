@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { committedWorkspaceSnapshot, withWorkspaceMutation, RefStore, VersionStore, type TrajectoryStep, type WorkspaceTree } from "@sciencediscovery/cas";
+import { committedWorkspaceSnapshot, markExternalWorkspaceRoot, withWorkspaceMutation, RefStore, VersionStore, type TrajectoryStep, type WorkspaceTree } from "@sciencediscovery/cas";
 import { createMainAgentProfile, createSubagentProfile } from "@sciencediscovery/orchestration";
 import type { ModelInput } from "@sciencediscovery/model";
 import type { WorkspaceAgentOptions } from "@sciencediscovery/workspace";
@@ -40,6 +40,25 @@ test("turn state uses a committed Workspace tree while the next execution is sti
       manifest, agentRevision: manifest, predecessor: null, transcript: [], history: [], observations: [] });
     assert.deepEqual((await store.readRecord<AgentStateSnapshot>(ref)).value.workspace, baseline);
   } finally { release(); await writing; }
+});
+
+test("an external workspace snapshot is recorded as not restorable", async (t) => {
+  await mkdir(resolve(".tmp"), { recursive: true });
+  const root = await mkdtemp(resolve(".tmp/agent-versioning-external-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = resolve(root, "workspace"); await mkdir(workspace);
+  const dataDir = resolve(root, "data");
+  const store = new VersionStore(dataDir);
+  await markExternalWorkspaceRoot(dataDir, workspace);
+  const manifest = await store.putRecord("AgentManifest", {});
+  const assembler = new AgentStateAssembler(store, workspace, () => ({}), async () => ({}));
+  const ref = await assembler.assemble({ agentId: "main", trajectoryId: "turn", turn: 1, phase: "after",
+    manifest, agentRevision: manifest, predecessor: null, transcript: [], history: [], observations: [] });
+  const snapshot = (await store.readRecord<AgentStateSnapshot>(ref)).value;
+  const tree = (await store.readRecord<WorkspaceTree>(snapshot.workspace)).value;
+  assert.deepEqual(tree.entries, [], "the external folder is intentionally not captured");
+  assert.equal(snapshot.forkFidelity[0]?.fidelity, "reference-only");
+  assert.match(snapshot.forkFidelity[0]?.detail ?? "", /not restorable/i);
 });
 
 test("production AgentRun records exact contexts, complete observations, sequential MCP overwrite and manifest lineage", async () => {
@@ -145,8 +164,9 @@ test("production AgentRun records exact contexts, complete observations, sequent
     const entry = tree.entries.find((item) => Buffer.from(item.name, "base64url").toString() === "result.txt")!;
     assert.equal(entry.type, "file");
     if (entry.type === "file") assert.deepEqual(await store.readData(entry.content), await readFile(resolve(workspace, "result.txt")));
-    const modelContext = (await store.readRecord<{ input: ModelInput }>(first.modelContext, "ModelContextSnapshot")).value;
+    const modelContext = (await store.readRecord<{ config?: { model?: string }; input: ModelInput }>(first.modelContext, "ModelContextSnapshot")).value;
     assert.deepEqual(modelContext.input, received[0]);
+    assert.equal(modelContext.config?.model, "stub", "the request carries the model configuration the run used");
     const trajectory = await openSessionTrajectory(dataDir, { sessionId: "session-version", agents: [{ id: "main:session-version", label: "Main" }], events: [
       ...events,
       { id: "mcp-first", agentId: "main:session-version", createdAt: new Date().toISOString(), runId: "request-1", event: { type: "mcp.invocation", toolCallId: "first", toolId: "write" } },
@@ -204,6 +224,56 @@ test("production AgentRun records exact contexts, complete observations, sequent
       await store.validateClosure(previousHead!);
     } finally { VersionStore.prototype.putRecord = putRecord; }
   } finally { reset(); refs?.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("live review feedback is recorded in the assembly trace and ModelContextSnapshot but not in persisted session history", async (t) => {
+  await mkdir(resolve(".tmp"), { recursive: true });
+  const root = await mkdtemp(resolve(".tmp/versioning-feedback-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = resolve(root, "workspace"); await mkdir(workspace);
+  const dataDir = resolve(root, "data");
+  const store = new VersionStore(dataDir);
+  const received: ModelInput[] = [];
+  const delivered: string[] = [];
+  const feedback = "Audit audit-task-1: Reviewer findings stay on the wire.";
+  const streamer: ModelTurnStreamer = async (_endpoint, systemPrompt, history, tools) => {
+    received.push(structuredClone({ systemPrompt, history, tools }));
+    return { assistantMessage: { role: "assistant", content: "done" }, toolCalls: [] };
+  };
+  const reset = setModelTurnStreamerForTest(streamer);
+  const profile = createMainAgentProfile({ connectorIds: [], gatewayThreadId: "session-feedback", runTimeoutMs: 0, workspaceRoot: workspace });
+  const bindings = {
+    createAgent: createNativeAgent,
+    workspace: {
+      config: { baseUrl: "http://model.test", dataDir, model: "stub", apiToken: "not-in-manifest" },
+      enabledConnectorIds: [], mcpTools: [], workspaceRoot: workspace,
+      executePython: async () => { throw new Error("not called"); },
+      executeShell: async () => { throw new Error("not called"); },
+      takeReviewFeedback: () => feedback,
+      reviewFeedbackDelivered: (value: string) => { delivered.push(value); },
+    },
+  };
+  let refs: RefStore | undefined;
+  try {
+    await createAgentRun(profile, bindings, {
+      agentRunId: "feedback-trajectory", requestExecutionId: "feedback-request",
+      history: [], prompt: "answer", purpose: "initial",
+    }).execute();
+    refs = await RefStore.open(store);
+    const head = refs.head(agentHeadName("main:session-feedback"))!;
+    const step = (await store.readRecord<TrajectoryStep>(head, "TrajectoryStep")).value;
+    const modelContext = (await store.readRecord<ModelContextSnapshot<ModelInput>>(step.modelContext, "ModelContextSnapshot")).value;
+    assert.ok(JSON.stringify(modelContext.input.history).includes(feedback));
+    assert.ok(JSON.stringify(received[0]!.history).includes(feedback));
+    const assembly = (await store.readRecord<ContextAssemblyRecord>(step.context)).value;
+    assert.ok(JSON.stringify((assembly.trace as { llmInput: unknown }).llmInput).includes(feedback));
+    const state = (await store.readRecord<AgentStateSnapshot>(step.after, "AgentStateSnapshot")).value;
+    assert.ok(!JSON.stringify(state.transcript).includes(feedback));
+    assert.ok(!JSON.stringify(state.history).includes(feedback));
+    assert.deepEqual(delivered, [feedback]);
+  } finally {
+    reset(); refs?.close(); await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("overflow retry retains both exact inputs and commits only the successful input", async () => {
@@ -402,4 +472,48 @@ test("a leftover id from another turn is never attributed to this record (#1133)
     assert.notEqual(record?.evidence.responseId, "r-two", "the other turn's id must not be reused");
     assert.equal(record?.evidence.responseId, undefined);
   } finally { recorder.close(); }
+});
+
+test("NativeAgent scans the workspace once per boundary and shares adjacent turn snapshots", async (t) => {
+  await mkdir(resolve(".tmp"), { recursive: true });
+  const root = await mkdtemp(resolve(".tmp/native-boundary-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = resolve(root, "workspace"); await mkdir(workspace);
+  const dataDir = resolve(root, "data");
+  await writeFile(resolve(workspace, "input.txt"), "seed");
+  const scans = t.mock.method(VersionStore.prototype, "putWorkspaceFile");
+  let turn = 0;
+  const tool: NonNullable<WorkspaceAgentOptions["mcpTools"]>[number] = {
+    name: "mutate_file", description: "Mutate", displayName: "Mutate", inputSchema: { type: "object" },
+    sourceId: "test", toolId: "mutate", routing: { keywords: ["mutate"], mode: "prefer", priority: 1 },
+    async execute() {
+      await writeFile(resolve(workspace, "input.txt"), "mutated");
+      return "ok";
+    },
+  };
+  const streamer: ModelTurnStreamer = async () => {
+    turn += 1;
+    if (turn === 1) {
+      return {
+        assistantMessage: { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "mutate_file", arguments: "{}" } }] },
+        toolCalls: [{ id: "c1", name: "mutate_file", args: {} }],
+      };
+    }
+    return { assistantMessage: { role: "assistant", content: "finished" }, toolCalls: [] };
+  };
+  const reset = setModelTurnStreamerForTest(streamer);
+  try {
+    const profile = createMainAgentProfile({ connectorIds: [], gatewayThreadId: "native-boundary", runTimeoutMs: 0, workspaceRoot: workspace });
+    await createAgentRun(profile, {
+      createAgent: createNativeAgent,
+      workspace: {
+        config: { baseUrl: "http://model.test", dataDir, model: "stub" },
+        enabledConnectorIds: [], mcpTools: [tool], workspaceRoot: workspace,
+        executePython: async () => { throw new Error("not called"); },
+        executeShell: async () => { throw new Error("not called"); },
+      },
+    }, { agentRunId: "traj-native-boundary", requestExecutionId: "req-native-boundary", history: [], prompt: "mutate", purpose: "initial" }).execute();
+    // Turn 0 before (1 scan) + Turn 0 after tool (1 scan) -> Turn 1 before reuses Turn 0 after (0 scans) -> Turn 1 final no-tool turn reuses Turn 1 before (0 scans) = 2 scans total (down from 8).
+    assert.equal(scans.mock.callCount(), 2);
+  } finally { reset(); }
 });

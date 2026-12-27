@@ -16,7 +16,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeTags, inheritTags, compileSelector } from '../tags.mjs';
 import { createPlan, validatePlan, verifyResults, digest } from '../plan.mjs';
-import { preflight, hostPlatform, hostArch } from '../environment.mjs';
+import { assertManagedPythonDeclarations, preflight, hostPlatform, hostArch } from '../environment.mjs';
 import { parse } from '../cli.mjs';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -69,12 +69,28 @@ test('selector boolean precedence, parentheses and negation', () => {
 });
 test('plan is independent of ambient environment and inventory ordering', () => {
   const first = plan([item(), item({ id: 'two' })]);
-  const old = process.env.CI_E2E_BACKEND;
-  process.env.CI_E2E_BACKEND = 'anything';
+  const old = process.env.SCIENCE_AGENT_EXECUTOR;
+  process.env.SCIENCE_AGENT_EXECUTOR = 'anything';
   try { assert.deepEqual(plan([item({ id: 'two' }), item()]), first); }
-  finally { if (old === undefined) delete process.env.CI_E2E_BACKEND; else process.env.CI_E2E_BACKEND = old; }
+  finally { if (old === undefined) delete process.env.SCIENCE_AGENT_EXECUTOR; else process.env.SCIENCE_AGENT_EXECUTOR = old; }
   assert.ok(Object.isFrozen(first.entries[0].target));
   assert.throws(() => { first.entries.pop(); });
+});
+test('Hyperbot preserves the plan cases and accounts only for its observed backend', async () => {
+  const browser = { runner: 'playwright', tags: ['category:e2e', 'os:linux', 'arch:amd64', 'model:mock'] };
+  const catalog = [item({ ...browser, id: 'plain' }), item({ ...browser, id: 'research', tags: [...browser.tags, 'fixture:research'] })];
+  const baseline = plan(catalog, { execution: { backend: 'jiuwenswarm' } });
+  const selected = plan(catalog, { execution: { backend: 'hyperbot' } });
+  assert.deepEqual(selected.entries.map(({ id }) => id), baseline.entries.map(({ id }) => id));
+  assert(selected.entries.every(({ key }) => key.endsWith('/hyperbot')));
+  const checked = await preflight(selected, { platform: 'linux', arch: 'x64', env: {} });
+  assert.deepEqual(checked.problems.filter(({ code }) => code === 'MISSING_ENVIRONMENT').map(({ requirement }) => requirement),
+    ['SCIENCE_E2E_HYPERBOT_HOME', 'SCIENCE_E2E_HYPERBOT_HOME']);
+  assert(!checked.problems.some(({ code }) => code === 'UNSUPPORTED_BACKEND_FIXTURE'));
+  const results = selected.entries.map(pass);
+  assert.equal(verifyResults(selected, results).exitCode, 1);
+  assert.equal(verifyResults(selected, results.map(result => ({ ...result, actualBackend: 'legacy' }))).exitCode, 1);
+  assert.equal(verifyResults(selected, results.map(result => ({ ...result, actualBackend: 'hyperbot' }))).exitCode, 0);
 });
 test('concrete OS instance is selected correctly for multi-OS tests', () => {
   const actual = plan([item()], { targets: [target, { ...target, os: 'macos' }], selector: 'not os:linux' });
@@ -134,6 +150,30 @@ test('environment preflight never changes a plan', async () => {
   assert.equal(bad.ok, false);
   assert.equal(JSON.stringify(p), snapshot);
   assert.equal((await preflight(p, { platform: 'linux', arch: 'x64', env: {} })).ok, true);
+});
+test('task delegation capability is backend-neutral while Swarm-native requirements stay specific', async () => {
+  const requested = ['category:e2e', 'os:linux', 'arch:amd64', 'model:none'];
+  const entry = item({ runner: 'playwright', requirements: ['task-delegation'], tags: requested });
+  const hyperbot = plan([entry], { execution: { backend: 'hyperbot' } });
+  const context = { platform: 'linux', arch: 'x64', env: { SCIENCE_E2E_HYPERBOT_HOME: '/tmp/hyperbot' } };
+  assert.equal((await preflight(hyperbot, context)).ok, true);
+  const swarmSpecific = plan([item({ ...entry, requirements: ['swarm-task'] })], { execution: { backend: 'hyperbot' } });
+  assert.ok((await preflight(swarmSpecific, context)).problems.some(problem => problem.code === 'UNSUPPORTED_BACKEND_CAPABILITY'));
+});
+test('Desktop real capability annotations are gated by the launcher and backend', async () => {
+  const check = (backend, requirements) => preflight(plan([item({ runner: 'playwright', requirements })], {
+    execution: { backend },
+  }), { platform: 'linux', arch: 'x64', env: {} });
+  assert.equal((await check('jiuwenswarm', ['managed-python', 'swarm-task'])).ok, true);
+  assert.equal((await check('legacy', ['managed-python'])).ok, true);
+  const blocked = await check('legacy', ['swarm-task', 'unknown']);
+  assert.deepEqual(blocked.problems.map(({ requirement }) => requirement), ['swarm-task', 'unknown']);
+  assert.ok(blocked.problems.every(({ code }) => code === 'UNSUPPORTED_BACKEND_CAPABILITY'));
+
+  const source = 'apps/desktop/e2e-real/biomnibench-da.real.spec.ts';
+  const scheduled = requirements => plan([item({ source, runner: 'playwright', requirements })]);
+  assert.throws(() => assertManagedPythonDeclarations(scheduled(['task-delegation'])), /MISSING_MANAGED_PYTHON_DECLARATION/);
+  assert.doesNotThrow(() => assertManagedPythonDeclarations(scheduled(['task-delegation', 'managed-python'])));
 });
 test('real subject and live judge requirements remain orthogonal', async () => {
   const jt = tags.filter(t => t !== 'judge:none').concat('judge:llm');

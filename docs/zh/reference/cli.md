@@ -5,9 +5,10 @@
 ## 命令
 
 ```text
-ScienceDiscovery serve [选项]        启动 Web UI、API、沙箱 runner 与默认的 JiuwenSwarm/adapter
+ScienceDiscovery serve [选项]        启动 Desktop 客户端、控制 API 和沙箱 Runner
 ScienceDiscovery run [输入] [选项]    作为命令行客户端连接一个已运行的 serve，执行 Agent 任务
 ScienceDiscovery extract --to <目录>  只解包内嵌运行时，不启动
+ScienceDiscovery update [选项]        检查并安装更新（Linux 二进制）
 ScienceDiscovery version             打印版本及内置 Node / CPython / micromamba 版本
 ScienceDiscovery help                显示帮助
 ```
@@ -25,17 +26,20 @@ node services/launcher/dist/main.js run ...
 | 选项 | 默认值 | 作用 |
 | --- | --- | --- |
 | `--data-dir <路径>` | `./.sciencediscovery-data` | 运行时数据目录 |
-| `--host <地址>` | `127.0.0.1` | Web UI / API 绑定地址 |
-| `--port <端口>` | `4310` | Web UI / API 端口 |
+| `--host <地址>` | `127.0.0.1` | Desktop 客户端 / API 绑定地址 |
+| `--port <端口>` | `4310` | Desktop 客户端 / API 端口 |
 | `--runner-port <端口>` | `4311` | Runner 端口，仅回环 |
 | `--env-file <路径>` | — | 启动前读取 `KEY=VALUE`；已存在的环境变量优先 |
 | `--bwrap <路径>` | PATH 中的 `bwrap` | Bubblewrap 可执行文件 |
 | `--skip-sandbox-check` | 关 | 缺少 Bubblewrap 时仍启动 UI；沙箱执行不可用 |
+| `--seatbelt <路径>` | `/usr/bin/sandbox-exec` | macOS Seatbelt 启动器 |
+| `--sandbox-provider <p>` | `auto` | `auto`、`bubblewrap` 或 `seatbelt` |
 | `--no-scientific-envs` | 关 | 不初始化托管科学环境 |
-| `--jiuwenswarm` | 开 | 使用 JiuwenSwarm；该行为当前已是默认值 |
+| `--jiuwenswarm` | 关 | 使用内嵌的 JiuwenSwarm 运行时（覆盖包默认后端） |
+| `--hyperbot` | 关 | 使用 Hyperbot（包内嵌 Hyperbot 时随包启动；覆盖包默认后端） |
 | `--no-jiuwenswarm` | 关 | 使用原生 Agent loop；等价于 `SCIENCE_AGENT_EXECUTOR=native` |
 
-完整环境变量、端口与存储布局见[配置参考](configuration.md)。
+不指定 `--jiuwenswarm`、`--hyperbot` 或 `--no-jiuwenswarm` 时，使用包声明的默认后端（官方 0.4.x 安装包与 Linux 二进制为 Hyperbot）；本地源码由 `scripts/start-stack.sh` 启动时也默认使用 Hyperbot。完整环境变量、端口与存储布局见[配置参考](configuration.md)。
 
 API 与 Runner 默认只监听回环。确需对外暴露 API 时，应先更换 `SCIENCE_AGENT_AUTH_TOKEN`，并只在受保护网络中显式设置 `--host 0.0.0.0`。
 
@@ -126,6 +130,8 @@ node services/launcher/dist/main.js run ...
 
 ### Docker
 
+`docker compose up` 启动内置 Hyperbot，API 直接监听容器端口 `4310`。在 Compose 的 `.env` 中设置 `SCIENCE_AGENT_EXECUTOR=jiuwenswarm` 可切换到 JiuwenSwarm。客户端仍连接发布端口，由 adapter 在容器内的 `4310` 接收请求并转发给 `4410` 上的 API。
+
 容器内不需要运行 `run`。若希望从宿主 CLI 连接 Docker 中的服务，可让客户端指向相同发布端口，并使用 Docker bind mount 对应的数据目录或显式 token。
 
 ## `extract`
@@ -135,6 +141,14 @@ node services/launcher/dist/main.js run ...
 ```
 
 只解包单文件中内嵌的运行时，不启动任何服务。该命令主要用于调试、检查发行包或提前准备运行环境。
+
+## `update`
+
+```bash
+./ScienceDiscovery update [--channel release|daily] [--check] [--json] [--data-dir <目录>]
+```
+
+仅 Linux 单文件二进制提供：检查并安装较新构建。`--channel` 选择 `release`（默认）或 `daily`，选择会保存到 `<data-dir>/update-channel` 供后续不带该选项的更新沿用；`--check` 只报告是否有更新，不下载或替换；`--json` 输出机器可读结果。其他平台请从[官网下载页](https://sciencediscoveryai.com/)或 Releases 重新安装。
 
 ## `version`
 

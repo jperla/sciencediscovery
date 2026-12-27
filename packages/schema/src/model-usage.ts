@@ -15,7 +15,7 @@
 // Type-only, so the mutual reference with model-provider.ts costs nothing at
 // runtime: the fact-override shape is defined next to the catalog types it
 // competes with, and consumed here by the profile that stores it.
-import type { ModelFactOverrides } from "./model-provider.js";
+import type { ModelEndpointFacts, ModelFactOverrides } from "./model-provider.js";
 import type { ProxyPolicy } from "./proxy.js";
 
 export type ModelApiProtocol =
@@ -100,11 +100,19 @@ export interface ModelProfile {
    *  when it lists profiles, so a client can show what the next test will wait
    *  for instead of assuming the default. It is never stored or written. */
   effectiveConnectivityTimeoutMs?: number;
+  /** Limit facts the provider's own model listing reported when this profile
+   *  was added. Kept on the profile so a run can honour the serving endpoint's
+   *  window even after the listing cache expires or a later listing omits it.
+   *  User `facts` still outrank these values. */
+  endpointFacts?: ModelEndpointFacts;
   /** Facts the user stated for this model. Saved here rather than in the
    *  catalog snapshot, so refreshing the catalog cannot overwrite them. */
   facts?: ModelFactOverrides;
   hasApiToken: boolean;
   id: string;
+  /** The last connectivity probe, kept so a failure survives leaving the
+   *  settings page. Diagnostic state only: it never holds a credential. */
+  lastConnectivityTest?: ModelConnectivityTestRecord;
   model: string;
   name: string;
   /** Provider this profile belongs to. Connection fields (base URL, protocol,
@@ -161,6 +169,27 @@ export interface ModelConnectivityTestResult {
   }>;
 }
 
+/**
+ * The last probe kept on a profile, success or failure.
+ *
+ * It carries the destination it measured because the profile can be edited
+ * afterwards: "timed out" has to keep meaning "timed out against this
+ * endpoint", not against whatever the row points at today (#1750).
+ */
+export interface ModelConnectivityTestRecord extends ModelConnectivityTestResult {
+  destination: {
+    apiProtocol: ModelApiProtocol;
+    apiVariant?: ModelApiVariant;
+    baseUrl: string;
+  };
+  /** Fixed copy: the probe only ever writes its own sentences here. The record
+   *  is stored in plaintext and copied to the clipboard, so never splice
+   *  provider text, a response body or a token into this field. */
+  message: string;
+  /** The limit the probe ran under, so a timeout can be explained. */
+  timeoutMs: number;
+}
+
 export interface ModelRunInfo {
   id: string;
   model: string;
@@ -173,6 +202,8 @@ export type ModelInvocationKind =
    *  is not a chat turn: the usage page has to be able to say "this went on
    *  evolution" rather than burying it among the turns. */
   | "evolve"
+  /** A sketch or an image read from the composer's sketchpad, through the ink worker's loopback grant. */
+  | "ink-reading"
   | "paper-vision"
   | "review-correction"
   | "semantic-review"

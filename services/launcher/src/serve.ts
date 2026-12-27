@@ -32,6 +32,7 @@ import { startEvolveControl, type EvolveControl } from "./evolve-runtime.js";
 import { runBootstrap } from "./bootstrap.js";
 import { planMemoryGraph, startMemoryGraph } from "./memory-graph.js";
 import { adapterServiceDefinition, ensureInstance, jiuwenswarmServiceDefinition, waitForGateway } from "./jiuwenswarm.js";
+import { bundledHyperbotAvailable, startBundledHyperbot, type BundledHyperbotHandle } from "./hyperbot.js";
 import type { PayloadManifest } from "./payload-manifest.js";
 import { runPreflight } from "./preflight.js";
 import { Supervisor, type ServiceDefinition } from "./supervisor.js";
@@ -73,13 +74,8 @@ export interface ServeSettings {
   runnerPort: number;
   scientificEnvironments: boolean;
   skipSandboxCheck: boolean;
-  /**
-   * Run agent turns on the embedded JiuwenSwarm instead of the native loop:
-   * the adapter takes the public port and proxies everything it has not
-   * migrated to the API, which moves to port + 100. Requires a payload built
-   * with JiuwenSwarm embedded (manifest.jiuwenswarm) — see jiuwenswarm.ts.
-   */
-  jiuwenswarm: boolean;
+  /** Explicit CLI or environment choice. Otherwise use the packaged backend. */
+  executor?: "jiuwenswarm" | "hyperbot" | "native";
 }
 
 export interface ServeContext {
@@ -112,8 +108,14 @@ const FORWARDED_RUNNER_SETTINGS = [
   "SCIENCE_AGENT_EXEC_TIMEOUT_MS",
   "SCIENCE_AGENT_KERNEL_IDLE_MS",
   "SCIENCE_AGENT_PACKAGE_CACHE_DIR",
+  "SCIENCE_AGENT_PYPI_INDEX",
   "SCIENCE_AGENT_SCIENTIFIC_CHANNELS",
 ] as const;
+
+/** The account service the packaged API verifies sign-in tokens with when the
+ *  operator did not name one. The Electron shell and Docker default to the same
+ *  URL; an explicitly empty value keeps sign-in disabled. */
+const DEFAULT_ACCOUNTS_URL = "https://sciencediscovery.openjiuwen.com/accounts";
 
 function forwarded(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {};
@@ -127,6 +129,10 @@ function forwarded(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 export function runnerUrl(settings: ServeSettings, baseEnv: NodeJS.ProcessEnv = {}): string {
   return baseEnv.SCIENCE_AGENT_RUNNER_URL?.trim().replace(/\/$/, "")
     || `http://${settings.runnerHost}:${settings.runnerPort}`;
+}
+
+function selectedExecutor(settings: ServeSettings, manifest: PayloadManifest) {
+  return settings.executor ?? manifest.agentBackend ?? "jiuwenswarm";
 }
 
 /** Absolute path of a payload-relative entry recorded in the manifest. */
@@ -167,7 +173,8 @@ export function planServices(context: ServicePlanContext): ServiceDefinition[] {
   // has not migrated to the API, which moves here (see jiuwenswarm.ts for the
   // adapter's own ServiceDefinition, started separately once its JiuwenSwarm
   // dependency reports the ports it chose).
-  const apiPort = settings.jiuwenswarm ? settings.port + 100 : settings.port;
+  const executor = selectedExecutor(settings, manifest);
+  const apiPort = executor === "jiuwenswarm" ? settings.port + 100 : settings.port;
 
   const runnerBase = runnerUrl(settings, baseEnv);
   const memory = planMemoryGraph(context);
@@ -190,6 +197,17 @@ export function planServices(context: ServicePlanContext): ServiceDefinition[] {
     ...baseEnv,
     SCIENCE_AGENT_AUTH_TOKEN: credentials.authToken.token,
     SCIENCE_AGENT_DATA_DIR: settings.dataDir,
+    // [About] Share the payload identity with the API so the shared About page
+    // can show the installed version on the Linux single-file deployment too.
+    ...(manifest.appVersion !== undefined ? { SD_BUILD_APP_VERSION: manifest.appVersion } : {}),
+    ...(manifest.builtAt !== undefined ? { SD_BUILD_AT: manifest.builtAt } : {}),
+    // [Linux update] The API invokes this binary for `update --check/--json`.
+    SCIENCE_DISCOVERY_UPDATE_BINARY: baseEnv.SCIENCE_DISCOVERY_UPDATE_BINARY?.trim() || process.execPath,
+    // The Linux binary is the one launch path that does not go through the
+    // Electron shell, which injects this default itself. Without it the
+    // loopback bootstrap route cannot verify an account token and sign-in ends
+    // in 503. An explicit empty value still means "sign-in disabled".
+    SCIENCE_AGENT_ACCOUNTS_URL: (baseEnv.SCIENCE_AGENT_ACCOUNTS_URL ?? DEFAULT_ACCOUNTS_URL).trim(),
     // Name the interpreter explicitly instead of leaving the API to search:
     // `resolveMcpPython()` probes repository-shaped paths relative to the
     // process cwd, which here is inside the payload cache. A format-version-1
@@ -201,9 +219,9 @@ export function planServices(context: ServicePlanContext): ServiceDefinition[] {
     SCIENCE_AGENT_PORT: String(apiPort),
     SCIENCE_AGENT_RUNNER_TOKEN: runnerEnvironment.SCIENCE_AGENT_RUNNER_TOKEN,
     SCIENCE_AGENT_RUNNER_URL: runnerBase,
-    ...(settings.jiuwenswarm
+    SCIENCE_AGENT_EXECUTOR: executor,
+    ...(executor === "jiuwenswarm"
       ? {
-        SCIENCE_AGENT_EXECUTOR: "jiuwenswarm",
         // Loopback regardless of settings.host: the adapter always accepts this on 127.0.0.1.
         SCIENCE_AGENT_ADAPTER_URL: `http://127.0.0.1:${settings.port}`,
       }
@@ -220,7 +238,7 @@ export function planServices(context: ServicePlanContext): ServiceDefinition[] {
       healthUrl: `${runnerBase}/health`,
     },
     {
-      name: "control API and Web UI",
+      name: "control API and Desktop client",
       command: nodeBinary,
       // The packaged launch path sets the API's heap budget explicitly; V8's
       // default is what the run in #1011 died of. `apiHeapBudgetMb` reads the
@@ -303,6 +321,7 @@ export async function serve(context: ServeContext, log: (message: string) => voi
   }
 
   let evolveControl: EvolveControl | undefined;
+  let hyperbotControl: BundledHyperbotHandle | undefined;
   const evolveAbort = new AbortController();
   const services = planServices({ ...context, credentials });
 
@@ -315,7 +334,11 @@ export async function serve(context: ServeContext, log: (message: string) => voi
     stopping = true;
     evolveAbort.abort();
     log(`\nReceived ${signal}; stopping the ScienceDiscovery stack...`);
-    void supervisor.stop().then(() => Promise.all([memorySupervisor.stop(), runnerSupervisor.stop()]));
+    void supervisor.stop().then(() => Promise.all([
+      memorySupervisor.stop(),
+      runnerSupervisor.stop(),
+      hyperbotControl?.stop() ?? Promise.resolve(),
+    ]));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
@@ -326,6 +349,34 @@ export async function serve(context: ServeContext, log: (message: string) => voi
       evolveControl = await startEvolveControl({ dataDir: settings.dataDir, payloadRoot: context.payloadRoot,
         manifest, env: context.baseEnv, log, signal: evolveAbort.signal });
       Object.assign(apiService!.env, evolveControl.env);
+    }
+
+    // Start an embedded Hyperbot headless when the payload ships one and the
+    // operator has not already pointed at an external service. Soft-fail so a
+    // broken bundle still opens the Hyperbot connection guide (#2173).
+    const executor = selectedExecutor(settings, manifest);
+    if (
+      executor === "hyperbot"
+      && !context.baseEnv.SCIENCE_AGENT_HYPERBOT_URL?.trim()
+      && await bundledHyperbotAvailable(context.payloadRoot, manifest)
+    ) {
+      log("Starting the bundled Hyperbot service...");
+      try {
+        hyperbotControl = await startBundledHyperbot({
+          payloadRoot: context.payloadRoot,
+          manifest,
+          dataDir: settings.dataDir,
+          python: payloadPath(context.payloadRoot, manifest.python.path),
+          publicPort: settings.port,
+          log,
+        });
+        Object.assign(apiService!.env, hyperbotControl.env);
+        Object.assign(context.baseEnv, hyperbotControl.env);
+      } catch (error) {
+        log(`WARNING: the bundled Hyperbot service could not start (${error instanceof Error ? error.message : String(error)}); `
+          + "continuing so the Hyperbot connection guide can open.");
+        hyperbotControl = undefined;
+      }
     }
     try {
       await runnerSupervisor.start([runnerService!]);
@@ -346,7 +397,7 @@ export async function serve(context: ServeContext, log: (message: string) => voi
     // Between the runner and the API, matching scripts/start-stack.sh's
     // --jiuwenswarm order: JiuwenSwarm itself, then the adapter that fronts
     // it (health-gated), only once JiuwenSwarm reports the ports it chose.
-    if (settings.jiuwenswarm) {
+    if (selectedExecutor(settings, manifest) === "jiuwenswarm") {
       const paths = await ensureInstance({
         manifest,
         payloadRoot: context.payloadRoot,
@@ -373,7 +424,7 @@ export async function serve(context: ServeContext, log: (message: string) => voi
     const uiHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
     const uiUrl = `http://${uiHost}:${settings.port}`;
     log("");
-    log(`  ScienceDiscovery Web UI is available at ${uiUrl}`);
+    log(`  ScienceDiscovery Desktop client is available at ${uiUrl}`);
     if (!runnerSupervisor.isRunning("sandbox runner")) {
       log("  Local Runner is unavailable; analyses cannot run on it until it is running again.");
     } else if (!preflight.sandboxUsable) {
@@ -400,6 +451,7 @@ export async function serve(context: ServeContext, log: (message: string) => voi
     await supervisor.stop();
     await memorySupervisor.stop();
     await runnerSupervisor.stop();
+    await hyperbotControl?.stop();
     await evolveControl?.close();
     process.off("SIGINT", shutdown);
     process.off("SIGTERM", shutdown);

@@ -18,7 +18,16 @@ const attachment = (id: string, source: string, content: string) => ({
   additional_kwargs: { context_attachment_id: id, hide_from_ui: true },
 });
 const checkpoint = (text: string) => ({
-  role: "user", name: "summary", content: `[ScienceDiscovery summary checkpoint]\n${text}`,
+  role: "user", name: "summary",
+  content: [
+    "[ScienceDiscovery summary checkpoint]",
+    "Durable context authority contract",
+    "This hidden context is authoritative for the task.",
+    "<durable_context_data>",
+    "## Scientific task checkpoint",
+    text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+    "</durable_context_data>",
+  ].join("\n"),
   additional_kwargs: { hide_from_ui: true, sciencediscovery_summary_checkpoint: true },
 });
 const input = (history: unknown[], systemPrompt = "rules", tools: unknown[] = []) => ({ history, systemPrompt, tools });
@@ -58,15 +67,41 @@ test("a summary checkpoint becomes a marker, never a user row", () => {
     { compaction: { summarizedMessages: 2, prunedToolResults: 1, reason: "token-pressure" } },
   );
   assert.deepEqual(aligned.rows, [
-    { kind: "compacted", messages: 2, pruned: 1 },
+    { kind: "compacted", text: "one", messages: 2, pruned: 1 },
     { kind: "user", text: "q3", position: 3 },
   ]);
 
   const bare = alignModelInput(undefined, input([checkpoint("one"), user("q1")]));
   assert.deepEqual(bare.rows, [
-    { kind: "compacted" },
+    { kind: "compacted", text: "one" },
     { kind: "user", text: "q1", position: 1 },
   ]);
+});
+
+test("a long checkpoint keeps the summary body, unescaped, beyond the row preview", () => {
+  const body = `## Primary request and intent\n${"x".repeat(5000)} & <keep>\n## Next step\nfinish`;
+  const aligned = alignModelInput(undefined, input([checkpoint(body), user("q1")]));
+  assert.equal(aligned.rows[0]!.text, body);
+  assert.match(aligned.rows[0]!.text ?? "", /## Next step/);
+  assert.equal((aligned.rows[0]!.text ?? "").includes("Durable context authority contract"), false);
+});
+
+test("a checkpoint without the current envelope still yields its text", () => {
+  const legacy = {
+    role: "user", name: "summary", content: "[ScienceDiscovery summary checkpoint]\nlegacy body",
+    additional_kwargs: { hide_from_ui: true, sciencediscovery_summary_checkpoint: true },
+  };
+  const aligned = alignModelInput(undefined, input([legacy, user("q1")]));
+  assert.equal(aligned.rows[0]!.text, "legacy body");
+});
+
+test("a CRLF checkpoint still yields the summary body, not its envelope", () => {
+  const message = checkpoint("## Primary request\nbody & <keep>");
+  const crlf = { ...message, content: message.content.replaceAll("\n", "\r\n") };
+  const aligned = alignModelInput(undefined, input([crlf, user("q1")]));
+  assert.equal(aligned.rows[0]!.text, "## Primary request\nbody & <keep>");
+  assert.equal((aligned.rows[0]!.text ?? "").includes("Durable context authority contract"), false);
+  assert.equal((aligned.rows[0]!.text ?? "").includes("<durable_context_data>"), false);
 });
 
 test("a rewritten old message marks a trim without inventing a message count", () => {
@@ -122,4 +157,26 @@ test("an attachment's declared source labels the row and its wrapper is not the 
     { kind: "user", text: "q1", position: 0 },
     { kind: "context", source: "attachment:dataset", text: "rows: 42", position: 1 },
   ]);
+});
+
+test("a wrapped native prompt previews the user's words, and an injected reminder is context", () => {
+  const reminder = user("<system-reminder>\n以下内容不是用户的意图\n\n# 运行时状态\n- 当前模型：x\n</system-reminder>");
+  const envelope = user('你收到一条消息：\n{"source": "tui", "content": "帮我创建一个python文件输出hello world", "type": "user input"}');
+  const aligned = alignModelInput(input([]), input([reminder, envelope]));
+  assert.deepEqual(aligned.rows, [
+    { kind: "context", source: "system-reminder", text: "以下内容不是用户的意图", position: 0 },
+    { kind: "user", text: "帮我创建一个python文件输出hello world", position: 1 },
+  ]);
+});
+
+test("the envelope is recognised by its payload, not by the sentence above it", () => {
+  const renamed = user('A message arrived:\n{"source": "tui", "content": "run it", "type": "user input"}');
+  const aligned = alignModelInput(input([]), input([renamed]));
+  assert.deepEqual(aligned.rows, [{ kind: "user", text: "run it", position: 0 }]);
+});
+
+test("a user who quotes a JSON object keeps their own words", () => {
+  const quoted = user('Please explain this payload:\n{"content": "run it", "type": "example"}');
+  const aligned = alignModelInput(input([]), input([quoted]));
+  assert.deepEqual(aligned.rows, [{ kind: "user", text: "Please explain this payload:", position: 0 }]);
 });

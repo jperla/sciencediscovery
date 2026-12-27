@@ -47,7 +47,9 @@ import type {
   CustomMcpServerInput,
   EnvironmentPackageSourceId,
   EnvironmentSourceSettings,
+  ExternalEnvironmentValidationResult,
   GitSkillRepositoryInspection,
+  GithubAccessSettings,
   IdeaTreeSettingsDetails,
   ImportSkillFromGitRequest,
   GitSkillImportJob,
@@ -76,6 +78,8 @@ import type {
   Specialist,
   SystemQuotaSettings,
   SystemTimeoutSettings,
+  UpdateGithubAccessSettingsRequest,
+  UpdateGithubAccessSettingsResult,
   UpdateIdeaTreeSettingsRequest,
   UpdateMemoryGraphSettingsRequest,
   UpdateSkillFileRequest,
@@ -481,6 +485,33 @@ export function updateSandboxNetwork(
   });
 }
 
+/* -- GitHub 访问 (#2460) --------------------------------------------------- */
+
+/**
+ * The repository-scoped read-only GitHub token kept for sandboxed shell
+ * commands. The read model only says whether one is stored and when it last
+ * changed; the token itself never comes back from the server.
+ */
+export function getGithubAccessSettings(client: ApiClient): Promise<GithubAccessSettings> {
+  return client.request<GithubAccessSettings>("/api/github-access-settings");
+}
+
+/**
+ * Register, replace (`token: string`) or remove (`token: null`) the token.
+ *
+ * A changed token makes the server tear down every session's persistent
+ * kernels, because they received the old value (or none) at launch.
+ */
+export function updateGithubAccessSettings(
+  client: ApiClient,
+  body: UpdateGithubAccessSettingsRequest,
+): Promise<UpdateGithubAccessSettingsResult> {
+  return client.request<UpdateGithubAccessSettingsResult>("/api/github-access-settings", {
+    body: JSON.stringify(body),
+    method: "PUT",
+  });
+}
+
 /* -- 运行时 -------------------------------------------------------------- */
 
 export function getRuntimeStatus(client: ApiClient): Promise<RuntimeStatus> {
@@ -778,11 +809,33 @@ export function runnerEnvironmentApi(client: ApiClient, runnerId: string) {
     create: (body: CreateEnvironmentRequest) => client.request<Environment>(`${root}/environments`, {
       method: "POST", body: JSON.stringify(body),
     }),
+    validateExternal: (interpreterPath: string) => client.request<ExternalEnvironmentValidationResult>(
+      `${root}/environments/validate-external`,
+      { method: "POST", body: JSON.stringify({ interpreterPath }) },
+    ),
+    setAuthorization: (id: string, authorized: boolean) => client.request<Environment>(
+      `${root}/environments/${encodeURIComponent(id)}/authorization`,
+      { method: "PUT", body: JSON.stringify({ authorized }) },
+    ),
     install: (id: string, body: InstallEnvironmentRequest) => client.request<EnvironmentInstallStatus>(`${root}/environments/${encodeURIComponent(id)}/install`, {
       method: "POST", body: JSON.stringify(body),
     }),
     remove: (id: string) => client.request(`${root}/environments/${encodeURIComponent(id)}`, { method: "DELETE" }),
   };
+}
+
+export function getDefaultExternalEnvironment(client: ApiClient): Promise<{ environmentId: string | null }> {
+  return client.request("/api/environments/default");
+}
+
+export function setDefaultExternalEnvironment(
+  client: ApiClient,
+  environmentId: string | null,
+): Promise<{ environmentId: string | null }> {
+  return client.request("/api/environments/default", {
+    body: JSON.stringify({ environmentId }),
+    method: "PUT",
+  });
 }
 
 export function updateProxySettings(client: ApiClient, body: UpdateProxySettingsRequest): Promise<ProxySettingsDetails> {

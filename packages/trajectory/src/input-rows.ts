@@ -11,6 +11,8 @@
  * three cases instead of guessing, and never returns the whole history as
  * "new".
  */
+import { previewText } from "./index-meta.js";
+
 export interface ModelInputLike {
   history?: unknown;
   systemPrompt?: unknown;
@@ -21,10 +23,19 @@ function modelInput(value: unknown): ModelInputLike {
   return record(value);
 }
 
+/** Where a user row came from when the application sent it rather than a
+ *  person: the evolve automatic continuations. Mirrors `ClientTurnOrigin` in
+ *  the session schema; this package must not depend on it. */
+export type TrajectoryClientOrigin = "auto_continue" | "auto_resume";
+
 /** One row the ledger draws before the assistant's reply for this request. */
 export interface TrajectoryInputRow {
   kind: "user" | "context" | "compacted" | "trimmed";
-  /** First line of the message, at most 300 characters. Absent on markers. */
+  /** User rows: the application sent this turn itself. The model input keeps
+   *  the same text, but a ledger that labelled it as the reader's words would
+   *  claim they wrote it. Absent for everything a person typed. */
+  clientOrigin?: TrajectoryClientOrigin;
+  /** User/context rows: first line of the message, at most 300 characters. A compacted row carries the recorded summary body instead, multi-line and unescaped, bounded by the producer's 6000-character render budget. */
   text?: string;
   /** Context rows: stable source key, e.g. `durable:active_skills` or `attachment:artifact`. */
   source?: string;
@@ -64,6 +75,12 @@ export interface TrajectoryInputRequest {
   systemPrompt?: string;
   /** Tool definitions the request carried. */
   toolCount?: number;
+  /** Provider/model and sampling configuration recorded for this call, when present. */
+  requestConfig?: unknown;
+  /** The recorded entry that opens this request's full input. */
+  entryId?: string;
+  /** The same entry for the previous request, for a prompt/tool diff. */
+  previousEntryId?: string;
   /** Messages the model input carried, including invocation-local context. */
   messageCount?: number;
   systemChanged?: boolean;
@@ -89,6 +106,24 @@ export interface AlignInputOptions {
 
 const DEFAULT_MAX_ROWS = 100;
 const PREVIEW_CHARACTERS = 300;
+
+function unescapeHtml(value: string): string {
+  return value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+/** The summary body inside a recorded checkpoint message, not its wire envelope. */
+function checkpointSummary(message: Record<string, unknown>): string {
+  // A checkpoint may have travelled through a CRLF-normalizing file or
+  // transport; the envelope shape is the same once line endings are folded.
+  const text = messageText(message).replace(/\r\n?/gu, "\n");
+  const match = text.match(/## (?:Scientific task checkpoint|Conversation summary so far)\n([\s\S]*?)\n<\/durable_context_data>/u);
+  if (match?.[1] !== undefined) return unescapeHtml(match[1].trim());
+  // Older or differently shaped checkpoints have no closing envelope; keep
+  // what follows the marker instead of claiming the record has no text.
+  const lines = text.split(/\r?\n/u);
+  const marker = lines.findIndex((line) => line.includes("summary checkpoint"));
+  return unescapeHtml(lines.slice(marker < 0 ? 0 : marker + 1).join("\n").trim());
+}
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -164,6 +199,38 @@ function historyMessages(input: ModelInputLike | undefined): HistoryMessage[] {
     const value = record(message);
     return { message: value, position, hash: messageHash(value) };
   });
+}
+
+/**
+ * A user message's own words. The native backend wraps the prompt in an
+ * envelope whose payload names the text under `content`; without unwrapping,
+ * every user row would show the envelope's first line instead. The wrapper's
+ * wording is not relied on: any message whose tail parses as a JSON object
+ * with a string `content` is an envelope, so a changed sentence or locale
+ * still unwraps.
+ */
+function userText(message: Record<string, unknown>): string {
+  const raw = messageText(message).trim();
+  const start = raw.indexOf("{");
+  if (start >= 0) {
+    try {
+      const parsed = record(JSON.parse(raw.slice(start)) as unknown);
+      if (isEnvelope(parsed)) return String(parsed.content);
+    } catch { /* not an envelope payload */ }
+  }
+  return raw;
+}
+
+/** The wrapper's shape, not its sentence: a user-input payload names its text. */
+function isEnvelope(value: Record<string, unknown>): boolean {
+  if (typeof value.content !== "string" || value.content.trim() === "") return false;
+  // A quoted JSON object is not an envelope; the wrapper carries its origin.
+  return value.type === "user input" || (typeof value.source === "string" && typeof value.timestamp === "string");
+}
+
+/** An injected reminder is session context, not something the user wrote. */
+function isSystemReminder(message: Record<string, unknown>): boolean {
+  return messageText(message).trimStart().startsWith("<system-reminder>");
 }
 
 /** First content line, skipping the wrapper lines of an injected context message. */
@@ -246,8 +313,11 @@ export function alignModelInput(
   // The record's statistics are authoritative when present; a checkpoint the
   // previous sample did not show is still evidence of a compaction.
   if (summarized > 0 || (checkpointNow && !checkpointBefore)) {
+    const checkpoint = currentHistory.find((source) => isSummaryCheckpoint(source.message));
+    const summary = checkpoint === undefined ? "" : checkpointSummary(checkpoint.message);
     marker.push({
       kind: "compacted",
+      ...(summary === "" ? {} : { text: summary }),
       ...(summarized > 0 ? { messages: summarized } : {}),
       ...(pruned > 0 ? { pruned } : {}),
     });
@@ -263,7 +333,11 @@ export function alignModelInput(
   for (const source of added) {
     if (source.message.role !== "user") continue;
     if (isSummaryCheckpoint(source.message)) continue;
-    bodyRows.push({ kind: "user", text: preview(source.message, false), position: source.position });
+    if (isSystemReminder(source.message)) {
+      bodyRows.push({ kind: "context", source: "system-reminder", text: preview(source.message, true), position: source.position });
+      continue;
+    }
+    bodyRows.push({ kind: "user", text: previewText(userText(source.message), PREVIEW_CHARACTERS), position: source.position });
   }
 
   // Invocation-local messages are appended per request; show a context row

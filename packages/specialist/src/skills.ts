@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { validateSkillMarkdown } from "./skill-markdown.js";
+
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
@@ -73,55 +75,9 @@ import { settledExecutionRuns } from "@sciencediscovery/provenance";
 import { Unzip, UnzipInflate, zipSync } from "fflate";
 import { parseDocument, stringify } from "yaml";
 
-/** Domain skills bundled with the first-party Specialist catalog. */
-export const BUNDLED_SKILL_IDS = [
-  "antibody-design",
-  "assessment-screening",
-  "code-engineer",
-  "computation-reviewer",
-  "citation-reviewer",
-  "creative-material-design",
-  "evidence-extractor",
-  "evolve-design",
-  "idea-tree-team",
-  "insight-aggregator",
-  "life-science-evidence-brief",
-  "literature-searcher",
-  "report-writer",
-  "result-evaluator",
-  "science-research-team",
-  "skill-creator",
-  "structure-pocket-inspection",
-] as const;
+import { BUNDLED_SKILL_IDS, DEFAULT_DISABLED_BUNDLED_SKILL_IDS, SKILL_LIMITS, BUILT_IN_VERSIONS } from "./bundled-skills.js";
+export { BUNDLED_SKILL_IDS, DEFAULT_DISABLED_BUNDLED_SKILL_IDS, SKILL_LIMITS } from "./bundled-skills.js";
 
-export const SKILL_LIMITS = {
-  archiveBytes: 25 * 1024 * 1024,
-  extractedBytes: 50 * 1024 * 1024,
-  files: 500,
-  resourceBytes: 10 * 1024 * 1024,
-  runtimeTextBytes: 1024 * 1024,
-  skillMarkdownBytes: 512 * 1024,
-} as const;
-
-const BUILT_IN_VERSIONS: Record<(typeof BUNDLED_SKILL_IDS)[number], string> = {
-  "antibody-design": "1.0.0",
-  "assessment-screening": "1.0.0",
-  "code-engineer": "1.0.0",
-  "computation-reviewer": "1.0.0",
-  "citation-reviewer": "1.0.0",
-  "creative-material-design": "1.0.0",
-  "evidence-extractor": "1.0.0",
-  "evolve-design": "1.1.0",
-  "idea-tree-team": "4.0.0",
-  "insight-aggregator": "1.0.0",
-  "life-science-evidence-brief": "1.2.0",
-  "literature-searcher": "1.0.0",
-  "report-writer": "1.0.0",
-  "result-evaluator": "1.0.0",
-  "science-research-team": "1.0.0",
-  "skill-creator": "1.3.0",
-  "structure-pocket-inspection": "1.0.0",
-};
 const FRONTMATTER_KEYS = new Set([
   "allowed-tools",
   "compatibility",
@@ -862,6 +818,9 @@ export function validateSkillPackage(
   sourceFiles: ReadonlyMap<string, Buffer>,
   options: {
     allowLegacyDescription?: boolean;
+    allowLegacyMarkdown?: boolean;
+    // Manual edits can span several revisions (e.g. move a resource, then fix its link).
+    allowMissingLinks?: boolean;
     directoryName?: string;
     readOnly?: boolean;
     revision?: number;
@@ -924,6 +883,11 @@ export function validateSkillPackage(
   if (!options.allowLegacyDescription && !description.trim()) {
     throw validationError("description must be a non-empty string");
   }
+  if (!options.allowLegacyDescription && description.length > 1024) {
+    throw validationError("description must contain at most 1024 characters");
+  }
+  const markdownErrors = options.allowLegacyMarkdown ? [] : validateSkillMarkdown(files, options.allowMissingLinks);
+  if (markdownErrors.length) throw validationError(markdownErrors.join("; "));
   const metadata = normalizeMetadata(parsed.frontmatter.metadata);
   const diagnostics: SkillValidationDiagnostic[] = [];
   if (parsed.frontmatter["allowed-tools"] !== undefined) {
@@ -1327,7 +1291,7 @@ export class SkillCatalog {
   private async loadManaged(id: string, revision: number): Promise<ManagedPackage> {
     const root = this.revisionRoot(id, revision);
     const files = await readPackageDirectory(resolve(root, "package"));
-    const loaded = validateSkillPackage(files, { allowLegacyDescription: true, directoryName: id, revision });
+    const loaded = validateSkillPackage(files, { allowLegacyDescription: true, allowLegacyMarkdown: true, directoryName: id, revision });
     let createdAt = new Date(0).toISOString();
     let provenance: SkillVersionProvenance = { source: "manual" };
     const metadata = await this.readRevisionMetadata(id, revision);
@@ -2068,6 +2032,7 @@ export class SkillCatalog {
       }
       const loaded = validateSkillPackage(files, {
         directoryName: input.name,
+        allowMissingLinks: true,
         revision: 1,
       });
       if (this.builtIns.has(loaded.detail.id) || this.managed.has(loaded.detail.id)) {
@@ -2761,7 +2726,7 @@ export class SkillCatalog {
       const revision = current.detail.currentRevision + 1;
       const files = cloneFiles(current.files);
       files.set("SKILL.md", createSkillMarkdown(input, current.detail.frontmatter));
-      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const loaded = validateSkillPackage(files, { allowMissingLinks: true, directoryName: id, revision });
       const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
         ...(input.sourceSessionId ? { sessionId: input.sourceSessionId } : {}),
         source: "manual",
@@ -2792,7 +2757,7 @@ export class SkillCatalog {
       const revision = current.detail.currentRevision + 1;
       const files = cloneFiles(current.files);
       files.set(path, Buffer.from(input.content, "utf8"));
-      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const loaded = validateSkillPackage(files, { allowMissingLinks: true, directoryName: id, revision });
       const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
         ...(input.sourceSessionId ? { sessionId: input.sourceSessionId } : {}),
         source: "manual",
@@ -2837,7 +2802,7 @@ export class SkillCatalog {
       const revision = current.detail.currentRevision + 1;
       const files = cloneFiles(current.files);
       files.set("SKILL.md", Buffer.from(input.content, "utf8"));
-      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const loaded = validateSkillPackage(files, { allowMissingLinks: true, directoryName: id, revision });
       const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
         source: "manual",
       });
@@ -2874,7 +2839,7 @@ export class SkillCatalog {
       const revision = current.detail.currentRevision + 1;
       const files = cloneFiles(current.files);
       for (const target of targets) files.delete(target);
-      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const loaded = validateSkillPackage(files, { allowMissingLinks: true, directoryName: id, revision });
       const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
         source: "manual",
       });
@@ -2928,7 +2893,7 @@ export class SkillCatalog {
       for (const [source, target] of renamed) {
         files.set(target, Buffer.from(current.files.get(source)!));
       }
-      const loaded = validateSkillPackage(files, { directoryName: id, revision });
+      const loaded = validateSkillPackage(files, { allowMissingLinks: true, directoryName: id, revision });
       const committed = await this.commitManaged(loaded, revision, new Date().toISOString(), {
         source: "manual",
       });

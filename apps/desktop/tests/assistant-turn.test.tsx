@@ -25,6 +25,7 @@ import type { Subagent } from "../src/api/types.js";
 import { emptyRunStream, type AssistantTurn, type RunStreamState } from "../src/run-stream/model.js";
 import { setLanguage } from "../src/text.js";
 import { AssistantTurns, WORKSPACE_LISTING_BOUND } from "../src/views/AssistantTurn.js";
+import { subscribeFeedbackOpen, type FeedbackSeed } from "../src/feedback/open.js";
 import { act, create, type ReactTestRenderer } from "./support/dom-renderer.js";
 
 const { describe, it } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
@@ -39,13 +40,15 @@ function turn(overrides: Partial<AssistantTurn> = {}): AssistantTurn {
 
 function render(
   run: Partial<RunStreamState>,
-  options: { onPublishArtifact?: (path: string, runId: string) => Promise<void> } = {},
+  options: { onAboutUpdateCheck?: () => void; onOpenSettings?: (group: string) => void; onPublishArtifact?: (path: string, runId: string) => Promise<void> } = {},
   usage?: React.ReactNode,
 ): string {
   return renderToStaticMarkup(
     <AssistantTurns
       client={client}
+      onAboutUpdateCheck={options.onAboutUpdateCheck}
       onDecide={() => Promise.resolve()}
+      onOpenSettings={options.onOpenSettings}
       onPublishArtifact={options.onPublishArtifact}
       run={{ ...emptyRunStream(), modelName: "m", runId: "r1", ...run }}
       sessionId="s1"
@@ -53,6 +56,59 @@ function render(
     />,
   );
 }
+
+it("a completed turn renders the stored full answer even when the stream retained only part of it", () => {
+  const run = {
+    turns: [turn({
+      responses: [{ content: "The first sentence.", responseId: "answer", settled: true, truncated: true }],
+    })],
+    finalContent: "The first sentence. The conclusion was saved.",
+  };
+  const completed = render({ ...run, terminal: true });
+  assert.match(completed, /The conclusion was saved\./u);
+  assert.doesNotMatch(completed, /truncated/iu);
+  assert.doesNotMatch(render({ ...run, terminal: false }), /The conclusion was saved\./u);
+});
+
+it("a completed turn renders finalContent across empty-answer, dropped-delta replay, swarm, and reconnect shapes", () => {
+  // 1. Run that ends without a streamed answer.
+  const noAnswer = render({
+    finalContent: "The run completed without a text response.",
+    terminal: true,
+    turns: [turn()],
+  });
+  assert.match(noAnswer, /The run completed without a text response\./u);
+
+  // 2. Replayed run whose early deltas were dropped.
+  const replayed = render({
+    finalContent: "Opening context. Surviving tail.",
+    terminal: true,
+    turns: [turn({
+      responses: [{ content: "Surviving tail.", responseId: "answer", settled: true, truncated: true }],
+    })],
+  });
+  assert.match(replayed, /Opening context\. Surviving tail\./u);
+
+  // 3. Swarm / subagent reply.
+  const swarmReply = render({
+    finalContent: "Subagent literature-check: Full synthesized swarm answer.",
+    terminal: true,
+    turns: [turn({
+      responses: [{ content: "Partial swarm", responseId: "answer", settled: true, truncated: false }],
+    })],
+  });
+  assert.match(swarmReply, /Full synthesized swarm answer\./u);
+
+  // 4. Stream resumed after reconnect.
+  const resumed = render({
+    finalContent: "Before disconnect. After reconnect.",
+    terminal: true,
+    turns: [turn({
+      responses: [{ content: "After reconnect.", responseId: "answer", settled: true, truncated: true }],
+    })],
+  });
+  assert.match(resumed, /Before disconnect\. After reconnect\./u);
+});
 
 function spinners(html: string): number {
   return (html.match(/class="spinner"/gu) ?? []).length;
@@ -254,6 +310,22 @@ describe("a run folds into one line", () => {
     assert.equal((html.match(/>用时 /gu) ?? []).length, 1);
   });
 
+  it("places the duration before the answer with and without thinking", () => {
+    const response = { content: "你好！", responseId: "a", settled: true, truncated: false };
+    for (const thinking of ["", "a thought"]) {
+      const html = render({
+        finishedAt: 7_000,
+        startedAt: 0,
+        status: "completed",
+        terminal: true,
+        turns: [turn({ responses: [response], thinking })],
+      });
+      assert.ok(html.indexOf("已完成 7 秒") < html.indexOf("你好！"), `duration follows the answer when thinking=${JSON.stringify(thinking)}`);
+      assert.equal((html.match(/>已完成 7 秒</gu) ?? []).length, 1);
+      assert.equal(html.includes('class="msg-collapse run-fold"'), thinking !== "");
+    }
+  });
+
   it("falls back to the status word when the run has no measured span", () => {
     // A record written before the times existed still has to say something.
     const html = render({ status: "completed", terminal: true, turns: [turn(answered)] });
@@ -352,6 +424,8 @@ describe("a run folds into one line", () => {
     assert.match(html, /run_shell/);
     assert.match(html, /等待权限确认/);
     assert.doesNotMatch(html, /工具正在运行/);
+    // The announced state has to be the wait too, not only the visible note.
+    assert.match(html, /aria-label="[^"]*等待权限确认/);
     // One fold line plus one tool-card note: the same long sentence must not be
     // repeated across the card's summary and body. The fold's tooltip copy is an
     // attribute, not a third rendered body.
@@ -562,6 +636,368 @@ describe("a running turn shows how long it has been going and what it is on", ()
   });
 });
 
+describe("a long live turn shows the real stage and its real budget (#1630)", () => {
+  const answered = {
+    responses: [{ content: "the answer", responseId: "a", settled: true, truncated: false }],
+    thinking: "a thought",
+    turn: 1,
+  };
+
+  it("names the server's model turn when no tool, child, or plan is running", () => {
+    // The reported 20-minute /idea-tree preparation is exactly this stretch:
+    // the server published agent.phase on every turn, and the transcript used
+    // to throw them away. The title now changes between model-only turns.
+    const third = render({ phaseTurn: 3, status: "running", turns: [turn(answered)] });
+    assert.match(third, /title="第 3 轮"/u);
+    assert.doesNotMatch(third, /正在规划下一步/u);
+    const fourth = render({ phaseTurn: 4, status: "running", turns: [turn(answered)] });
+    assert.match(fourth, /title="第 4 轮"/u);
+    assert.notEqual(third.match(/title="([^"]+)"/u)?.[1], fourth.match(/title="([^"]+)"/u)?.[1]);
+  });
+
+  it("prefers a running tool, then a plan step, and keeps the turn visible", () => {
+    const plan = {
+      agentId: "main",
+      items: [
+        { status: "completed", step: "load the cohort" },
+        { status: "in_progress", step: "fit the survival model" },
+      ],
+      toolCallId: "call-1",
+      turn: 4,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    } as const;
+    const planned = render({ phaseTurn: 4, plan, status: "running", turns: [turn(answered)] });
+    assert.match(planned, /title="正在执行计划：fit the survival model · 第 4 轮"/u);
+
+    const tool = render({
+      phaseTurn: 4,
+      plan,
+      status: "running",
+      turns: [turn({
+        tools: [{ after: -1, id: "c1", trace: { id: "c1", name: "run_shell", status: "running" } }],
+      })],
+    });
+    assert.match(tool, /title="正在运行 run_shell · 第 4 轮"/u);
+    assert.doesNotMatch(tool, /正在执行计划/u);
+  });
+
+  it("never names a subagent's plan as the lead stage", () => {
+    // plan.updated from a child shares the run stream. If a cached or older
+    // state still holds it, the live line must not attribute the child's work
+    // to the lead run.
+    const childPlan = {
+      agentId: "subagent:abc",
+      items: [{ status: "in_progress", step: "child thread work" }],
+      toolCallId: "call-child",
+      turn: 5,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    } as const;
+    const html = render({ phaseTurn: 5, plan: childPlan, status: "running", turns: [turn(answered)] });
+    assert.doesNotMatch(html, /child thread work/u);
+    assert.match(html, /title="第 5 轮"/u);
+  });
+
+  it("keeps the parent budget note while a tool is running", () => {
+    // An ordinary tool does not pause the parent idle deadline, so a silent
+    // tool is exactly the case the note is for.
+    const toolTurn = turn({
+      tools: [{ after: -1, id: "c1", trace: { id: "c1", name: "run_shell", status: "running" } }],
+    });
+    const stale = {
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 300_000,
+      lastProgressWasLive: true,
+      phaseTurn: 5,
+      status: "running" as const,
+      turns: [toolTurn],
+    };
+    const overdue = render(stale);
+    assert.match(overdue, /data-overdue="true"/u);
+    assert.match(overdue, /data-progress-live="true"/u);
+    assert.match(overdue, /正在运行 run_shell/u);
+    assert.match(overdue, /可能已停止这一轮/u);
+
+    // A tool younger than the budget shows the hint, not an overdue claim.
+    const within = render({ ...stale, lastProgressAt: Date.now() - 45_000 });
+    assert.match(within, /run-progress-note/u);
+    assert.doesNotMatch(within, /data-overdue/u);
+    assert.match(within, /已 45 秒没有新进展/u);
+  });
+
+  it("suppresses the budget for a replay-only running tool", () => {
+    // A reopen replays the tool start but not the tool substream. The old
+    // start cannot prove the tool is silent, so the note must wait for a live
+    // frame; a silent tool is covered by the server timeout notice instead.
+    const tool = render({
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 300_000,
+      lastProgressWasLive: false,
+      phaseTurn: 5,
+      status: "running",
+      turns: [turn({
+        tools: [{ after: -1, id: "c1", trace: { id: "c1", name: "run_shell", status: "running" } }],
+      })],
+    });
+    assert.doesNotMatch(tool, /run-progress-note/u);
+    assert.doesNotMatch(tool, /data-progress-live/u);
+    assert.match(tool, /正在运行 run_shell/u);
+  });
+
+  it("suppresses the budget while a permission request is pending and restores it after the answer", () => {
+    // The server pauses the run's idle deadline around waitForDecision; the run
+    // stays `running` and permission.required stamps the clock when the card
+    // appears. An overdue claim above a still-actionable approval card would be
+    // false, so the note waits for the answer just like it waits for a child.
+    const permission = {
+      request: {
+        action: "shell" as const,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        id: "perm-1",
+        resource: "shell:ls",
+        state: "pending" as const,
+        summary: "PERMISSION-SUMMARY",
+      },
+    };
+    const stale = {
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 300_000,
+      permissions: [permission],
+      phaseTurn: 5,
+      status: "running" as const,
+      turns: [turn({ thinking: "waiting for the answer", turn: 1 })],
+    };
+
+    const overdue = render(stale);
+    assert.doesNotMatch(overdue, /run-progress-note/u);
+    assert.match(overdue, /PERMISSION-SUMMARY/u);
+    // Suppressing the budget note must not hide what the run is doing: the
+    // stage line and the thinking fold stay above and below the approval card.
+    assert.match(overdue, /第 5 轮/u);
+    assert.match(overdue, /waiting for the answer/u);
+
+    const within = render({ ...stale, lastProgressAt: Date.now() - 45_000 });
+    assert.doesNotMatch(within, /run-progress-note/u);
+    assert.match(within, /PERMISSION-SUMMARY/u);
+
+    // permission.resolved removes the pause, so the parent budget is the right
+    // bound again: 300 s is overdue and 45 s is only slow.
+    const answered = {
+      ...stale,
+      permissions: [{
+        request: {
+          ...permission.request,
+          decidedAt: "2026-01-01T00:01:00.000Z",
+          decision: "allowed" as const,
+          state: "allowed" as const,
+        },
+      }],
+    };
+    const resolvedOverdue = render(answered);
+    assert.match(resolvedOverdue, /data-overdue="true"/u);
+    assert.match(resolvedOverdue, /第 5 轮/u);
+    assert.match(resolvedOverdue, /waiting for the answer/u);
+
+    const resolvedSlow = render({ ...answered, lastProgressAt: Date.now() - 45_000 });
+    assert.match(resolvedSlow, /run-progress-note/u);
+    assert.doesNotMatch(resolvedSlow, /data-overdue/u);
+    assert.match(resolvedSlow, /已 45 秒没有新进展/u);
+  });
+
+  it("suppresses the budget while the server pauses its idle deadline, and restores it on resume", () => {
+    // The server pauses the same idle deadline for waits the transcript cannot
+    // otherwise see (runner, MCP readiness, configuration live wait, token
+    // renewal, evolve probe). While paused, the remaining-budget and overdue
+    // wording would describe a deadline that is not running.
+    const toolTurn = turn({
+      tools: [{ after: -1, id: "c1", trace: { id: "c1", name: "run_shell", status: "running" } }],
+    });
+    const base = {
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 300_000,
+      lastProgressWasLive: true,
+      phaseTurn: 5,
+      status: "running" as const,
+      turns: [toolTurn],
+    };
+
+    const overduePaused = render({ ...base, idleDeadlinePaused: true });
+    assert.doesNotMatch(overduePaused, /run-progress-note/u);
+    assert.match(overduePaused, /正在运行 run_shell/u);
+    assert.match(overduePaused, /第 5 轮/u);
+
+    const slowPaused = render({ ...base, idleDeadlinePaused: true, lastProgressAt: Date.now() - 45_000 });
+    assert.doesNotMatch(slowPaused, /run-progress-note/u);
+
+    const overdueResumed = render({ ...base, idleDeadlinePaused: false });
+    assert.match(overdueResumed, /data-overdue="true"/u);
+    assert.match(overdueResumed, /可能已停止这一轮/u);
+
+    const slowResumed = render({ ...base, idleDeadlinePaused: false, lastProgressAt: Date.now() - 45_000 });
+    assert.match(slowResumed, /run-progress-note/u);
+    assert.doesNotMatch(slowResumed, /data-overdue/u);
+    assert.match(slowResumed, /已 45 秒没有新进展/u);
+  });
+
+  it("hides the parent budget while a child runs, and restores it after the child completes", () => {
+    // A child pauses the parent idle deadline and its substream progress is not
+    // replayed, so a running delegation must not be called overdue. Once the
+    // child is completed, the parent budget is the right bound again.
+    const stale = {
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 300_000,
+      phaseTurn: 5,
+      status: "running" as const,
+    };
+    const running = render({
+      ...stale,
+      turns: [turn({ subagents: [{ after: -1, subagent: child({ status: "running" }) }] })],
+    });
+    assert.doesNotMatch(running, /run-progress-note/u);
+    assert.match(running, /子代理正在处理/u);
+
+    const completed = render({
+      ...stale,
+      turns: [turn({ subagents: [{ after: -1, subagent: child({ status: "completed" }) }] })],
+    });
+    assert.match(completed, /data-overdue="true"/u);
+  });
+
+  it("keeps the live announcement stable while the visible seconds tick", async (context) => {
+    const now = Date.parse("2026-01-01T00:00:00.000Z");
+    context.mock.timers.enable({ apis: ["setInterval", "Date"], now });
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const previousAct = Object.getOwnPropertyDescriptor(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: { clearInterval: (id: number) => clearInterval(id), setInterval: (callback: () => void, ms: number) => setInterval(callback, ms) },
+    });
+    Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, writable: true, value: true });
+
+    let view!: ReactTestRenderer;
+    await act(async () => {
+      view = create(
+        <AssistantTurns
+          client={client}
+          onDecide={() => Promise.resolve()}
+          run={{
+            ...emptyRunStream(),
+            idleTimeoutMs: 240_000,
+            lastProgressAt: now - 30_000,
+            modelName: "m",
+            runId: "r1",
+            status: "running",
+            turns: [turn(answered)],
+          }}
+          sessionId="s1"
+        />,
+      );
+    });
+    try {
+      const visible = () => view.root.findByProps({ className: "run-progress-visible" }).children.join("");
+      const announcement = () => view.root
+        .findByProps({ className: "sr-only run-progress-announcement" })
+        .children.join("");
+      assert.equal(visible(), "已 30 秒没有新进展 · 服务端空闲上限 4 分 0 秒（还剩 3 分 30 秒）");
+      const first = announcement();
+      assert.equal(first, "本轮已有一段时间没有新进展；服务端可能仍在工作。");
+      await act(async () => context.mock.timers.tick(1_000));
+      assert.equal(visible(), "已 31 秒没有新进展 · 服务端空闲上限 4 分 0 秒（还剩 3 分 29 秒）");
+      assert.equal(announcement(), first, "the live region must not re-announce every second");
+    } finally {
+      await act(async () => view.unmount());
+      context.mock.timers.reset();
+      restoreGlobal("window", previousWindow);
+      restoreGlobal("IS_REACT_ACT_ENVIRONMENT", previousAct);
+    }
+  });
+
+  it("says how long the live turn has been quiet and how much budget is left", () => {
+    const html = render({
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 45_000,
+      status: "running",
+      turns: [turn(answered)],
+    });
+    assert.match(html, /role="status"/u);
+    assert.match(html, /class="status-strip run-progress-note"/u);
+    assert.match(html, /class="run-progress-visible" aria-hidden="true">已 45 秒没有新进展/u);
+    assert.match(html, /服务端空闲上限 4 分 0 秒/u);
+    assert.match(html, /还剩 3 分 15 秒/u);
+    assert.doesNotMatch(html, /data-overdue/u);
+    // The ticking sentence is visual only; the live region announces the
+    // state without the seconds changing every tick.
+    assert.match(html, /class="sr-only run-progress-announcement">本轮已有一段时间没有新进展/u);
+  });
+
+  it("says an exceeded bound may have stopped the turn, without claiming it did", () => {
+    const html = render({
+      idleTimeoutMs: 240_000,
+      lastProgressAt: Date.now() - 300_000,
+      status: "running",
+      turns: [turn(answered)],
+    });
+    assert.match(html, /data-overdue="true"/u);
+    assert.match(html, /已 5 分 0 秒没有新进展/u);
+    assert.match(html, /超过服务端 4 分 0 秒 的空闲上限/u);
+    assert.match(html, /可能已停止这一轮/u);
+    assert.match(html, /尚未收到超时通知/u);
+    assert.match(html, /class="sr-only run-progress-announcement">本轮已超过服务端空闲上限/u);
+  });
+
+  it("draws no budget warning while queued, blocked, or terminal", () => {
+    const quiet = { idleTimeoutMs: 240_000, lastProgressAt: Date.now() - 300_000, turns: [turn(answered)] };
+    for (const state of [
+      { ...quiet, status: "queued" as const },
+      { ...quiet, status: "blocked" as const },
+      { ...quiet, status: "failed" as const, terminal: true },
+      { ...quiet, status: "completed" as const, terminal: true },
+    ]) {
+      assert.doesNotMatch(render(state), /run-progress-note/u, state.status);
+    }
+  });
+
+  it("never invents a budget for an unknown or disabled bound", () => {
+    for (const idleTimeoutMs of [undefined, 0]) {
+      const html = render({
+        idleTimeoutMs,
+        lastProgressAt: Date.now() - 45_000,
+        status: "running",
+        turns: [turn(answered)],
+      });
+      assert.match(html, /已 45 秒没有新进展/u);
+      assert.doesNotMatch(html, /空闲上限/u);
+      assert.doesNotMatch(html, /还剩/u);
+      assert.doesNotMatch(html, /data-overdue/u);
+    }
+  });
+
+  it("renders the same facts in English when the reader switched language", () => {
+    setLanguage("en");
+    try {
+      const waiting = render({
+        idleTimeoutMs: 240_000,
+        lastProgressAt: Date.now() - 45_000,
+        status: "running",
+        turns: [turn(answered)],
+      });
+      assert.match(waiting, /No progress for 45s/u);
+      assert.match(waiting, /server idle limit 4m 0s/u);
+      assert.match(waiting, /3m 15s left/u);
+      const overdue = render({
+        idleTimeoutMs: 240_000,
+        lastProgressAt: Date.now() - 300_000,
+        status: "running",
+        turns: [turn(answered)],
+      });
+      assert.match(overdue, /the server may have stopped this turn/u);
+      assert.match(overdue, /no timeout notice received yet/u);
+    } finally {
+      setLanguage("zh-CN");
+    }
+  });
+});
+
 describe("a stopped run ends on a hairline, not a notice", () => {
   it("draws the divider for a cancelled run, and not the server's wording", () => {
     // Every stopped run is cancelled for the same reason, in the server's own
@@ -634,7 +1070,7 @@ describe("a stopped run ends on a hairline, not a notice", () => {
     });
     assert.doesNotMatch(html, /run-fold/u);
     assert.match(html, /class="run-duration"/u);
-    assert.match(html, /用时 32 分 32 秒/u);
+    assert.match(html, /已完成 32 分 32 秒/u);
   });
 
   it("gives a stopped run its own span as well", () => {
@@ -1100,7 +1536,7 @@ describe("an answer's citations become chips", () => {
 describe("a Full access sandbox network grant is visible without a card", () => {
   it("names the runner and every approved host after replay", () => {
     const html = render({
-      autoAuthorizedNetworks: [{
+      autoAuthorizedActions: [{
         agentId: "main",
         authorizationId: "authorization-1",
         executionId: "r1",
@@ -1116,5 +1552,195 @@ describe("a Full access sandbox network grant is visible without a card", () => 
     assert.match(html, /eutils\.ncbi\.nlm\.nih\.gov:443/u);
     assert.match(html, /Retrieve requested PubMed records/u);
     assert.match(html, /仅本次执行/u);
+  });
+});
+
+describe("Auto approvals are one summary line", () => {
+  it("counts the actions and names each reason when expanded", () => {
+    const html = render({
+      autoAuthorizedActions: [
+        {
+          action: "code",
+          agentId: "main",
+          authorizationId: "authorization-auto-1",
+          command: "ls",
+          executionId: "r1",
+          reason: "The command only reads files in the session workspace.",
+        },
+        {
+          action: "connector",
+          agentId: "main",
+          authorizationId: "authorization-auto-2",
+          executionId: "r1",
+          reason: "Web search reads public results and does not change local files.",
+        },
+      ],
+      terminal: true,
+      turns: [turn({ responses: [{ content: "done", responseId: "a", settled: true, truncated: false }] })],
+    });
+    assert.match(html, /class="status-strip auto-approved-strip"/u);
+    assert.match(html, /自动审批已放行 2 次/u);
+    assert.match(html, /运行本地代码 · ls：The command only reads files/u);
+    assert.match(html, /使用连接器：Web search reads public results/u);
+  });
+
+  it("clips a long multi-line command to one line so the reason stays visible", () => {
+    const html = render({
+      autoAuthorizedActions: [{
+        action: "code",
+        agentId: "main",
+        authorizationId: "authorization-auto-long",
+        command: `ls\n${"y".repeat(200)}`,
+        executionId: "r1",
+        reason: "The command only reads files in the session workspace.",
+      }],
+      terminal: true,
+      turns: [turn({ responses: [{ content: "done", responseId: "a", settled: true, truncated: false }] })],
+    });
+    // The newline became a space, the command stopped at 120 characters and
+    // the reason is still on the same row.
+    assert.match(html, /运行本地代码 · ls y{117}…：The command only reads files/u);
+  });
+});
+
+describe("unknown run events explain themselves and offer a next step", () => {
+  const base = {
+    terminal: true,
+    turns: [turn({ responses: [{ content: "done", responseId: "a", settled: true, truncated: false }] })],
+  };
+  const onOpenSettings = () => undefined;
+
+  it("shows the upgrade guidance and keeps the types behind the details disclosure", () => {
+    const html = render({
+      ...base,
+      unknownEventKinds: [{ count: 1, firstSequence: 12, lastSequence: 12, type: "run.steered" }],
+      unknownEvents: 1,
+    }, { onOpenSettings });
+    assert.match(html, /class="run-failure unknown-events-card"/u);
+    assert.doesNotMatch(html, /class="status-strip unknown-events-strip"/u);
+    assert.match(html, /当前版本跳过 1 个不支持的事件。/u);
+    assert.match(html, /这可能是因为服务端版本较新，请升级桌面端后重试；如果升级后仍未解决，请提交反馈。/u);
+    assert.match(html, /<button[^>]*>检查更新<\/button>/u);
+    assert.match(html, /<button[^>]*>提交反馈<\/button>/u);
+    assert.match(html, /<summary>查看事件详情<\/summary>/u);
+    assert.match(html, /<code>run\.steered<\/code>/u);
+    assert.match(html, /× 1/u);
+    assert.match(html, /首次 #12/u);
+  });
+
+  it("summarizes multiple types and lists each count and span", () => {
+    const html = render({
+      ...base,
+      unknownEventKinds: [
+        { count: 2, firstSequence: 12, lastSequence: 18, type: "run.steered" },
+        { count: 1, firstSequence: 15, lastSequence: 15, type: "run.steer.applied" },
+      ],
+      unknownEvents: 3,
+    }, { onOpenSettings });
+    assert.match(html, /当前版本跳过 3 个不支持的事件（2 种类型）。/u);
+    assert.match(html, /run\.steered/u);
+    assert.match(html, /× 2/u);
+    assert.match(html, /首次 #12 · 最近 #18/u);
+    assert.match(html, /run\.steer\.applied/u);
+  });
+
+  it("renders the English copy after a language switch", () => {
+    setLanguage("en");
+    try {
+      const html = render({
+        ...base,
+        unknownEventKinds: [{ count: 1, type: "run.steered" }],
+        unknownEvents: 1,
+      }, { onOpenSettings });
+      assert.match(html, /This version skipped 1 unsupported event\./u);
+      assert.match(html, /This usually means the server is newer\./u);
+      assert.match(html, /Check for updates/u);
+      assert.match(html, /Send feedback/u);
+    } finally {
+      setLanguage("zh-CN");
+    }
+  });
+
+  it("opens About for updates and seeds the feedback dialog with the event summary", async () => {
+    const settings: string[] = [];
+    const seeds: Array<FeedbackSeed | undefined> = [];
+    const unsubscribe = subscribeFeedbackOpen((seed) => seeds.push(seed));
+    let view!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        view = create(
+          <AssistantTurns
+            client={client}
+            onDecide={() => Promise.resolve()}
+            onOpenSettings={(group) => settings.push(group)}
+            run={{
+              ...emptyRunStream(),
+              ...base,
+              modelName: "m",
+              runId: "run-42",
+              unknownEventKinds: [{ count: 2, firstSequence: 12, lastSequence: 18, type: "run.steered" }],
+              unknownEvents: 2,
+            }}
+            sessionId="s1"
+          />,
+        );
+      });
+      const button = (label: string) =>
+        view.root.findAllByType("button").find((node) => node.children.includes(label));
+      await act(async () => { button("检查更新")!.props.onClick(); });
+      assert.deepEqual(settings, ["about"]);
+      await act(async () => { button("提交反馈")!.props.onClick(); });
+      assert.equal(seeds.length, 1);
+      assert.equal(seeds[0]?.kind, "bug");
+      assert.match(seeds[0]?.body ?? "", /当前版本跳过 2 个不支持的事件/u);
+      assert.match(seeds[0]?.diagnostics ?? "", /unknownEvents: 2/u);
+      assert.match(seeds[0]?.diagnostics ?? "", /runId: run-42/u);
+      assert.match(seeds[0]?.diagnostics ?? "", /run\.steered × 2 \(首次 #12 · 最近 #18\)/u);
+    } finally {
+      unsubscribe();
+      await act(async () => { view.unmount(); });
+    }
+  });
+
+  it("localizes unnamed events and accounts for entries beyond the type cap", () => {
+    const html = render({
+      ...base,
+      unknownEventKinds: [{ count: 1, type: "" }],
+      unknownEvents: 3,
+    }, { onOpenSettings });
+    assert.match(html, /<code>未命名事件<\/code>/u);
+    assert.match(html, /另有 2 个其它类型的事件/u);
+  });
+
+  it("starts About's update check directly when the callback is available", async () => {
+    const settings: string[] = [];
+    const checks: string[] = [];
+    let view!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        view = create(
+          <AssistantTurns
+            client={client}
+            onAboutUpdateCheck={() => checks.push("check")}
+            onDecide={() => Promise.resolve()}
+            onOpenSettings={(group) => settings.push(group)}
+            run={{
+              ...emptyRunStream(),
+              ...base,
+              modelName: "m",
+              unknownEventKinds: [{ count: 1, type: "run.steered" }],
+              unknownEvents: 1,
+            }}
+            sessionId="s1"
+          />,
+        );
+      });
+      const update = view.root.findAllByType("button").find((node) => node.children.includes("检查更新"));
+      await act(async () => { update!.props.onClick(); });
+      assert.deepEqual(checks, ["check"]);
+      assert.deepEqual(settings, [], "the direct check path does not need the navigation fallback");
+    } finally {
+      await act(async () => { view.unmount(); });
+    }
   });
 });

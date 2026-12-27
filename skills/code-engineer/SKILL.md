@@ -1,6 +1,6 @@
 ---
 name: code-engineer
-description: Use this skill when you need to write and execute Python/R code to process, transform, and analyze data, delivering reproducible computational results with complete code-level methodology documentation. Supports statistical analysis, data transformation, visualization, method justification, and structured result output.
+description: Write and run reproducible Python/R analyses with code, methodology and structured results. Always load this skill for data processing, statistics or visualization.
 ---
 
 # Code Engineer Skill
@@ -30,6 +30,32 @@ This skill writes and executes Python/R code to process, transform, and analyze 
 - User asks for code-level methodology documentation alongside results (method justification, data traceability, key function calls, limitations)
 - User wants a multi-step analysis pipeline with re-runnable code (Python or R scripts) rather than ad-hoc one-off answers
 
+## Enrich missing calculation inputs
+
+Keep self-contained calculations offline. When supplied IDs lack fields needed for analysis, deduplicate the IDs and retain their input row mapping.
+
+For multiple identifiers, use one local `run_shell` with `ptc_sources` restricted to the required connectors. Run discovery, enrichment and calculation together in Python (`python3` on Linux). For example, with `ptc_sources=["arxiv"]` and the supplied ID list `ids`:
+
+```python
+import sd_tools
+
+if not any(t["sourceId"] == "arxiv" and t["toolId"] == "get_paper" for t in sd_tools.list_tools()):
+    raise RuntimeError("arXiv lookup unavailable")
+calls = [{"sourceId": "arxiv", "toolId": "get_paper", "arguments": {"identifier": key}}
+         for key in dict.fromkeys(ids)]
+for call, item in zip(calls, sd_tools.batch_call(calls)):
+    key = call["arguments"]["identifier"]
+    if item["ok"]:
+        for row in item["result"]["records"]:
+            print(key, row["identifier"], row["title"], item["invocationId"])
+    else:
+        print(key, item["error"])
+```
+
+- For one lookup, call the enabled read-only MCP tool directly.
+- Check each outcome's `ok` flag. Match `result.records` by identifier, verify units and join cardinality, and report missing or ambiguous rows. Preserve invocation IDs and reuse the normalized data for Python or R.
+- Never bypass a denial or contact provider APIs directly.
+
 ## Python Package Installation
 
 If you need to install new Python packages, install them through the Tsinghua PyPI mirror for reliability:
@@ -47,6 +73,8 @@ Identify what the analysis task requires:
 - **Analysis objectives**: What computational results are expected
 - **Available data**: File paths, data descriptions, format details
 
+For a small calculation on IDs supplied in the request, compute and verify the result in the enrichment script and return the requested fields. The file inspection and bundled executor steps below apply to file-based analyses.
+
 ### Step 2: Use the Bundled Executor
 
 The complete frozen package is already available read-only at
@@ -58,7 +86,7 @@ The complete frozen package is already available read-only at
 Before writing analysis code, inspect the data to understand its schema and characteristics:
 
 ```bash
-python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
   --action inspect \
   --files /path/to/data.xlsx
 ```
@@ -71,17 +99,35 @@ This returns:
 
 ### Step 4: Write and Execute Analysis Code
 
-Based on the analysis objectives and data schema, write Python/R code to perform the analysis.
+Before writing the full analysis script for grouped comparisons or descriptive statistics, first inspect representative rows and lock the grouping keys so only genuinely comparable observations are grouped together:
+- Separate distinct metric types (`measure`), distinct exposures or interventions (e.g., risk-reducing surgery vs oral contraceptives), distinct populations, and distinct time horizons (e.g., 5-year vs 10-year risk).
+- Print a small sample of the proposed grouping keys and row counts first to verify comparability before building or running the full pipeline.
+- Save `grouping_plan.json` with `group_by` (the actual aggregation keys), `comparability_fields` (all fields that must stay constant within a group), and a `dimensions` mapping. Each of `measure`, `exposure`, `population`, `time_horizon`, `units` must map to `{"fields": ["actual_column"]}` included in `comparability_fields`, or `{"not_applicable": "scientific reason"}`. Exposure means the actual intervention/modifier and contrast, not a broad label such as "within-carrier"; population means comparable study conditions, not gene scope alone. Extra dimensions such as outcome or study design may also be declared. Normalize equivalent labels/units explicitly first; unknown conditions are evidence gaps, not interchangeable values. Use a small normalization/projection step and run the preflight on all rows to be aggregated BEFORE implementing the full analysis:
 
-For long-running Python jobs, use `python -u` (or `PYTHONUNBUFFERED=1`) when
+```bash
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/check_groups.py" --input grouping_input.csv --plan grouping_plan.json --output grouping_check.json --require-dimensions
+```
+
+An exit code of 2 or `ok: false` requires correcting the grouping/data or excluding incomparable rows with an explicit reason before aggregation. A legacy `validation_scope: legacy_fields_only` result is not the strict preflight. Check every grouping family, not only ratio rows while leaving absolute risks unchecked. The check detects mixed or missing declared conditions; choosing scientifically adequate fields, reviewing inapplicable-dimension justifications and accounting for repeated/overlapping studies remain the engineer's and evaluator's responsibility. Pass the plan and check result alongside the analysis package and regenerate them in the one-command pipeline before its aggregation step. For non-grouped work, omit this step with a brief reason; do not add another specialist solely for a mechanical check.
+
+Based on the analysis objectives and data schema, write Python/R code to perform the analysis.
+Keep small descriptive work small: do not add plots, sensitivity studies or additional report formats unless requested or needed for correctness. Generate a compact structured result with units, denominators, grouping/contrast definitions and observation/source IDs; derive the short summary from that result. Keep full row tables in data files rather than embedding another complete report in the script. Include only the statistics needed for the objective.
+Prefer `write_file` to create scripts, `edit_file` for targeted script updates, and `list_files` / `read_file` to inspect files or outputs. Short one-off shell inspections and immediately executed inline scripts in `run_shell` are fine when faster. For changes that require parsing or computing from file contents, use a transformation script in `run_shell` when simpler than many text replacements, then verify the result.
+When several corrections to one file are already known, batch them with `edit_file`'s `additional_edits` if available, then validate the resulting script once. Fix newly discovered correctness failures as needed; do not use a fixed edit or execution cap that prevents completing the analysis.
+
+For long-running Python jobs, use `python3 -u` (or `PYTHONUNBUFFERED=1`) when
 redirecting output to a log. Print meaningful progress with `flush=True` so
 progress is visible before the process exits. A quiet log alone does not prove
 that a job has stalled; inspect the running process before restarting it.
+Keep attempt logs and comparison baselines under workspace-relative paths such as `logs/attempt-1.log` and `baselines/v1/`; an isolated Runner's `/tmp` does not survive another `run_shell` call. Pass `environment_id` again for every call that uses installed dependencies; neither a previous selection nor `cd` persists. Avoid masking a script's exit status behind `grep`, `tail` or `echo`: save/check the script status first and distinguish a no-match inspection from an analysis failure.
+
+Keep the last successful outputs and execution log while testing a revision: write rerun logs to a separate attempt file and replace the deliverable log only after a successful run. After the required analysis and checks pass, publish the required outputs before optional presentation or column-order changes. A real correctness issue still requires a fix, rerun, and updated publication.
+When `subagent_files` is available, call it with `operation="checkpoint"` and explicit paths as soon as a useful analysis run and its required checks succeed, before later edits. Preserve the existing code, data, results and log immediately; do not delay preservation for a missing summary or optional polish. When the generated summary is ready, save an updated checkpoint containing the matching complete package, including the grouping plan/check when applicable. Return checkpoint IDs, file paths and remaining gaps; the coordinator can discover them even if this task stops without a final message. A checkpoint preserves bytes but does not declare artifacts or prove scientific acceptance. If the tool is unavailable, publish a useful immutable artifact version and retain its exact IDs; never label an unexecuted package as successful.
 
 #### Execute Python Code
 
 ```bash
-python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
   --action run \
   --language python \
   --code-file /path/to/workspace/analysis_step1.py \
@@ -92,7 +138,7 @@ python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
 #### Execute R Code
 
 ```bash
-python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
   --action run \
   --language r \
   --code-file /path/to/workspace/analysis_step1.R \
@@ -103,7 +149,7 @@ python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
 #### Run Inline Code Snippet
 
 ```bash
-python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
   --action run \
   --language python \
   --code "import pandas as pd; df = pd.read_excel('/path/to/data.xlsx'); print(df.describe())" \
@@ -113,6 +159,8 @@ python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
 ### Step 5: Document and Return Results
 
 Structure your output per the Output Schema below. Ensure every result includes method justification, data traceability, assumptions, and code-level documentation.
+When the task requires declared artifacts, call `declare_artifact` for the verified deliverables while tool calls remain available and return their actual artifact/version IDs. If work is interrupted, report existing file paths, completed checks, and the specific unfinished step so a successor can repair or publish the existing work instead of rebuilding it.
+Keep the generated summary synchronized with the delivered data and results, including row/column counts, grouping rules and metric labels. In a revision task, inspect the delivered existing script, outputs and execution log first; preserve usable work and apply the requested corrections. Return the exact paths of code, data, results, log and updated summary together so the coordinator can transfer that revision using `inputSources`.
 
 When results may be evaluated downstream (e.g., by the `result-evaluator` skill), present a **Result Package** that includes both structured data AND methodology documentation. The `--output-file` exports only tabular data; the agent must also provide the following in conversation:
 
@@ -151,7 +199,7 @@ Task: "Analyze the correlation between variable X and Y in dataset.csv, and test
 ### Step 1: Inspect the data file
 
 ```bash
-python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
   --action inspect \
   --files /path/to/dataset.csv
 ```
@@ -159,7 +207,7 @@ python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
 ### Step 2: Write analysis code and execute
 
 ```bash
-python "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
+python3 "$SCIENCEDISCOVERY_SKILLS_DIR/code-engineer/scripts/execute.py" \
   --action run \
   --language python \
   --code-file /path/to/workspace/correlation_analysis.py \
@@ -242,7 +290,7 @@ For analyses where result quality matters, use the `result-evaluator` skill to e
 - Statistical analyses where methodology correctness is critical
 - Complex multi-step analyses where errors can compound
 
-To evaluate: load `/mnt/skills/custom/result-evaluator/SKILL.md` and provide the full Result Package (structured data + methodology documentation + data traceability + analysis code) as evaluation input.
+To evaluate: load `result-evaluator` using the runtime's Skill loader and provide the full Result Package (structured data + methodology documentation + data traceability + analysis code) as evaluation input. Do not guess a mounted Skill path. When the coordinator runs independent evaluation, return the package for that dispatch rather than duplicating its review.
 
 ## Notes
 

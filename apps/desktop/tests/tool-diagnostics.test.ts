@@ -158,6 +158,34 @@ describe("a tool result re-renders runner and egress diagnostics in Chinese", ()
     assert.doesNotMatch(localized, /Tunnel connection failed|Shell execution timed out/);
   });
 
+  it("localizes the loopback denial for both loopback hosts with the requested host echoed", () => {
+    setLanguage("zh-CN");
+    // #2817: the suggested entry must repeat the host the program actually
+    // called, so `localhost:8080` advises a `localhost:8080` entry, not
+    // `127.0.0.1:8080` (the two are not interchangeable).
+    assert.equal(
+      localizeToolDiagnostics("localhost:8080 is loopback; sandbox network access allows loopback only through an allowed-domains entry such as localhost:8080"),
+      "localhost:8080 是环回地址；沙箱网络只有在允许列表里有对应环回条目（如 localhost:8080）时才放行。",
+    );
+    assert.equal(
+      localizeToolDiagnostics("127.0.0.1:8000 is loopback; sandbox network access allows loopback only through an allowed-domains entry such as 127.0.0.1:8000"),
+      "127.0.0.1:8000 是环回地址；沙箱网络只有在允许列表里有对应环回条目（如 127.0.0.1:8000）时才放行。",
+    );
+    const localized = localizeToolDiagnostics(
+      "localhost:8080 is loopback; sandbox network access allows loopback only through an allowed-domains entry such as localhost:8080",
+    );
+    assert.doesNotMatch(localized, /is loopback/);
+  });
+
+  it("localizes the none-mode loopback refusal instruction", () => {
+    setLanguage("zh-CN");
+    const instruction = "sandbox network access is disabled for this execution, so the refused connection to the loopback service is the sandbox policy, not the service being down. A local scoring service is reachable only when the sandbox network allowed domains carry a loopback entry for it (for example 127.0.0.1:<port>, matching the host and port the program calls); without one the connection cannot leave the sandbox.";
+    const localized = localizeToolDiagnostics(instruction);
+    assert.match(localized, /是沙箱策略在拦截/);
+    assert.match(localized, /环回条目/);
+    assert.doesNotMatch(localized, /the sandbox policy, not the service being down/);
+  });
+
   it("localizes several reasons on one line independently", () => {
     setLanguage("zh-CN");
     assert.equal(
@@ -183,6 +211,26 @@ describe("a tool result re-renders runner and egress diagnostics in Chinese", ()
     const output = "stdout: tunnel connection failed: retrying\nstderr: timed out after 3 ms";
     assert.equal(localizeToolDiagnostics(output), output);
   });
+
+  it("localizes the none-mode policy diagnostic inside the JSON result envelope", () => {
+    setLanguage("zh-CN");
+    // #1593: the runner's instruction travels in the run_shell result metadata
+    // line; replacing it must keep that JSON parseable and the code/policy intact.
+    const instruction = "sandbox network access is disabled for this execution, so the DNS-style failure is the sandbox policy blocking outbound access, not a DNS problem. If the command needs network access, call request_sandbox_network with the exact hosts it requires and retry in a new run_shell call with the returned network_authorization_id.";
+    const line = JSON.stringify({
+      executionId: "probe", exitCode: 6, networkPolicy: "none",
+      diagnostic: { code: "SANDBOX_NETWORK_DISABLED", instruction },
+    });
+    const localized = localizeToolDiagnostics(line);
+    assert.match(localized, /本次执行已关闭沙箱网络访问/);
+    assert.match(localized, /request_sandbox_network/);
+    assert.match(localized, /network_authorization_id/);
+    assert.doesNotMatch(localized, /DNS-style failure|not a DNS problem/);
+    const parsed = JSON.parse(localized) as { networkPolicy: string; diagnostic: { code: string; instruction: string } };
+    assert.equal(parsed.networkPolicy, "none");
+    assert.equal(parsed.diagnostic.code, "SANDBOX_NETWORK_DISABLED");
+    assert.notEqual(parsed.diagnostic.instruction, instruction);
+  });
 });
 
 describe("an English UI keeps the producers' English diagnostics", () => {
@@ -193,6 +241,7 @@ describe("an English UI keeps the producers' English diagnostics", () => {
       "Direct shell execution timed out after 5000 ms",
       "example.org:443 is not in the sandbox network allowed domains",
       "sandbox network access is disabled for this execution",
+      "sandbox network access is disabled for this execution, so the DNS-style failure is the sandbox policy blocking outbound access, not a DNS problem. If the command needs network access, call request_sandbox_network with the exact hosts it requires and retry in a new run_shell call with the returned network_authorization_id.",
       "10.0.0.1 is an IP address; sandbox network access allows domain names only",
       "10.0.0.1 is a private address; enable private network access to allow it",
       "mirror.test resolves only to private or loopback addresses; enable private network access to allow it",
@@ -205,6 +254,9 @@ describe("an English UI keeps the producers' English diagnostics", () => {
       "[2001:db8::1] resolves only to private or loopback addresses; enable private network access to allow it",
       "[2001:db8::1] could not be resolved: getaddrinfo ENOTFOUND",
       "[::1]:443 is not in the sandbox network allowed domains",
+      "localhost:8080 is loopback; sandbox network access allows loopback only through an allowed-domains entry such as localhost:8080",
+      "127.0.0.1:8000 is loopback; sandbox network access allows loopback only through an allowed-domains entry such as 127.0.0.1:8000",
+      "sandbox network access is disabled for this execution, so the refused connection to the loopback service is the sandbox policy, not the service being down. A local scoring service is reachable only when the sandbox network allowed domains carry a loopback entry for it (for example 127.0.0.1:<port>, matching the host and port the program calls); without one the connection cannot leave the sandbox.",
       "Tunnel connection failed: 403 Forbidden",
     ];
     for (const line of lines) {

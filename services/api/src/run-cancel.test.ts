@@ -15,7 +15,7 @@
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
@@ -26,6 +26,8 @@ import type { TestContext } from "node:test";
 import type { CancelRunResult, ModelProfile, Project, RunnerHealth, Session, SessionDetail, SessionRun, SessionRunEvent, SessionUsageSummary } from "@sciencediscovery/schema";
 
 import { DEFAULT_WAIT_TIMEOUT_MS, waitUntil } from "../../../test/helpers/wait-until.js";
+import { watchDataDirQuiet } from "./testing/data-dir-quiet.js";
+import { AgentVersionRecorder } from "./native-agent/versioning.js";
 import { offlineMcpTransport } from "./mcp/offline-transport.fixture.js";
 import { closeApiServer, createApiServer, type ServerConfig } from "./server.js";
 
@@ -43,6 +45,10 @@ const RUNNER_HEALTH: RunnerHealth = {
   maxFileBytes: 0,
   maxOutputBytes: 1_000_000,
   maxWorkspaceBytes: 1024,
+  maxCpuCores: 0,
+  cpuCoreIds: [],
+  availableCpuCores: 8,
+  allowedCpuIds: [0, 1, 2, 3, 4, 5, 6, 7],
   networkPolicy: "none",
   noNewPrivileges: true,
   npuBroker: { enabled: false, queueConcurrency: 1, workloads: [] },
@@ -331,6 +337,71 @@ function startUsageGateway(context: TestContext): Promise<{ origin: string; runC
   });
 }
 
+/**
+ * Reproduces the shape a Stop interrupts with a message already sent: the
+ * first Session turn hangs (the run the user stops), and every later turn
+ * answers "Done" at once (a directly sent message, or a delivery that Stop
+ * kept). The `runCount` tells how many turns actually reached the gateway.
+ */
+function startHoldFirstTurnGateway(context: TestContext): Promise<{
+  origin: string;
+  requests: Array<Array<{ content?: unknown; role?: string }>>;
+  runCount: () => number;
+}> {
+  let runCount = 0;
+  const openRuns: ServerResponse[] = [];
+  const requests: Array<Array<{ content?: unknown; role?: string }>> = [];
+  const server = createHttpServer(async (request, response) => {
+    if (request.url === "/chat/completions" && request.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as {
+        messages?: Array<{ content?: unknown; role?: string }>;
+        stream?: boolean;
+        tools?: unknown[];
+      };
+      if (!body.tools?.length) {
+        // Background calls (title, skill index) are answered, never held.
+        if (body.stream) {
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          writeSseEvent(response, { choices: [{ delta: { content: "{}" } }] });
+          writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+          response.end("data: [DONE]\n\n");
+        } else {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "{}" }, finish_reason: "stop" }] }));
+        }
+        return;
+      }
+      runCount += 1;
+      requests.push(body.messages ?? []);
+      if (runCount === 1) {
+        openRuns.push(response);
+        return; // never respond: the first run hangs until it is stopped
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      writeSseEvent(response, { choices: [{ delta: { content: "Done" } }] });
+      writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+      response.write("data: [DONE]\n\n");
+      response.end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  context.after(() => new Promise<void>((done) => {
+    for (const open of openRuns) open.destroy();
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  return new Promise((ready) => {
+    server.listen(0, "127.0.0.1", () => ready({
+      origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      requests,
+      runCount: () => runCount,
+    }));
+  });
+}
+
 /** Two model turns: a tool call, then the final answer. */
 function startMultiTurnUsageGateway(context: TestContext): Promise<{ origin: string; runCount: () => number }> {
   let runCount = 0;
@@ -371,30 +442,41 @@ function startMultiTurnUsageGateway(context: TestContext): Promise<{ origin: str
   });
 }
 
-/** Delegates one task on the first turn, then answers. */
+/** Discovers task when deferred, delegates once, then answers. */
 function startDelegatedUsageGateway(context: TestContext): Promise<{ origin: string; runCount: () => number }> {
   let runCount = 0;
-  const server = createHttpServer((request, response) => {
+  const server = createHttpServer(async (request, response) => {
     if (request.url === "/chat/completions" && request.method === "POST") {
       runCount += 1;
-      const turn = runCount;
-      request.resume();
-      request.on("end", () => {
-        response.writeHead(200, { "content-type": "text/event-stream" });
-        if (turn === 1) {
-          writeSseEvent(response, {
-            choices: [{ delta: { tool_calls: [{ index: 0, id: "call-task", type: "function", function: { name: "task", arguments: JSON.stringify({ description: "Check the workspace", prompt: "Reply with the word done and nothing else." }) } }] } }],
-          });
-          writeSseEvent(response, { choices: [], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } });
-          writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "tool_calls" }] });
-        } else {
-          writeSseEvent(response, { choices: [{ delta: { content: "Done" } }] });
-          writeSseEvent(response, { choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } });
-          writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
-        }
-        response.write("data: [DONE]\n\n");
-        response.end();
-      });
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        messages?: Array<{ role?: string; content?: string; tool_call_id?: string }>;
+        tools?: Array<{ function?: { name?: string } }>;
+      };
+      const isChild = body.messages?.some(message => message.role === "system"
+        && message.content?.includes("Applied subagent preset general-purpose"));
+      const hasTaskResult = body.messages?.some(message => message.role === "tool" && message.tool_call_id === "call-task");
+      const discover = !isChild && !hasTaskResult && !body.tools?.some(tool => tool.function?.name === "task");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (discover) {
+        writeSseEvent(response, { choices: [{ delta: { tool_calls: [{ index: 0, id: "call-discover-task", type: "function",
+          function: { name: "tool_search", arguments: JSON.stringify({ query: "select:task" }) } }] } }] });
+        writeSseEvent(response, { choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } });
+        writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+      } else if (!isChild && !hasTaskResult) {
+        writeSseEvent(response, {
+          choices: [{ delta: { tool_calls: [{ index: 0, id: "call-task", type: "function", function: { name: "task", arguments: JSON.stringify({ description: "Check the workspace", prompt: "Reply with the word done and nothing else." }) } }] } }],
+        });
+        writeSseEvent(response, { choices: [], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } });
+        writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+      } else {
+        writeSseEvent(response, { choices: [{ delta: { content: "Done" } }] });
+        writeSseEvent(response, { choices: [], usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } });
+        writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+      }
+      response.write("data: [DONE]\n\n");
+      response.end();
       return;
     }
     response.writeHead(404).end();
@@ -431,7 +513,204 @@ function startStubRunner(context: TestContext): Promise<string> {
   });
 }
 
+/** Minimal managed Shell Runner: accepts executions, keeps them running until
+ *  cancelled, and records every cancel request by execution ID. */
+function startManagedShellRunner(context: TestContext): Promise<{
+  origin: string;
+  started: string[];
+  cancelled: string[];
+}> {
+  const executions = new Map<string, Record<string, unknown> & { id: string; sessionId: string; agentId: string; state: string; queuedAt: string }>();
+  const started: string[] = [];
+  const cancelled: string[] = [];
+  const server = createHttpServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const send = (status: number, body: unknown) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(body));
+      return true;
+    };
+    if (request.method === "GET" && url.pathname === "/health") {
+      return send(200, RUNNER_HEALTH);
+    }
+    if (request.method === "GET" && url.pathname === "/execution-capability") {
+      return send(200, {
+        checkedAt: new Date().toISOString(),
+        ready: true,
+        readyFor: { python: true, shell: true },
+        sandbox: "bubblewrap",
+        shell: { available: true },
+      });
+    }
+    if (request.method === "POST" && url.pathname === "/shell-executions") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const input = JSON.parse(Buffer.concat(chunks).toString()) as { executionId: string; agentId: string; permissionEpoch?: { sessionId?: string } };
+      const record = { id: input.executionId, sessionId: input.permissionEpoch?.sessionId ?? "", agentId: input.agentId, state: "running", queuedAt: new Date().toISOString() };
+      executions.set(record.id, record);
+      started.push(record.id);
+      return send(200, record);
+    }
+    const cancelMatch = url.pathname.match(/^\/shell-executions\/([^/]+)\/cancel$/);
+    if (cancelMatch && request.method === "POST") {
+      const id = decodeURIComponent(cancelMatch[1]!);
+      const record = executions.get(id);
+      if (!record) return send(404, { error: "not found" });
+      cancelled.push(id);
+      record.state = "cancelled";
+      return send(202, record);
+    }
+    const getMatch = url.pathname.match(/^\/shell-executions\/([^/]+)$/);
+    if (getMatch && request.method === "GET") {
+      const id = decodeURIComponent(getMatch[1]!);
+      const record = executions.get(id);
+      if (!record) return send(404, { error: "not found" });
+      return send(200, record);
+    }
+    return send(404, { error: "not found" });
+  });
+  context.after(() => new Promise<void>((done) => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  return new Promise((ready) => {
+    server.listen(0, "127.0.0.1", () => ready({
+      origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      started, cancelled,
+    }));
+  });
+}
+
+/** First turn starts a background run_shell, the second model call hangs so the
+ *  run stays active for Stop, and any later run answers its own question
+ *  while recording the exact prompt the model received. */
+function startStopExecutionsGateway(context: TestContext): Promise<{
+  origin: string;
+  runCount: () => number;
+  prompts: () => Array<Array<{ role?: string; content?: unknown }>>;
+}> {
+  let turns = 0;
+  const prompts: Array<Array<{ role?: string; content?: unknown }>> = [];
+  const server = createHttpServer(async (request, response) => {
+    if (request.url !== "/chat/completions" || request.method !== "POST") {
+      response.writeHead(404).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString()) as { tools?: unknown[]; messages?: Array<{ role?: string; content?: unknown }>; stream?: boolean };
+    if (!body.tools?.length) {
+      if (body.stream) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        writeSseEvent(response, { choices: [{ delta: { content: "{}" } }] });
+        writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+        response.end("data: [DONE]\n\n");
+      } else {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "{}" }, finish_reason: "stop" }] }));
+      }
+      return;
+    }
+    turns += 1;
+    prompts.push(body.messages ?? []);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    if (turns === 1) {
+      writeSseEvent(response, {
+        choices: [{ delta: { tool_calls: [{ index: 0, id: "call-stop-shell", type: "function",
+          function: { name: "run_shell", arguments: JSON.stringify({ command: "sleep 30", background: true }) } }] } }],
+      });
+      writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+      response.write("data: [DONE]\n\n");
+      response.end();
+      return;
+    }
+    if (turns === 2) {
+      // Keep the turn open so the run is active when Stop arrives.
+      return;
+    }
+    writeSseEvent(response, { choices: [{ delta: { content: "2+2 等于 4。" } }] });
+    writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+    response.write("data: [DONE]\n\n");
+    response.end();
+  });
+  context.after(() => new Promise<void>((done) => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  return new Promise((ready) => {
+    server.listen(0, "127.0.0.1", () => ready({
+      origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      runCount: () => turns,
+      prompts: () => prompts,
+    }));
+  });
+}
+
+/** Run 1 starts a background shell and completes; run 2 starts another and
+ *  hangs so Stop lands only on run 2. */
+function startEarlierRunBackgroundGateway(context: TestContext): Promise<{ origin: string; runCount: () => number }> {
+  let turns = 0;
+  const server = createHttpServer(async (request, response) => {
+    if (request.url !== "/chat/completions" || request.method !== "POST") {
+      response.writeHead(404).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString()) as { tools?: unknown[]; stream?: boolean; messages?: Array<{ role?: string }> };
+    const toolMessages = body.messages?.filter((message) => message.role === "tool").length ?? 0;
+    if (!body.tools?.length) {
+      if (body.stream) {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        writeSseEvent(response, { choices: [{ delta: { content: "{}" } }] });
+        writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+        response.end("data: [DONE]\n\n");
+      } else {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "{}" }, finish_reason: "stop" }] }));
+      }
+      return;
+    }
+    turns += 1;
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    if (turns === 1 || turns === 3) {
+      writeSseEvent(response, {
+        choices: [{ delta: { tool_calls: [{ index: 0, id: `call-bg-${turns}`, type: "function",
+          function: { name: "run_shell", arguments: JSON.stringify({ command: `sleep ${turns}`, background: true }) } }] } }],
+      });
+      writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+      response.write("data: [DONE]\n\n");
+      response.end();
+      return;
+    }
+    if (turns === 2 && toolMessages >= 1) {
+      writeSseEvent(response, { choices: [{ delta: { content: "后台任务已启动。" } }] });
+      writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+      response.write("data: [DONE]\n\n");
+      response.end();
+      return;
+    }
+    // Run 2 after its tool result stays open for Stop.
+    if (turns === 4) return;
+    writeSseEvent(response, { choices: [{ delta: { content: "done" } }] });
+    writeSseEvent(response, { choices: [{ delta: {}, finish_reason: "stop" }] });
+    response.write("data: [DONE]\n\n");
+    response.end();
+  });
+  context.after(() => new Promise<void>((done) => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
+  return new Promise((ready) => {
+    server.listen(0, "127.0.0.1", () => ready({
+      origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      runCount: () => turns,
+    }));
+  });
+}
+
 interface TestApi {
+  close: () => Promise<void>;
   dataDir: string;
   gatewayRunCount: () => number;
   modelId: string;
@@ -443,19 +722,41 @@ async function startApi(
   context: TestContext,
   name: string,
   startGateway: (context: TestContext) => Promise<{ origin: string; runCount: () => number }> = startHangingGateway,
+  options: { dataDir?: string; modelId?: string; projectId?: string; gateway?: { origin: string; runCount: () => number }; runnerUrl?: string } = {},
 ): Promise<TestApi> {
-  const dataDir = resolve(process.cwd(), ".tmp", `${name}-${Date.now()}-${process.pid}`);
+  // Only the call that creates the directory owns its teardown; a call that
+  // reopens an existing data directory (a restart) closes its own server and
+  // leaves the directory to the first call's cleanup.
+  const ownsDataDir = options.dataDir === undefined;
+  const dataDir = options.dataDir ?? resolve(process.cwd(), ".tmp", `${name}-${Date.now()}-${process.pid}`);
   await mkdir(dataDir, { recursive: true });
   let server: ReturnType<typeof createApiServer> | undefined;
   context.after(async () => {
-    // Stop background exports before deleting the directory they write to.
-    if (server) await closeApiServer(server);
-    await rm(dataDir, { force: true, recursive: true });
+    if (!ownsDataDir) {
+      if (server) await closeApiServer(server);
+      return;
+    }
+    const quiet = watchDataDirQuiet(dataDir);
+    try {
+      if (server) await closeApiServer(server);
+      quiet.markQuiet();
+      await quiet.assertQuiet(500);
+    } finally { quiet.stop(); }
+    await rm(dataDir, { force: true, recursive: true, maxRetries: 10, retryDelay: 100 });
   });
-  const [runnerUrl, gateway] = await Promise.all([startStubRunner(context), startGateway(context)]);
+  const [runnerUrl, startedGateway] = await Promise.all([
+    options.runnerUrl ? Promise.resolve(options.runnerUrl) : startStubRunner(context),
+    options.gateway ? Promise.resolve(options.gateway) : startGateway(context),
+  ]);
+  const gateway = options.gateway ?? startedGateway;
   server = createApiServer(testConfig(dataDir, runnerUrl), { mcpTransport: offlineMcpTransport });
   await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const close = async () => { if (server) await closeApiServer(server); };
+
+  if (options.modelId && options.projectId) {
+    return { close, dataDir, gatewayRunCount: gateway.runCount, modelId: options.modelId, origin, projectId: options.projectId };
+  }
 
   const modelResponse = await fetch(`${origin}/api/models`, {
     body: JSON.stringify({
@@ -476,6 +777,7 @@ async function startApi(
   });
   assert.equal(projectResponse.status, 201);
   return {
+    close,
     dataDir,
     gatewayRunCount: gateway.runCount,
     modelId: (await modelResponse.json() as ModelProfile).id,
@@ -540,6 +842,13 @@ function cancelReviewer(api: TestApi, sessionId: string): Promise<Response> {
 
 function cancelRunById(api: TestApi, sessionId: string, runId: string): Promise<Response> {
   return fetch(`${api.origin}/api/sessions/${sessionId}/runs/${runId}/cancel`, {
+    headers: authorization,
+    method: "POST",
+  });
+}
+
+function sendWaitingRowNow(api: TestApi, sessionId: string, runId: string): Promise<Response> {
+  return fetch(`${api.origin}/api/sessions/${sessionId}/runs/${runId}/send-now`, {
     headers: authorization,
     method: "POST",
   });
@@ -856,7 +1165,8 @@ test("a delegated child writes exactly one delegation-track usage row", { tags: 
 
     // Delegated spend belongs to the same run but a different invocation, so the
     // child's 5/2/7 is one `delegation-track` row of its own (#1109). The parent
-    // row keeps the parent's two turns (7/3/10 + 5/2/7).
+    // row keeps the parent's turns (7/3/10 + 5/2/7). `task` is eager now, so
+    // JiuwenSwarm no longer pays a discovery turn first.
     const usage = await getUsage(api, sessionId);
     const delegated = usage.invocations.filter((invocation) => invocation.invocationKind === "delegation-track");
     assert.equal(delegated.length, 1);
@@ -867,6 +1177,7 @@ test("a delegated child writes exactly one delegation-track usage row", { tags: 
     assert.equal(parent?.totalTokens, 17);
     assert.equal(parent?.turnsRecorded, 2);
     assert.equal(usage.totals.invocationCount, 2);
+    assert.equal(usage.totals.totalTokens, 24);
   } finally {
     const current = (await listRuns(api, sessionId)).find((candidate) => candidate.id === run.id);
     if (current && ["queued", "running", "blocked"].includes(current.status)) {
@@ -905,29 +1216,36 @@ test("cancelling a blocked run preserves reported model usage", { tags: ["swarm:
   }
 });
 
-test("stopping a stuck run ends the stream as cancelled and frees the Session", { tags: ["swarm:required"] }, async (context) => {
+test("stopping a stuck run ends the stream as cancelled and holds the queue", { tags: ["swarm:required"] }, async (context) => {
   const api = await startApi(context, "run-cancel");
   const sessionId = await createSession(api, "Stuck session");
 
   const cancelBeforeRun = await cancelRun(api, sessionId);
   assert.equal(cancelBeforeRun.status, 200, "Stop closes automatic wakeups even without a foreground run");
-  assert.deepEqual(await cancelBeforeRun.json(), { cancelled: true, sessionId });
+  assert.deepEqual(await cancelBeforeRun.json(), { cancelled: false, sessionId });
   assert.equal(wakeStopped(api, sessionId), true);
 
   const run = await startRun(api, sessionId, "Analyze the dataset");
   assert.equal(run.status, 200);
+  const firstRunId = run.headers.get("x-sciencediscovery-run-id");
+  assert.ok(firstRunId);
   const streamed = readUntilTerminal(run);
   await waitForGatewayTurn(api, 1);
   assert.equal(wakeStopped(api, sessionId), false, "an explicit new user request resumes automatic wakeups");
 
   const queued = await startRun(api, sessionId, "Second run while the first is stuck");
   assert.equal(queued.status, 200, "a second prompt queues behind the active run");
+  const queuedRunId = queued.headers.get("x-sciencediscovery-run-id");
+  assert.ok(queuedRunId);
   const queuedStream = readUntilTerminal(queued);
+  await waitForRunStatus(api, sessionId, queuedRunId, "queued");
+  assert.equal((await getSession(api, sessionId)).queuePaused, false, "a running queue with the gate open is not held");
 
   const cancel = await cancelRun(api, sessionId);
   assert.equal(cancel.status, 200);
   const cancelResult = await cancel.json() as CancelRunResult;
   assert.equal(cancelResult.cancelled, true);
+  assert.equal(cancelResult.runId, firstRunId, "Stop cancels the running turn, not the waiting row");
   assert.equal(cancelResult.sessionId, sessionId);
   assert.equal(wakeStopped(api, sessionId), true);
 
@@ -936,12 +1254,327 @@ test("stopping a stuck run ends the stream as cancelled and frees the Session", 
   assert.ok(types.includes("run.started"), `expected a started event, saw ${types.join(",")}`);
   assert.ok(types.includes("run.cancelled"), `expected a cancel terminal event, saw ${types.join(",")}`);
   assert.ok(!types.includes("run.failed"), "a user stop is not reported as a run failure");
+  await waitForRunStatus(api, sessionId, firstRunId, "cancelled", true);
 
-  await waitForGatewayTurn(api, 1);
-  const queuedCancel = await cancelRun(api, sessionId);
-  assert.equal(queuedCancel.status, 200, "the queued follow-up becomes the current run and can be stopped");
+  // #2622: the waiting row stays a waiting row. Nothing promotes it, the
+  // gateway is not called again, and the Session reports the queue as held.
+  await new Promise((wait) => setTimeout(wait, 300));
+  const waiting = (await listRuns(api, sessionId)).find((candidate) => candidate.id === queuedRunId)!;
+  assert.equal(waiting.status, "queued", "Stop leaves the waiting row in the queue");
+  assert.equal(waiting.startedAt, undefined, "and the waiting row never started");
+  assert.equal(api.gatewayRunCount(), 1, "the waiting row was never admitted to the gateway");
+  assert.equal(wakeStopped(api, sessionId), true, "the gate stays closed after Stop");
+  assert.equal((await getSession(api, sessionId)).queuePaused, true, "a closed gate with a waiting row is a held queue");
+
+  // An idle Stop is only the gate: it does not cancel the leading waiting row.
+  const idleStop = await cancelRun(api, sessionId);
+  assert.equal(idleStop.status, 200);
+  assert.deepEqual(await idleStop.json(), { cancelled: false, sessionId });
+  const stillWaiting = (await listRuns(api, sessionId)).find((candidate) => candidate.id === queuedRunId)!;
+  assert.equal(stillWaiting.status, "queued", "an idle Stop leaves the queue as it is");
+  assert.equal(api.gatewayRunCount(), 1);
+
+  // Cancelling the single waiting row by id still cancels exactly that row.
+  const queuedCancel = await cancelRunById(api, sessionId, queuedRunId);
+  assert.equal(queuedCancel.status, 200);
+  assert.equal(((await queuedCancel.json()) as SessionRun).status, "cancelled");
   assert.ok((await queuedStream).includes("run.cancelled"));
-  assert.equal((await cancelRun(api, sessionId)).status, 200, "a repeated Stop after the queue drains is a safe no-op");
+  await waitForRunStatus(api, sessionId, queuedRunId, "cancelled", true);
+  assert.equal(api.gatewayRunCount(), 1, "a cancelled waiting row never ran");
+  assert.equal((await getSession(api, sessionId)).queuePaused, false, "with no waiting row left the queue is no longer held");
+  const cancelAfterRun = await cancelRun(api, sessionId);
+  assert.equal(cancelAfterRun.status, 200, "a repeated Stop after the queue drains is a safe no-op");
+  assert.deepEqual(await cancelAfterRun.json(), { cancelled: false, sessionId });
+});
+
+test("an idle Stop on an empty queue still lets the next message run", { tags: ["swarm:required"] }, async (context) => {
+  const api = await startApi(context, "empty-queue-stop", startUsageGateway);
+  const sessionId = await createSession(api, "Empty queue stop");
+
+  const stop = await cancelRun(api, sessionId);
+  assert.equal(stop.status, 200);
+  assert.deepEqual(await stop.json(), { cancelled: false, sessionId });
+  assert.equal(wakeStopped(api, sessionId), true, "Stop closes the gate even on an empty queue");
+  assert.equal((await getSession(api, sessionId)).queuePaused, false, "no waiting row means the queue is not held");
+
+  // With nothing waiting to hold, a new message is the ordinary path: it
+  // resumes automatic wakeups and runs at once.
+  const run = await startRun(api, sessionId, "After an empty stop");
+  assert.equal(run.status, 200);
+  const types = await readUntilTerminal(run);
+  assert.ok(types.includes("run.completed"), `expected a completed run, saw ${types.join(",")}`);
+  assert.equal(wakeStopped(api, sessionId), false, "the message resumed the gate");
+  const detail = await getSession(api, sessionId);
+  assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "After an empty stop").length, 1);
+  assert.equal(detail.queuePaused, false);
+  assert.equal(api.gatewayRunCount(), 1);
+});
+
+test("sending a message while the queue is paused runs it directly and leaves the queue held", async (context) => {
+  // #2622: a message sent while the queue is held is sent directly — it runs
+  // on its own, it does not wait behind the old rows, and it does not reopen
+  // the gate. The old waiting rows stay exactly where they are.
+  const gateway = await startHoldFirstTurnGateway(context);
+  const api = await startApi(context, "paused-queue-direct", startHangingGateway, { gateway });
+  const sessionId = await createSession(api, "Paused queue direct");
+
+  const first = await startRun(api, sessionId, "First turn hangs");
+  assert.equal(first.status, 200);
+  const firstId = first.headers.get("x-sciencediscovery-run-id");
+  assert.ok(firstId);
+  const firstStream = readUntilTerminal(first);
+  await waitForGatewayTurn(api, 1);
+  assert.equal(gateway.runCount(), 1);
+
+  const waiting = await createRun(api, sessionId, "Old waiting row");
+  assert.equal(waiting.status, "queued");
+
+  assert.equal((await cancelRun(api, sessionId)).status, 200);
+  assert.ok((await firstStream).includes("run.cancelled"));
+  await waitForRunStatus(api, sessionId, firstId, "cancelled", true);
+  assert.equal((await getSession(api, sessionId)).queuePaused, true);
+  assert.equal((await listRuns(api, sessionId)).find((run) => run.id === waiting.id)?.status, "queued");
+  assert.equal(gateway.runCount(), 1, "the waiting row never started");
+
+  // A new message while the queue is held is sent directly. It runs at once
+  // through the ordinary message path (the same SSE shape as any new turn),
+  // reaches the gateway with its own prompt, and finishes on its own.
+  const direct = await startRun(api, sessionId, "Direct message while held");
+  assert.equal(direct.status, 200);
+  const directId = direct.headers.get("x-sciencediscovery-run-id");
+  assert.ok(directId);
+  assert.notEqual(directId, waiting.id, "the new message is its own run, not the waiting row");
+  const directTypes = await readUntilTerminal(direct);
+  assert.ok(directTypes.includes("run.completed"), `expected the direct message to complete, saw ${directTypes.join(",")}`);
+  await waitForRunStatus(api, sessionId, directId, "completed", true);
+
+  // The old waiting row is untouched: still queued, never started, never sent
+  // to the gateway, and the gate was never reopened for it.
+  const after = await listRuns(api, sessionId);
+  const oldRow = after.find((run) => run.id === waiting.id)!;
+  assert.equal(oldRow.status, "queued", "the old waiting row stays in the queue");
+  assert.equal(oldRow.startedAt, undefined, "and it never started");
+  assert.equal(gateway.runCount(), 2, "only the first turn and the direct message reached the gateway");
+  assert.equal(wakeStopped(api, sessionId), true, "sending while held leaves the gate closed");
+  assert.equal((await getSession(api, sessionId)).queuePaused, true, "the queue is still held");
+
+  const prompts = gateway.requests.map((messages) =>
+    messages.filter((message) => message.role === "user").map((message) => String(message.content)).at(-1));
+  assert.equal(prompts[0], "First turn hangs");
+  assert.equal(prompts[1], "Direct message while held", "the second turn answers the message sent while held, not the queue");
+
+  // The transcript holds the new message once, and the waiting row's prompt
+  // was never written: it is still waiting, not answered.
+  const detail = await getSession(api, sessionId);
+  assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "Direct message while held").length, 1);
+  assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "Old waiting row").length, 0);
+  assert.equal(detail.messages.filter((message) => message.role === "assistant" && message.content === "Done").length, 1);
+  assert.equal(detail.queuePaused, true);
+
+  // Cancelling the waiting row ends the held state without touching anything else.
+  assert.equal((await cancelRunById(api, sessionId, waiting.id)).status, 200);
+  await waitForRunStatus(api, sessionId, waiting.id, "cancelled", true);
+  assert.equal((await getSession(api, sessionId)).queuePaused, false);
+});
+
+test("sending a waiting row now runs it alone while the rest of the queue stays held", async (context) => {
+  const gateway = await startHoldFirstTurnGateway(context);
+  const api = await startApi(context, "paused-queue-send-now", startHangingGateway, { gateway });
+  const sessionId = await createSession(api, "Send one row now");
+
+  const first = await startRun(api, sessionId, "First turn hangs");
+  assert.equal(first.status, 200);
+  const firstId = first.headers.get("x-sciencediscovery-run-id");
+  assert.ok(firstId);
+  const firstStream = readUntilTerminal(first);
+  await waitForGatewayTurn(api, 1);
+
+  const head = await createRun(api, sessionId, "Head waiting row");
+  const picked = await createRun(api, sessionId, "Row sent directly");
+  assert.equal(head.status, "queued");
+  assert.equal(picked.status, "queued");
+
+  assert.equal((await cancelRun(api, sessionId)).status, 200);
+  assert.ok((await firstStream).includes("run.cancelled"));
+  await waitForRunStatus(api, sessionId, firstId, "cancelled", true);
+  assert.equal((await getSession(api, sessionId)).queuePaused, true);
+  assert.equal(gateway.runCount(), 1, "neither waiting row started after the Stop");
+
+  // Pick the second waiting row, not the head: send-now sends exactly that
+  // row directly, on its own, without reordering or reopening the gate.
+  const sent = await sendWaitingRowNow(api, sessionId, picked.id);
+  assert.equal(sent.status, 200);
+  const sentRun = await sent.json() as SessionRun;
+  assert.equal(sentRun.id, picked.id);
+  assert.equal(sentRun.directSend, true, "the row is marked to run directly");
+  assert.equal(sentRun.sendNowRequestedAt, undefined, "it is not the running-state press");
+  await waitForRunStatus(api, sessionId, picked.id, "completed", true);
+  assert.equal(gateway.runCount(), 2, "only the picked row reached the gateway");
+  const prompts = gateway.requests.map((messages) =>
+    messages.filter((message) => message.role === "user").map((message) => String(message.content)).at(-1));
+  assert.equal(prompts[1], "Row sent directly", "the picked row is the turn the gateway answered");
+
+  // The head row is still waiting and held; the gate was never reopened.
+  const after = await listRuns(api, sessionId);
+  const headRow = after.find((run) => run.id === head.id)!;
+  assert.equal(headRow.status, "queued", "the un-picked waiting row stays in the queue");
+  assert.equal(headRow.startedAt, undefined, "and it never started");
+  assert.equal(wakeStopped(api, sessionId), true, "send-now leaves the gate closed");
+  assert.equal((await getSession(api, sessionId)).queuePaused, true);
+  const detail = await getSession(api, sessionId);
+  assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "Row sent directly").length, 1);
+  assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "Head waiting row").length, 0);
+  assert.equal(detail.messages.filter((message) => message.role === "assistant" && message.content === "Done").length, 1);
+
+  // A run that is no longer a waiting row is returned as it stands (idempotent).
+  const again = await sendWaitingRowNow(api, sessionId, picked.id);
+  assert.equal(again.status, 200);
+  const againRun = await again.json() as SessionRun;
+  assert.equal(againRun.status, "completed");
+  assert.equal(againRun.directSend, true, "the returned row is the stored row, unchanged");
+
+  // Unknown session or run is 404; an archived Session refuses the write (409).
+  assert.equal((await sendWaitingRowNow(api, "no-such-session", head.id)).status, 404);
+  assert.equal((await sendWaitingRowNow(api, sessionId, "no-such-run")).status, 404);
+  const archivedSessionId = await createSession(api, "Archived before send-now");
+  const archived = await fetch(`${api.origin}/api/sessions/${archivedSessionId}/archive`, {
+    headers: authorization,
+    method: "POST",
+  });
+  assert.equal(archived.status, 200);
+  assert.equal((await sendWaitingRowNow(api, archivedSessionId, "any-run")).status, 409);
+
+  // Leave nothing live behind.
+  assert.equal((await cancelRunById(api, sessionId, head.id)).status, 200);
+  await waitForRunStatus(api, sessionId, head.id, "cancelled", true);
+});
+
+test("Stop keeps sent deliveries and answers them once", async (context) => {
+  // #2622: Stop never withdraws a message that was already sent. A delivered
+  // row stays queued with its message in the transcript, and the scheduler
+  // still answers it — exactly once and without writing the message again.
+  // Another untouched waiting row behind it stays held.
+  for (const via of ["current", "run-id"] as const) {
+    const gateway = await startHoldFirstTurnGateway(context);
+    const api = await startApi(context, `stop-keeps-delivery-${via}`, startHangingGateway, { gateway });
+    const sessionId = await createSession(api, `Stop keeps delivery (${via})`);
+
+    const first = await startRun(api, sessionId, "First turn hangs");
+    assert.equal(first.status, 200);
+    const firstId = first.headers.get("x-sciencediscovery-run-id");
+    assert.ok(firstId);
+    const firstStream = readUntilTerminal(first);
+    await waitForGatewayTurn(api, 1);
+
+    // Press 立即发送 on a queued row while the first turn is still running:
+    // the running answer's collector writes the message and names it on the
+    // run, which stays queued (delivered, not started).
+    const delivered = await createRun(api, sessionId, "Delivered before the stop");
+    assert.equal(delivered.status, "queued");
+    const pressed = await fetch(`${api.origin}/api/sessions/${sessionId}/runs/${delivered.id}/deliver`, {
+      headers: authorization,
+      method: "POST",
+    });
+    assert.equal(pressed.status, 200);
+    assert.ok((await pressed.json() as SessionRun).sendNowRequestedAt, "the press is recorded");
+    const handedOver = await waitUntil(
+      async () => (await listRuns(api, sessionId)).find((run) => run.id === delivered.id),
+      (run) => run?.userMessageId !== undefined,
+      { description: "the pressed row's message to be written and named" },
+    );
+    assert.ok(handedOver, "the pressed row still exists");
+    assert.equal(handedOver.status, "queued", "written is not started");
+    const messageId = handedOver.userMessageId!;
+    assert.ok(messageId);
+    const waitingBehind = await createRun(api, sessionId, "Waiting behind the delivered row");
+    assert.equal(waitingBehind.status, "queued");
+
+    if (via === "current") {
+      assert.equal((await cancelRun(api, sessionId)).status, 200);
+    } else {
+      assert.equal((await cancelRunById(api, sessionId, firstId)).status, 202);
+    }
+    assert.ok((await firstStream).includes("run.cancelled"));
+    await waitForRunStatus(api, sessionId, firstId, "cancelled", true);
+
+    // The delivered row was not withdrawn: its message is still in the
+    // transcript under the same id, and the run is still queued so it gets
+    // its answer. It is treated as sent, so it runs even though the queue is
+    // held; it answers once and writes no second copy of the message.
+    await waitForRunStatus(api, sessionId, delivered.id, "completed", true);
+    assert.equal(gateway.runCount(), 2, "the delivered row ran; the waiting row behind never did");
+    assert.equal(wakeStopped(api, sessionId), true, "the gate stays closed");
+    const runs = await listRuns(api, sessionId);
+    const answered = runs.find((run) => run.id === delivered.id)!;
+    assert.equal(answered.status, "completed");
+    assert.equal(answered.userMessageId, messageId, "the delivered row was answered as its own message");
+    const behind = runs.find((run) => run.id === waitingBehind.id)!;
+    assert.equal(behind.status, "queued", "the waiting row behind stays in the queue");
+    assert.equal(behind.startedAt, undefined, "and it never started");
+    const detail = await getSession(api, sessionId);
+    const asked = detail.messages.filter((message) => message.role === "user" && message.content === "Delivered before the stop");
+    assert.equal(asked.length, 1, "Stop kept exactly one copy of the sent message");
+    assert.equal(asked[0]?.id, messageId, "and it is the message the delivery named");
+    const answers = detail.messages.filter((message) => message.role === "assistant" && message.content === "Done");
+    assert.equal(answers.length, 1, "the sent message is answered exactly once");
+    assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "Waiting behind the delivered row").length, 0);
+    assert.equal(detail.queuePaused, true, "the waiting row behind keeps the queue held");
+
+    assert.equal((await cancelRunById(api, sessionId, waitingBehind.id)).status, 200);
+    await waitForRunStatus(api, sessionId, waitingBehind.id, "cancelled", true);
+  }
+});
+
+test("a held queue stays held across a restart", async (context) => {
+  const gateway = await startHoldFirstTurnGateway(context);
+  const api = await startApi(context, "paused-queue-restart", startHangingGateway, { gateway });
+  const sessionId = await createSession(api, "Held across restart");
+
+  const first = await startRun(api, sessionId, "First turn hangs");
+  assert.equal(first.status, 200);
+  const firstId = first.headers.get("x-sciencediscovery-run-id");
+  assert.ok(firstId);
+  const firstStream = readUntilTerminal(first);
+  await waitForGatewayTurn(api, 1);
+  const waiting = await createRun(api, sessionId, "Waiting across the restart");
+  assert.equal(waiting.status, "queued");
+  assert.equal((await cancelRun(api, sessionId)).status, 200);
+  assert.ok((await firstStream).includes("run.cancelled"));
+  await waitForRunStatus(api, sessionId, firstId, "cancelled", true);
+  assert.equal(wakeStopped(api, sessionId), true);
+
+  // Close and reopen the same data directory: the gate and the waiting row
+  // are both persisted, so the boot sweep must not start the waiting row.
+  await api.close();
+  const restarted = await startApi(context, "paused-queue-restart", startHangingGateway, {
+    dataDir: api.dataDir,
+    gateway,
+    modelId: api.modelId,
+    projectId: api.projectId,
+  });
+  await new Promise((wait) => setTimeout(wait, 750));
+  assert.equal(restarted.gatewayRunCount(), 1, "booting a held queue does not admit the waiting row");
+  const afterRestart = await listRuns(restarted, sessionId);
+  const held = afterRestart.find((run) => run.id === waiting.id)!;
+  assert.equal(held.status, "queued", "the waiting row is still queued after the restart");
+  assert.equal(held.startedAt, undefined, "and it never started");
+  assert.equal(wakeStopped(restarted, sessionId), true, "the gate is still closed after the restart");
+  const detail = await getSession(restarted, sessionId);
+  assert.equal(detail.queuePaused, true, "the restarted Session still reports the queue as held");
+  assert.equal(detail.messages.filter((message) => message.role === "user" && message.content === "Waiting across the restart").length, 0);
+
+  // And it still answers a direct message after the restart without freeing
+  // the old waiting row.
+  const direct = await startRun(restarted, sessionId, "Direct after the restart");
+  assert.equal(direct.status, 200);
+  const directTypes = await readUntilTerminal(direct);
+  assert.ok(directTypes.includes("run.completed"), `expected the direct message to complete, saw ${directTypes.join(",")}`);
+  await new Promise((wait) => setTimeout(wait, 250));
+  assert.equal(restarted.gatewayRunCount(), 2, "only the direct message reached the gateway after the restart");
+  assert.equal((await listRuns(restarted, sessionId)).find((run) => run.id === waiting.id)?.status, "queued");
+  assert.equal(wakeStopped(restarted, sessionId), true);
+
+  await restarted.close();
 });
 
 test("a cancelled run reports the workspace files it left behind", { tags: ["swarm:required"] }, async (context) => {
@@ -1222,4 +1855,146 @@ test("run child stream endpoint serves empty streams and rejects invalid ids", {
 
   assert.equal((await cancelRunById(api, sessionId, blocked.id)).status, 202);
   await waitForRunStatus(api, sessionId, blocked.id, "cancelled", true);
+});
+
+
+test("API close joins cancelled-run trajectory writes before releasing its directory", { tags: ["swarm:required"], timeout: 90_000 }, async context => {
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const recordingStarted = new Promise<void>(resolve => { entered = resolve; });
+  const original = AgentVersionRecorder.prototype.flushEvents;
+  let holdFinish = false;
+  let marker = "";
+  let api: TestApi | undefined;
+  AgentVersionRecorder.prototype.flushEvents = async function () {
+    if (!holdFinish) return original.call(this);
+    holdFinish = false;
+    entered();
+    await gate;
+    await original.call(this);
+    await writeFile(marker, "recording finished");
+  };
+  try {
+    api = await startApi(context, "cancelled-recording-shutdown");
+    marker = resolve(api.dataDir, "recording-finished.txt");
+    const sessionId = await createSession(api, "Owned recording shutdown");
+    const run = await startRun(api, sessionId, "Analyze the dataset");
+    const streamed = readUntilTerminal(run);
+    await waitForGatewayTurn(api, 1);
+    holdFinish = true;
+    assert.equal((await cancelRun(api, sessionId)).status, 200);
+    assert.ok((await streamed).includes("run.cancelled"), "Stop stays responsive while recording is still in flight");
+    await recordingStarted;
+    let closed = false;
+    const closing = api.close().then(() => { closed = true; });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(closed, false, "close must join the actual recording work, not just its cancelled waiter");
+    release();
+    await closing;
+    assert.equal(await readFile(marker, "utf8"), "recording finished", "the write is completed, not discarded");
+    // No cleanup retries or grace sleep: close has transferred ownership back.
+    await rm(api.dataDir, { force: true, recursive: true });
+    const quiet = watchDataDirQuiet(api.dataDir);
+    try {
+      quiet.markQuiet();
+      await quiet.assertQuiet(200);
+      await assert.rejects(stat(api.dataDir), { code: "ENOENT" }, "closed work must not recreate the directory");
+    } finally { quiet.stop(); }
+  } finally {
+    release();
+    AgentVersionRecorder.prototype.flushEvents = original;
+    await api?.close();
+  }
+});
+
+
+test("Stop cancels the run's background Shell Execution silently and the next message is answered on its own", { tags: ["swarm:required"] }, async (context) => {
+  const runner = await startManagedShellRunner(context);
+  const gateway = await startStopExecutionsGateway(context);
+  const api = await startApi(context, "stop-executions", startStopExecutionsGateway, { gateway, runnerUrl: runner.origin });
+  const sessionId = await createSession(api, "Stop background shell", { approvalMode: "always_allow" });
+
+  const run = await startRun(api, sessionId, "启动一个后台任务");
+  assert.equal(run.status, 200);
+  const runId = run.headers.get("x-sciencediscovery-run-id");
+  assert.ok(runId);
+  const streamed = readUntilTerminal(run);
+  await waitUntil(() => gateway.prompts().length, (count) => count >= 2, { description: "the background run_shell call to return to the model" });
+  await waitUntil(() => runner.started.length, (count) => count >= 1, { description: "the managed Shell Execution to start" });
+  const executionId = runner.started[0]!;
+  const activityBefore = await fetch(`${api.origin}/api/sessions/${sessionId}/agent-activity`, { headers: authorization });
+  const before = await activityBefore.json() as { executions: Array<{ id: string; state: string; turnId: string }> };
+  assert.equal(before.executions.find((entry) => entry.id === executionId)?.state, "running", JSON.stringify(before));
+  assert.equal(before.executions.find((entry) => entry.id === executionId)?.turnId, runId);
+
+  const stop = await cancelRun(api, sessionId);
+  assert.equal(stop.status, 200);
+  assert.ok((await streamed).includes("run.cancelled"));
+  await waitUntil(() => runner.cancelled.length, (count) => count >= 1, { description: "the Runner cancel request" });
+  assert.ok(runner.cancelled.includes(executionId), "Stop cancels the execution the run started");
+  await waitUntil(async () => {
+    const response = await fetch(`${api.origin}/api/sessions/${sessionId}/agent-activity`, { headers: authorization });
+    return await response.json() as { executions: Array<{ id: string; state: string }> };
+  }, (body) => body.executions.find((entry) => entry.id === executionId)?.state === "cancelled",
+  { description: "the execution record to settle cancelled" });
+
+  const db = new DatabaseSync(resolve(api.dataDir, "catalog.sqlite"), { readOnly: true });
+  try {
+    const unread = db.prepare("SELECT source FROM agent_notifications WHERE session = ? AND read_at IS NULL").all(sessionId);
+    assert.deepEqual(unread, [], "the cancelled execution leaves no unread completion notice");
+  } finally { db.close(); }
+  const artifacts = await fetch(`${api.origin}/api/sessions/${sessionId}/artifact-outputs`, { headers: authorization });
+  assert.deepEqual(await artifacts.json(), [], "cancellation declares no artifact");
+
+  const next = await startRun(api, sessionId, "算了，2+2 等于几？");
+  assert.equal(next.status, 200);
+  assert.ok((await readUntilTerminal(next)).includes("run.completed"));
+  const prompts = gateway.prompts();
+  assert.ok(prompts.length >= 3, "a model request was made for the next user message");
+  const promptText = JSON.stringify(prompts[2]);
+  assert.match(promptText, /2\+2 等于几？/, "the new question is in the prompt");
+  assert.doesNotMatch(promptText, /Execution [^ ]+ on Runner .*cancelled/, "no cancelled-execution notice is attached to the user's run");
+  assert.doesNotMatch(promptText, /\[Execution notifications\]|\[Execution completion notices\]/, "no notice block is injected");
+});
+
+
+test("Stop leaves an earlier run's background Shell Execution running", { tags: ["swarm:required"] }, async (context) => {
+  const runner = await startManagedShellRunner(context);
+  const gateway = await startEarlierRunBackgroundGateway(context);
+  const api = await startApi(context, "stop-scope", startEarlierRunBackgroundGateway, { gateway, runnerUrl: runner.origin });
+  const sessionId = await createSession(api, "Stop scope", { approvalMode: "always_allow" });
+
+  const firstRun = await startRun(api, sessionId, "第一轮后台任务");
+  assert.equal(firstRun.status, 200);
+  assert.ok((await readUntilTerminal(firstRun)).includes("run.completed"));
+  await waitUntil(() => runner.started.length, (count) => count >= 1, { description: "the first background execution to start" });
+  const firstExecution = runner.started[0]!;
+
+  const secondRun = await startRun(api, sessionId, "第二轮后台任务");
+  assert.equal(secondRun.status, 200);
+  const secondStream = readUntilTerminal(secondRun);
+  await waitUntil(() => runner.started.length, (count) => count >= 2, { description: "the second background execution to start" });
+  const secondExecution = runner.started[1]!;
+  await waitUntil(() => gateway.runCount(), (count) => count >= 4, { description: "the second run to wait on its tool result" });
+
+  assert.equal((await cancelRun(api, sessionId)).status, 200);
+  assert.ok((await secondStream).includes("run.cancelled"));
+  await waitUntil(() => runner.cancelled.length, (count) => count >= 1, { description: "the second execution's cancel request" });
+  assert.deepEqual(runner.cancelled, [secondExecution], "only the stopped run's execution is cancelled");
+  const activity = await waitUntil(async () => {
+    const response = await fetch(`${api.origin}/api/sessions/${sessionId}/agent-activity`, { headers: authorization });
+    return await response.json() as { executions: Array<{ id: string; state: string }> };
+  }, (body) => body.executions.find((entry) => entry.id === secondExecution)?.state === "cancelled",
+  { description: "the second execution to settle cancelled" });
+  assert.equal(activity.executions.find((entry) => entry.id === firstExecution)?.state, "running", "the earlier run's execution keeps running");
+
+  // Clean up through the explicit per-execution route so the observer settles before teardown.
+  const manualCancel = await fetch(`${api.origin}/api/sessions/${sessionId}/agent-activity/executions/${encodeURIComponent(firstExecution)}/cancel`, { headers: authorization, method: "POST" });
+  assert.equal(manualCancel.status, 200);
+  await waitUntil(async () => {
+    const response = await fetch(`${api.origin}/api/sessions/${sessionId}/agent-activity`, { headers: authorization });
+    return await response.json() as { executions: Array<{ id: string; state: string }> };
+  }, (body) => body.executions.find((entry) => entry.id === firstExecution)?.state === "cancelled",
+  { description: "the earlier execution to settle after explicit cancel" });
 });

@@ -35,6 +35,18 @@
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 
+!ifndef BUILD_UNINSTALLER
+  Var sdArchiveWriteStart
+  Var sdArchiveExtractStart
+  Var sdArchiveExtractEnd
+  Var sdArchiveExtractFallback
+
+  !macro sdRecordInstallTick TARGET
+    System::Call 'kernel32::GetTickCount64() l .s'
+    Pop ${TARGET}
+  !macroend
+!endif
+
 ; MUI_WELCOMEPAGE_TEXT removed — the MUI2 language-file default welcome
 ; text is the release form.
 
@@ -55,6 +67,121 @@
 !macroend
 
 !macro customInit
+  ; ---------------------------------------------------------------------------
+  ; [Issue #2546 ④] Per-machine UPDATE keeps its scope without a wizard page.
+  ;
+  ; The stock flow elevates per-machine installs in two places only:
+  ;   - the install-mode page's Leave callback (multiUserUi.nsh), which is
+  ;     now SKIPPED on ${isUpdated} (patched assistedInstaller.nsh), and
+  ;   - the silent section path in installer.nsi (${Silent} && per-machine).
+  ; A visible update of a per-machine install (electron-updater passes
+  ; --updated --force-run, no /S) runs neither, so extracting to Program
+  ; Files would fail with access denied. Elevate here, in .onInit, before
+  ; any page or section runs, with the same UAC::_ call the stock flow uses.
+  ; The elevated child re-runs .onInit as an inner admin instance: it passes
+  ; initMultiUser's UAC_IsInnerInstance guard, resolves the same per-machine
+  ; scope from HKLM, and skips this block (${UAC_IsAdmin} is true there).
+  ; Per-user updates never enter (installMode is CurrentUser) and never see
+  ; an elevation prompt.
+  ; ---------------------------------------------------------------------------
+  ${If} ${isUpdated}
+  ${AndIf} $installMode == "all"
+  ${AndIfNot} ${UAC_IsAdmin}
+    DetailPrint "update: per-machine install without admin rights — elevating"
+    !insertmacro UAC_RunElevated
+    ${If} $0 == 0
+      ${If} $1 == 1
+        ; outer wrapper: the elevated child did the install (exit code $2)
+        DetailPrint "update: elevated installer finished (exit $2)"
+        Quit
+      ${ElseIf} $1 == 3
+        MessageBox mb_IconStop|mb_TopMost|mb_SetForeground "Unable to elevate this update, error $0"
+        SetErrorLevel 1
+        Quit
+      ${ElseIf} $1 == 2
+        ; already running elevated — continue below
+      ${Else}
+        ; $1 == 0: UAC not supported on this OS — cannot write Program Files
+        MessageBox mb_IconStop|mb_TopMost|mb_SetForeground "Unable to elevate this update, error $0"
+        SetErrorLevel 1
+        Quit
+      ${EndIf}
+    ${ElseIf} $0 == 1223
+      DetailPrint "update: elevation was cancelled by the user"
+      SetErrorLevel 1
+      Quit
+    ${Else}
+      MessageBox mb_IconStop|mb_TopMost|mb_SetForeground "Unable to elevate this update, error $0"
+      SetErrorLevel 1
+      Quit
+    ${EndIf}
+  ${EndIf}
+
+  !ifndef BUILD_UNINSTALLER
+    ; Default-initialize archive timing globals so standalone syntax checks
+    ; (without app-builder-lib's installSection.nsh) see them as set and
+    ; avoid NSIS warning 6001.
+    StrCpy $sdArchiveWriteStart ""
+    StrCpy $sdArchiveExtractStart ""
+    StrCpy $sdArchiveExtractEnd ""
+    StrCpy $sdArchiveExtractFallback "0"
+  !endif
+
+  ; ---------------------------------------------------------------------------
+  ; [SD-PERF-②] Install wall clock — the START tick.
+  ;
+  ; The six watched metrics include the silent install's duration, and until
+  ; now nothing in a real install could measure it. Two attempts failed, both
+  ; for reasons worth keeping on record:
+  ;
+  ;   - The GetTime stamps in the two marker lines are SECOND-resolution, and
+  ;     the tail's probes make the "end" stamp drift by tens of seconds
+  ;     (install-diagnostics.log mtime ran 50s ahead of its own stamps in the
+  ;     15th package). A second-resolution difference of a ~60s install is a
+  ;     coin flip.
+  ;   - Deriving it from the log file's birthtime→mtime does not work either.
+  ;     Measured: an install into a fresh directory took 65.7s but its log's
+  ;     birth→mtime read 0.5s, because an OVERWRITE install appends to the
+  ;     PREVIOUS install's file and inherits its birthtime. Printing a number
+  ;     that is wrong by 60s is worse than printing nothing.
+  ;
+  ; So the installer times itself, in milliseconds, with GetTickCount64.
+  ;
+  ; WHY THE TICK RIDES A $PLUGINSDIR FILE INSTEAD OF A VARIABLE. The obvious
+  ; carrier is a `Var`, and it does not compile: installer.nsi puts .onInit at
+  ; line 49 and includes this file at line 122 (inside the install Section), so
+  ; a variable declared here is declared AFTER the code that would read it —
+  ; makensis rejects the reference with `StrCpy $(user_var: output)`. Registers
+  ; do survive .onInit→section, but ~10 template macros in between rewrite
+  ; $R0-$R5, so a register would need its own proof of survival. A side file
+  ; under $PLUGINSDIR needs no such proof: the sentinel and both warmup PS1s
+  ; already rely on $PLUGINSDIR surviving from .onInit to the section, and a
+  ; read-back across BOTH InitPluginsDir calls was measured to return the exact
+  ; tick (start=151434906, end=151436109, delta=1203 against a Sleep 1200).
+  ;
+  ; THE FILE CARRIES NO TRAILING NEWLINE: FileRead is what reads it back, and a
+  ; newline would have to be stripped before IntOp.
+  ;
+  ; THE `.r0` REGISTER IS THE ONLY OUTPUT FORM THAT WORKS (measured: `q .r0`
+  ; and `i .r6` both return an empty string), so this block deliberately sits
+  ; at the TOP of customInit, before the first ReadRegStr into $0 — anywhere
+  ; later and it would silently clobber a register the code below still needs.
+  ;
+  ; InitPluginsDir IS REQUIRED HERE, and it is called at the top rather than
+  ; reusing the W34 block's call below: measured, $PLUGINSDIR is EMPTY until
+  ; InitPluginsDir runs (before=[] vs after=[C:\...\nsz7FB4.tmp]), so a FileOpen
+  ; issued before it writes to the bare path "\sd-install-tick.txt". The call is
+  ; idempotent — two calls return the same directory — so adding one here does
+  ; not disturb the W34 staging below or installSection.nsh:3's own call.
+  InitPluginsDir
+  System::Call 'kernel32::GetTickCount64() i .r0'
+  ClearErrors
+  FileOpen $9 "$PLUGINSDIR\sd-install-tick.txt" w
+  ${IfNot} ${Errors}
+    FileWrite $9 "$0"
+    FileClose $9
+  ${EndIf}
+
   ; ---------------------------------------------------------------------------
   ; SIZEOPT W6 / design D11 S1' — shorten the default install root
   ; (owner decision, 2026-11-04).
@@ -176,6 +303,18 @@
     StrCpy $8 "yes"
   ${EndIf}
   CreateDirectory "$INSTDIR\logs"
+  ; [W38-3] Bounded rotation for install-diagnostics.log. The stock flow
+  ; wiped $INSTDIR\logs on every update (the old-version uninstaller ran
+  ; first), which was an implicit reset. With the W38 same-root inplace
+  ; upgrade the logs dir SURVIVES upgrades (W38 pre-cleans only
+  ; $INSTDIR\resources — logs is a sibling), so the file would grow
+  ; unboundedly across versions. Rotate before opening: keep exactly one
+  ; previous generation (.1). Rename on a missing target is a no-op error
+  ; we swallow (ClearErrors right after), same fail-open discipline as the
+  ; log writes themselves.
+  IfFileExists "$INSTDIR\logs\install-diagnostics.log" 0 +3
+    Delete "$INSTDIR\logs\install-diagnostics.log.1"
+    Rename "$INSTDIR\logs\install-diagnostics.log" "$INSTDIR\logs\install-diagnostics.log.1"
   ClearErrors
   FileOpen $9 "$INSTDIR\logs\install-diagnostics.log" a
   ${IfNot} ${Errors}
@@ -280,7 +419,7 @@
   ;     on a fresh install that never got warmed. Delete both before launch.
   Delete "$TEMP\sd-sentinel\dir.txt"
   Delete "$TEMP\sd-sentinel\fired.txt"
-  nsExec::ExecToLog 'cmd /c start /b "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\install_prewarm_sentinel.ps1"'
+  nsExec::ExecToLog 'cmd /c start /b "" cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\install_prewarm_sentinel.ps1" < nul > nul 2>&1"'
   Pop $R0
 !macroend
 
@@ -372,6 +511,86 @@
   Page custom SdCheckInstallDirLength ""
 
   Function SdCheckInstallDirLength
+    ; [Issue #2546 ④] A ${isUpdated} run (the app's update card) keeps the
+    ; install directory of the previous install (initMultiUser + customInit
+    ; resolved it) and shows no interactive page: this custom page is skipped
+    ; like the stock pages are via skipPageIfUpdated. Abort in a page CREATOR
+    ; skips just this page; the two directory guards below still cancel with
+    ; Quit (a declined guard must never advance to InstFiles).
+    ${If} ${isUpdated}
+      DetailPrint "install-dir checks: update keeps the existing install dir — skipping the directory check page"
+      Abort
+    ${EndIf}
+
+    ; -------------------------------------------------------------------------
+    ; [SD-PERF-② wizard] The user-口径 START tick — 「点下一步」.
+    ;
+    ; WHY THIS FUNCTION IS THE START, AND NOT instFilesPre / customInstall.
+    ; ② is the install duration, and the owner's stopwatch runs from the click
+    ; on 下一步 to the finish page appearing (58.35 s on the 2026-12-14
+    ; install). The installer already timed a DIFFERENT span — customInit's
+    ; tick to the install section's tail — which folds in however long the
+    ; wizard sat on screen and stops before the finish page, so it reads
+    ; 76.7 s against the owner's 58.35 s for the same install. Two numbers for
+    ; one install is not a rounding difference, it is two different questions,
+    ; and CI could only ever answer the wrong one.
+    ;
+    ; The click that starts the work is the one that leaves the DIRECTORY page.
+    ; A probe installer (出包记录/probe-wizard-ticks.nsi, driven by
+    ; out-probe/drive-probe.ps1) measured the real page order and where each
+    ; callback lands:
+    ;
+    ;   click 1 (安装模式页 → 目录页)      no tick
+    ;   click 2 (目录页 → 安装)            guard-creator, then section-begin
+    ;                                      16 ms later
+    ;   完成页                              finish-pre, finish-show
+    ;
+    ; So this creator fires at the user's click and the section starts 16 ms
+    ; later — the tick is the click, not the work. That is the point: a tick
+    ; taken inside customInstall would start the clock after the click, and the
+    ; span would silently be shorter than the one a person measures.
+    ;
+    ; WHY THE PAGE ITSELF IS NOT A PROBLEM. `Page custom SdCheckInstallDirLength
+    ; ""` has no leave callback and its creator never calls nsDialogs::Show, so
+    ; the page never becomes visible — the same probe measured guard-leave
+    ; NEVER firing, and the wizard advanced straight to InstFiles. This page
+    ; therefore costs the user no extra click, and its creator is exactly
+    ; "the moment the directory page was left".
+    ;
+    ; SILENT INSTALLS DO NOT REACH THIS. The same probe ran the installer with
+    ; /S and recorded only oninit / section-begin / section-tail: every page
+    ; callback is skipped, this one included. A /S install has no 下一步 and no
+    ; 完成页, so it has no user-口径 duration to report — the finish-page end
+    ; tick simply never fires and no number is written. Absent is correct;
+    ; wrong is not. That is also why perf-2-install-duration-win.ps1 has to
+    ; DRIVE the wizard instead of running /S.
+    ;
+    ; CARRIER: the same $PLUGINSDIR side file the .onInit tick uses, for the
+    ; same reason (installer.nsh:78-88 — a Var declared here is declared after
+    ; the code that reads it; $R0-$R5 are rewritten by template macros between
+    ; pages). $PLUGINSDIR is already initialised by customInit's own
+    ; InitPluginsDir (":104") and by installer.nsi:84 long before this page, so
+    ; this block deliberately does NOT call InitPluginsDir again: the call is
+    ; idempotent, but re-issuing it here would make the sentinel's own
+    ; $PLUGINSDIR a dependency of this file's page ordering for no benefit.
+    ;
+    ; THE FILE CARRIES NO TRAILING NEWLINE — FileRead reads it back as a bare
+    ; integer, exactly like sd-install-tick.txt.
+    ;
+    ; REGISTERS: $9 is the file handle. It is free here for the reason
+    ; .onVerifyInstDir already documents (:589-591) — NSIS is single-threaded,
+    ; these callbacks never overlap, and every reader assigns before use. $0
+    ; holds the tick and is consumed by the FileWrite immediately below, before
+    ; the length guard's own `StrLen $0 $INSTDIR` overwrites it.
+    System::Call 'kernel32::GetTickCount64() i .r0'
+    ClearErrors
+    FileOpen $9 "$PLUGINSDIR\sd-install-wizard-tick.txt" w
+    ${IfNot} ${Errors}
+      FileWrite $9 "$0"
+      FileClose $9
+    ${EndIf}
+    ClearErrors
+
     ; Replicate instFilesPre's append: when $INSTDIR lacks the product name it
     ; will get "\<APP_FILENAME>" appended later, so count it now.
     StrLen $0 $INSTDIR
@@ -508,6 +727,129 @@
   FunctionEnd
 !macroend
 
+; -----------------------------------------------------------------------------
+; [SD-PERF-② wizard] The user-口径 END tick — 「完成页出现」.
+;
+; WHY THIS MACRO HAS TO EXIST AT ALL. The owner's stopwatch for ② stops when the
+; finish page appears. NSIS offers no way to observe that from outside the page,
+; and the only hook electron-builder leaves is assistedInstaller.nsh:47-49:
+;
+;   !ifmacrodef customFinishPage
+;     !insertmacro customFinishPage
+;   !else
+;     ... StartApp + MUI_FINISHPAGE_RUN ...
+;     !insertmacro MUI_PAGE_FINISH
+;   !endif
+;
+; Defining customFinishPage therefore REPLACES the finish page wholesale, and
+; the else branch above never compiles — including its StartApp function and its
+; MUI_FINISHPAGE_RUN wiring. Taking the hook and not re-creating that branch
+; would silently drop the 「运行」 checkbox this installer ships with
+; (electron-builder.yml: runAfterFinish: true). So the block below re-creates it
+; line for line, and a probe installer measured that the re-creation works:
+; the finish page's run checkbox still launched its target
+; (out-probe/drive-probe.ps1, "LAUNCHED" line).
+;
+; WHICH CALLBACK IS "THE PAGE APPEARED". Three are available and they are not
+; interchangeable — the probe measured all three:
+;
+;   finish-pre    215391953   runs BEFORE the dialog is built
+;   finish-show   215391953   runs immediately before nsDialogs::Show
+;   finish-leave  215393984   runs when the user clicks 完成
+;
+; finish-leave is 2 s after the page appeared and depends on how long the user
+; reads the page, so it is not a duration end at all. finish-pre and finish-show
+; measured identical to the millisecond on the probe, but finish-show is the one
+; adjacent to the actual show (Pages/Finish.nsh calls it between
+; muiPageLoadFullWindow and nsDialogs::Show), so it is the one used here; the
+; note below records that the choice is deliberate rather than accidental.
+;
+; WHAT IS WRITTEN. The wizard duration, computed as finish-show minus the
+; directory-page tick, into the install diagnostics log under $INSTDIR. That
+; file is the one the report reads for ② (real-install-report.mjs
+; windowsInstallDuration), so no new artifact is introduced for the reader to
+; discover.
+;
+; WHY THE LOG IS OPENED HERE AND NOT REUSED. customInstall's single $9 handle is
+; closed at that macro's tail (:821) — long before any page runs — so this is a
+; separate open/close pair on the same file, not a second live handle. It is
+; APPEND mode for the same reason every other write to this file is: the log
+; accumulates across installs and nothing ever truncates it.
+;
+; WHY A MISSING START TICK WRITES NOTHING. If the directory-page tick file is
+; absent (a /S install never reaches that page, or the write failed), FileRead
+; leaves the outVar empty and IntOp on an empty operand would print garbage.
+; The same discipline customInstall already follows (:640-643): an absent number
+; is correct, a wrong one is not.
+;
+; $INSTDIR IS FINAL HERE. instFilesPre has already appended \<APP_FILENAME> by
+; the time the install section ran, so the log lands in the real install
+; directory — unlike customInit's "start" marker, which lands in the default
+; one (:218-222 calls that out as a known edge).
+;
+; REGISTERS: $R1/$R2/$R3 carry the tick, the handle and the difference. The
+; Finish page's own callbacks do not run between the read and the write, but
+; ${GetTime} clobbers $1-$7 (this file's stated convention), so the values that
+; must survive it are $R* — the same rule customInstall's tick follows.
+;
+; MUI_PAGE_CUSTOMFUNCTION_* is consumed by MUI_PAGE_FUNCTION_CUSTOM, which
+; `!undef`s each one after calling it (Pages.nsh). The three defines below
+; therefore have to sit immediately before MUI_PAGE_FINISH, inside this macro,
+; and nowhere else.
+!macro customFinishPage
+  ; --- re-create assistedInstaller.nsh:50-62, which this hook replaces ----------
+  !ifndef HIDE_RUN_AFTER_FINISH
+    Function SdStartApp
+      ${if} ${isUpdated}
+        StrCpy $1 "--updated"
+      ${else}
+        StrCpy $1 ""
+      ${endif}
+      ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    FunctionEnd
+
+    !define MUI_FINISHPAGE_RUN
+    !define MUI_FINISHPAGE_RUN_FUNCTION "SdStartApp"
+  !endif
+
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW SdFinishPageShown
+  ; [Issue #2546 ④] customFinishPage replaces the default finish page branch,
+  ; where the app-builder patch puts `skipPageIfUpdated`; an update must skip
+  ; this page too, or the wizard ends on a 完成 button that waits for a click
+  ; (the installSection.nsh updated arm has already launched the app).
+  ; skipPageIfUpdated defines MUI_PAGE_CUSTOMFUNCTION_PRE; MUI_PAGE_FINISH
+  ; consumes it via MUI_PAGE_FUNCTION_CUSTOM, so it sits right before the page.
+  !insertmacro skipPageIfUpdated
+  !insertmacro MUI_PAGE_FINISH
+
+  Function SdFinishPageShown
+    StrCpy $R1 ""
+    ClearErrors
+    FileOpen $R2 "$PLUGINSDIR\sd-install-wizard-tick.txt" r
+    ${IfNot} ${Errors}
+      FileRead $R2 $R1
+      FileClose $R2
+    ${EndIf}
+    ClearErrors
+    ${If} $R1 != ""
+      System::Call 'kernel32::GetTickCount64() i .r0'
+      IntOp $R3 $0 - $R1
+      ; Re-stamped, not reusing a neighbour's GetTime — the W34R lesson
+      ; (:654-658): a line that borrows another line's stamp is dated to that
+      ; line's moment, and the 50 s gap that produced was misread as proof of
+      ; something it was not.
+      ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
+      ClearErrors
+      FileOpen $9 "$INSTDIR\logs\install-diagnostics.log" a
+      ${IfNot} ${Errors}
+        FileWrite $9 "[$3-$2-$1 $5:$6:$7] wizard duration: $R3 ms (next-click to finish page)$\r$\n"
+        FileClose $9
+      ${EndIf}
+      ClearErrors
+    ${EndIf}
+  FunctionEnd
+!macroend
+
 ; [W34-③] Directory confirmation for the sentinel — a NATIVE NSIS callback,
 ; not a macro: electron-builder 26.15.3 has NO !macro onVerifyInstDir
 ; expansion point (templates/nsis/ greps clean; only .onInit / .onVerifyInstDir
@@ -548,16 +890,67 @@ FunctionEnd
 !macro customInstall
 
   ; End marker — a log with "start" but no "end" means the install
-  ; died between .onInit and the section tail (old-version removal,
-  ; extraction, or staging move). The closing banner DetailPrint is
+  ; died between .onInit and the section tail (W38 pre-clean, extraction,
+  ; or staging move). The closing banner DetailPrint is
   ; gone (release form) — only the log write remains.
   ; Same $INSTDIR\logs as the start marker (see customInit).
+  ; [W38] With the inplace upgrade this log now SURVIVES updates (the
+  ; same-root path no longer runs the old uninstaller, and pre-clean
+  ; targets $INSTDIR\resources only) — the start marker's bounded
+  ; rotation (customInit) keeps it from growing unboundedly.
   CreateDirectory "$INSTDIR\logs"
   ClearErrors
   FileOpen $9 "$INSTDIR\logs\install-diagnostics.log" a
   ${IfNot} ${Errors}
     ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
     FileWrite $9 "[$3-$2-$1 $5:$6:$7] install section end: extraction+tail done$\r$\n"
+    FileWrite $9 "[$3-$2-$1 $5:$6:$7] install archive: write-start=$sdArchiveWriteStart extract-start=$sdArchiveExtractStart extract-end=$sdArchiveExtractEnd fallback=$sdArchiveExtractFallback$\r$\n"
+
+    ; -----------------------------------------------------------------------
+    ; [SD-PERF-②] Install wall clock — the END tick and the duration.
+    ;
+    ; The duration is written HERE, next to the "end" marker, and not back in
+    ; customInit. That placement is the point: customInit runs before the
+    ; directory page, so its own "start" line lands in the DEFAULT $INSTDIR
+    ; while this one lands in the FINAL one (the file's own comment calls that
+    ; out as a known edge). Deriving a duration from two GetTime stamps in two
+    ; different files is not possible; deriving it from one tick file under
+    ; $PLUGINSDIR is, and $PLUGINSDIR does not move with $INSTDIR.
+    ;
+    ; WHAT THIS MEASURES: .onInit to the top of the install section's tail —
+    ; old-version removal, extraction, and the registry/shortcut work. It does
+    ; NOT include the warm-up probes below, which are detached by design, nor
+    ; the finish page, nor the app the finish page may launch. The CI gate's
+    ; own number (perf-2-install-duration-win.ps1) stops at the installer
+    ; PROCESS EXITING, which is later than this; the two are different
+    ; quantities and the report says so rather than implying they agree.
+    ;
+    ; Registers: $R1/$R2/$R3 are free in this macro (its code lines use only
+    ; $R0, for the nsExec exit codes). $9 stays the single log handle this
+    ; macro opens and closes exactly once.
+    ;
+    ; Guarded on the tick being non-empty. If customInit's write failed, the
+    ; file is absent, FileRead leaves $R1 empty, and NO duration line is
+    ; printed — an absent number is correct, a wrong one is not. Measured
+    ; absent-file shape: FileRead leaves the outVar empty rather than failing.
+    StrCpy $R1 ""
+    ClearErrors
+    FileOpen $R2 "$PLUGINSDIR\sd-install-tick.txt" r
+    ${IfNot} ${Errors}
+      FileRead $R2 $R1
+      FileClose $R2
+    ${EndIf}
+    ${If} $R1 != ""
+      System::Call 'kernel32::GetTickCount64() i .r0'
+      IntOp $R3 $0 - $R1
+      ; Re-stamped, not reusing the "end" marker's GetTime: the 15th package's
+      ; log printed three probe lines all stamped 9:10:53 while the file's
+      ; mtime said 9:11:43, and that 50s gap was misread as proof of a
+      ; non-blocking tail (W34R). A line that borrows another line's stamp is
+      ; the same class of lie, so this one stamps itself.
+      ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
+      FileWrite $9 "[$3-$2-$1 $5:$6:$7] install duration: $R3 ms (onInit to section tail)$\r$\n"
+    ${EndIf}
 
     ; -----------------------------------------------------------------------
     ; [W30] Install-time AV warm-up for the two frozen exes.
@@ -595,7 +988,6 @@ FunctionEnd
     ; interleaving). ${GetTime} clobbers $1-$7; nsExec's exit code
     ; goes to $R0. Both are this file's established scratch registers.
     ${If} ${FileExists} "$INSTDIR\resources\envs-template\frozen\sd-services\sd-services\sd-services.exe"
-    ${AndIf} ${FileExists} "$INSTDIR\resources\backend\jw\frozen\sd-jw\sd-jw\sd-jw.exe"
     ; --- [W34-②] probes run DETACHED; the installer never babysits them ----
     ; The 14th package's real-user install showed the tail as a 12s
     ; "frozen" window: two serial nsExec waits with zero UI feedback
@@ -629,13 +1021,18 @@ FunctionEnd
     ; Pop block itself, mis-read as "zero-babysit proof" at first).
       ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
       FileWrite $9 "[$3-$2-$1 $5:$6:$7] warmup sd-services: bg-start$\r$\n"
+      ; Gateway imports resolve config/external-urls.json from the backend root.
+      SetOutPath "$INSTDIR\resources\backend"
       nsExec::ExecToLog 'cmd /c start /b "" cmd /c ""$INSTDIR\resources\envs-template\frozen\sd-services\sd-services\sd-services.exe" < nul > nul 2>&1"'
       Pop $R0
-      ; --- probe 2: sd-jw.exe (jiuwenswarm dispatcher, the 90.8MB one) ---
-      ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
-      FileWrite $9 "[$3-$2-$1 $5:$6:$7] warmup sd-jw: bg-start$\r$\n"
-      nsExec::ExecToLog 'cmd /c start /b "" cmd /c ""$INSTDIR\resources\backend\jw\frozen\sd-jw\sd-jw\sd-jw.exe" < nul > nul 2>&1"'
-      Pop $R0
+      SetOutPath "$INSTDIR"
+      ; --- probe 2: only the JiuwenSwarm installer ships sd-jw.exe ---
+      ${If} ${FileExists} "$INSTDIR\resources\backend\jw\frozen\sd-jw\sd-jw\sd-jw.exe"
+        ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
+        FileWrite $9 "[$3-$2-$1 $5:$6:$7] warmup sd-jw: bg-start$\r$\n"
+        nsExec::ExecToLog 'cmd /c start /b "" cmd /c ""$INSTDIR\resources\backend\jw\frozen\sd-jw\sd-jw\sd-jw.exe" < nul > nul 2>&1"'
+        Pop $R0
+      ${EndIf}
       ; --- probe 3: main exe in Node mode (scan warm) unless the sentinel
       ; already fired it during extraction (check the fired marker). ---
       IfFileExists "$TEMP\sd-sentinel\fired.txt" 0 w34_main_exe_probe
@@ -688,13 +1085,40 @@ FunctionEnd
       ; KEPT anyway: harmless (1.8s background, fail-open, never touches the
       ; pipe), shape-locked by contract tests; remove in a cleanup pass if
       ; desired — see design/W35 §八 for the full record.
-      SetOutPath "$PLUGINSDIR"
-      File "${BUILD_RESOURCES_DIR}\extra\install_file_warmup.ps1"
-      SetOutPath "$INSTDIR"
-      ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
-      FileWrite $9 "[$3-$2-$1 $5:$6:$7] warmup api-files: bg-start$\r$\n"
-      nsExec::ExecToLog 'cmd /c start /b "" cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\install_file_warmup.ps1" "$INSTDIR\resources\backend" < nul > nul 2>&1"'
-      Pop $R0
+      ; [2026-12-21] The api-tree half of that thesis holds (the cache is
+      ; write-through warm), but the DEFENDER half does not: scanning is
+      ; per-file on first EXECUTE/read-by-a-process, and a write-through
+      ; cache hit does not mark a file scanned. The 0.4.3 field box shows
+      ; the gap: every probe fired, yet the first launch waited 75s for the
+      ; bundled Hyperbot (770MB tree: worker\lib 636MB + bin\node.exe 94MB
+      ; + server 44MB) whose files no probe had ever touched; the second
+      ; launch took 21.7s. The PS1 now walks backend\hyperbot too, and the
+      ; launch gate runs when EITHER rail ships: the JiuwenSwarm install
+      ; (sd-jw.exe present) or the Hyperbot install (backend\hyperbot\bin
+      ; present). The read pass pays Defender's per-file scan during the
+      ; install window instead of inside the first launch's 75s dark segment.
+      ${If} ${FileExists} "$INSTDIR\resources\backend\jw\frozen\sd-jw\sd-jw\sd-jw.exe"
+      ${OrIf} ${FileExists} "$INSTDIR\resources\backend\hyperbot\bin\node.exe"
+        ; [2026-12-21b] PS1 source = the INSTALLED tree, not $PLUGINSDIR.
+        ; extraResources ships build/extra → $INSTDIR\resources\, so the PS1
+        ; is a payload file that outlives the installer process. The old
+        ; $PLUGINSDIR staging dance (SetOutPath → File → restore) was fatal
+        ; for this probe: NSIS deletes $PLUGINSDIR when the installer exits,
+        ; and the warmup's powershell cold-starts for ~2s after section end —
+        ; on a /S silent install the installer exits 1-2s after the bg-start
+        ; line, the PS1 vanished before -File could open it, and the warmup
+        ; died at spawn (measured 2026-12-21: E1/E3 polls never saw a live
+        ; process; no warmup-done.txt; A-side field box paid the full 75s
+        ; hyperbot dark segment). Running from $INSTDIR\resources keeps the
+        ; fail-open shape (a missing PS1 exits quietly) and drops the staging
+        ; three-line dance entirely — the W35R1 lesson pointed the launch
+        ; path and the staged file at each other; here they are the SAME
+        ; file the payload already placed.
+        ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
+        FileWrite $9 "[$3-$2-$1 $5:$6:$7] warmup api-files: bg-start$\r$\n"
+        nsExec::ExecToLog 'cmd /c start /b "" cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$INSTDIR\resources\install_file_warmup.ps1" "$INSTDIR\resources\backend" < nul > nul 2>&1"'
+        Pop $R0
+      ${EndIf}
 
       ; --- [W39-L3/L4] probe 5: install-time frozen-verify (the stamp write) ---
       ; The first launch's frozen-verify full pass is a pure RE-hash of what
@@ -742,6 +1166,35 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; customUnInstall's bare-root cleanup (the start marker's orphan). A bare root
+; must be longer than a drive root: "D:" (2) and "D:\" (3) are both refused,
+; so the shortest accepted bare root is "D:\x" (4). An appended install dir
+; directly at a drive root (D:\ScienceDiscovery) leaves its orphan in D:\logs,
+; which is not this installer's to judge - refused.
+!define SD_BARE_ROOT_MIN_LEN 3
+; Declared for the uninstaller build only. electron-builder compiles the
+; script TWICE, and both runs carry -WX (every warning is an error):
+;   uninstaller pass  BUILD_UNINSTALLER is defined; installer.nsi includes
+;                     uninstaller.nsh, which expands customUnInstall
+;   installer pass    BUILD_UNINSTALLER is not defined; uninstaller.nsh is
+;                     NOT included, so customUnInstall is never expanded and
+;                     nothing references these variables - warning 6001
+;                     (never referenced) aborts the build.
+; The same shape electron-builder's own common.nsh uses for startAppArgs,
+; with the guard the other way round (that one is installer-only).
+!ifdef BUILD_UNINSTALLER
+  Var /GLOBAL sdBareRoot
+  Var /GLOBAL sdMarkerLen
+  Var /GLOBAL sdInstLen
+  Var /GLOBAL sdMarkerOff
+  Var /GLOBAL sdMarkerTail
+  Var /GLOBAL sdMarkerHdl
+  Var /GLOBAL sdMarkerLine
+  Var /GLOBAL sdMarkerHit
+  Var /GLOBAL sdMarkerNeedle
+  Var /GLOBAL sdMarkerPos
+!endif
+
 !macro customUnInstall
   ; Shortcuts always go — electron-builder's own cleanup once missed them
   ; (ghost installs from other locations had re-created them).
@@ -764,6 +1217,94 @@ FunctionEnd
     ${EndIf}
     !insertmacro DeleteFastThenHelper "$INSTDIR"
   ${EndIf}
+
+  ; The start marker's orphan. customInit writes "install start" into
+  ; $INSTDIR\logs BEFORE instFilesPre appends \${APP_FILENAME}, so under the
+  ; assisted installer that one file lands in the BARE root, one level above
+  ; the real install dir - and every later write (and this uninstall) addresses
+  ; only the appended dir. Nothing else ever removed it: a user who installed
+  ; to the default root and uninstalled kept <root>\logs\install-diagnostics.log
+  ; forever, and the CI residue check (D7, which judges the bare root) failed
+  ; on it.
+  ;
+  ; The bare root is derived by a STRICT suffix test, not ${StrContains}: the
+  ; append adds "\<APP_FILENAME>" at the END, so only an $INSTDIR that ends
+  ; with exactly that is an appended one. A user folder that merely CONTAINS
+  ; the name (D:\ScienceDiscovery\SD) was never appended, and truncating it
+  ; would address someone else's directory.
+  ; Refused outright: no suffix match, or a bare root that is empty or a drive
+  ; root (D:\ScienceDiscovery is an appended dir at the drive root - the
+  ; orphan would sit in D:\logs, which is not ours to judge).
+  ;
+  ; The path shape alone is still not proof. A SILENT install pointed at a dir
+  ; that already ends with the product name (D:\Apps\ScienceDiscovery) has the
+  ; same shape as an appended one, yet nothing was appended and no orphan was
+  ; written - its parent's logs\ is not this installer's. So the file itself
+  ; must vouch: only a log whose first line carries customInit's own
+  ; "install start" marker is deleted. Anything else under that name is left
+  ; exactly as it was.
+  ; Only the diagnostic log files are addressed, by literal path. The rotated
+  ; .1 is removed only together with a confirmed main log, never on its own
+  ; name. The logs dir goes only when EMPTY (RMDir never recurses), and the
+  ; bare root itself is never touched - it is the user's chosen folder, not
+  ; ours.
+  StrCpy $sdBareRoot ""
+  StrLen $sdMarkerLen "\${APP_FILENAME}"
+  StrLen $sdInstLen "$INSTDIR"
+  IntOp $sdMarkerOff $sdInstLen - $sdMarkerLen
+  ${If} $sdMarkerOff > ${SD_BARE_ROOT_MIN_LEN}
+    StrCpy $sdMarkerTail "$INSTDIR" $sdMarkerLen $sdMarkerOff
+    ${If} $sdMarkerTail == "\${APP_FILENAME}"
+      StrCpy $sdBareRoot "$INSTDIR" $sdMarkerOff
+    ${EndIf}
+  ${EndIf}
+  StrCpy $sdMarkerLine ""
+  ClearErrors
+  ${If} $sdBareRoot != ""
+    FileOpen $sdMarkerHdl "$sdBareRoot\logs\install-diagnostics.log" r
+    ${IfNot} ${Errors}
+      FileRead $sdMarkerHdl $sdMarkerLine
+      FileClose $sdMarkerHdl
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+  ${If} $sdMarkerLine != ""
+    ; Substring search with plain instructions: ${StrContains} expands to a
+    ; Call of a NON-un. function, which NSIS refuses inside the uninstall
+    ; section ("Call must be used with function names starting with un.").
+    ; The needle is compared at every offset of the line; the hour is not
+    ; zero-padded, so the marker does not sit at a fixed column.
+    StrCpy $sdMarkerNeedle "] install start: old-install-present="
+    StrLen $sdMarkerLen $sdMarkerNeedle
+    StrLen $sdInstLen $sdMarkerLine
+    IntOp $sdMarkerOff $sdInstLen - $sdMarkerLen
+    StrCpy $sdMarkerHit ""
+    ${If} $sdMarkerOff >= 0
+      ${For} $sdMarkerPos 0 $sdMarkerOff
+        StrCpy $sdMarkerTail "$sdMarkerLine" $sdMarkerLen $sdMarkerPos
+        ${If} $sdMarkerTail == $sdMarkerNeedle
+          StrCpy $sdMarkerHit "yes"
+          ${ExitFor}
+        ${EndIf}
+      ${Next}
+    ${EndIf}
+    ClearErrors
+    ${If} $sdMarkerHit != ""
+      Delete "$sdBareRoot\logs\install-diagnostics.log.1"
+      Delete "$sdBareRoot\logs\install-diagnostics.log"
+      RMDir "$sdBareRoot\logs"
+      ClearErrors
+    ${EndIf}
+  ${EndIf}
+  StrCpy $sdBareRoot ""
+  StrCpy $sdMarkerLen ""
+  StrCpy $sdInstLen ""
+  StrCpy $sdMarkerOff ""
+  StrCpy $sdMarkerTail ""
+  StrCpy $sdMarkerLine ""
+  StrCpy $sdMarkerHit ""
+  StrCpy $sdMarkerNeedle ""
+  StrCpy $sdMarkerPos ""
 
   ; Resolve the user's data dir — the shell mirrors the wizard's
   ; choice into data-dir.txt (plain text; NSIS has no JSON). Fallback is the

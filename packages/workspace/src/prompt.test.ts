@@ -15,16 +15,20 @@
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
+import { isDeferredToolName } from "@sciencediscovery/tools";
 
 
 import {
   ARTIFACT_DESCRIPTION_GUIDANCE,
   BASE_WORKSPACE_SYSTEM_PROMPT,
+  CITATION_CHAIN_TOOL_NAMES,
   MAIN_AGENT_FILE_REFERENCE_GUIDANCE,
   WORKSPACE_SYSTEM_PROMPT,
+  WORKSPACE_SYSTEM_PROMPT_VERSION,
   buildSkillSystemSection,
   buildWorkspacePromptParts,
   buildWorkspaceSystemPrompt,
+  workspaceRulesForTool,
   type RuntimeSkill,
 } from "./prompt.js";
 
@@ -46,6 +50,9 @@ test("system prompt steers Python/R through run_shell, not retired run_python/ru
   const prompt = buildWorkspaceSystemPrompt([], true);
   assert.match(prompt, /There is no run_python or run_r tool/);
   assert.match(prompt, /exactly one of command or scriptPath/);
+  assert.match(prompt, /scriptPath only accepts Bash scripts/);
+  assert.match(prompt, /command="python analysis\.py"/);
+  assert.doesNotMatch(prompt, /scriptPath="analysis\.py"/);
   assert.match(prompt, /Prefer run_shell/);
 });
 
@@ -54,7 +61,10 @@ test("system prompt shows produced images by path and links produced files", () 
   assert.match(prompt, /!\[description\]\(figures\/result\.png\)/);
   assert.match(prompt, /\[results\.csv\]\(results\/results\.csv\)/);
   assert.match(prompt, /fill description with one sentence/);
+  assert.match(prompt, /save it as an image file such as PNG/);
+  assert.match(prompt, /Declare the useful ones as artifacts/);
   assert.ok(prompt.includes(MAIN_AGENT_FILE_REFERENCE_GUIDANCE));
+assert.equal(WORKSPACE_SYSTEM_PROMPT_VERSION, "m8.9.11");
 });
 
 test("the file-reference guidance reaches the main agent, not a subagent", () => {
@@ -82,7 +92,34 @@ test("managed environment prompt directs mutations through governed tools", () =
   assert.match(prompt, /shared base is read-only/i);
   assert.match(prompt, /pip supports package specs or explicitly staged local wheel files/i);
   assert.match(prompt, /managed prefixes are read-only in the sandbox; use environment_create\/install\/uninstall\/delete/i);
+  assert.match(prompt, /omit unnecessary exact == pins/i);
+  assert.match(prompt, /upgrade or align packages with environment_install/i);
   assert.doesNotMatch(prompt, /only the user can create, install, delete/);
+  // Both the run_shell rule in WORKSPACE_RULES and the environment paragraph
+  // must agree with run_shell's parameter description and prepareShell's
+  // precedence: never tell the model unconditionally to select an ID, and
+  // state that an active local Session selection or global default takes
+  // precedence over an explicit environment_id.
+  assert.match(prompt, /Omit environment_id unless a command needs a specific environment from environment_list/u);
+  assert.match(prompt, /To run in a specific managed or external environment, pass run_shell an environment ID copied from environment_list/u);
+  assert.match(prompt, /run_shell without environment_id uses an active external Session selection or global-default external environment on the local Runner, and otherwise uses the system Shell sandbox \(a Managed Session selection on the local Runner resolves to no environment id, i\.e\., the system Shell sandbox\)/u);
+  assert.match(prompt, /on the local Runner, an active external Session selection, global-default external environment, or Managed Session selection suppresses an explicit environment_id/u);
+  assert.doesNotMatch(prompt, /Select an [Ee]nvironment ID/u);
+});
+
+test("composed prompts omit unconditional environment-ID selection across visibility modes", () => {
+  const prompts = [
+    buildWorkspaceSystemPrompt([], true),
+    buildWorkspaceSystemPrompt([], false),
+    buildWorkspaceSystemPrompt([], true, { visibleToolNames: new Set(["run_shell"]) }),
+    buildWorkspaceSystemPrompt([], true, { disclosedToolNames: new Set(["run_shell"]) }),
+    WORKSPACE_SYSTEM_PROMPT,
+    BASE_WORKSPACE_SYSTEM_PROMPT,
+  ];
+  for (const prompt of prompts) {
+    assert.doesNotMatch(prompt, /Select an [Ee]nvironment ID/u);
+    assert.match(prompt, /Omit environment_id unless a command needs a specific environment from environment_list/u);
+  }
 });
 
 test("system prompt lists selected skill metadata without injecting instructions", () => {
@@ -239,6 +276,9 @@ test("system prompt injects lead subagent orchestration when enabled", () => {
 
   assert.match(prompt, /<subagent_system>/);
   assert.match(prompt, /SUBAGENT MODE ACTIVE - DECOMPOSE, DELEGATE, SYNTHESIZE/);
+  assert.match(prompt, /Keep related record lookups together in one task/u);
+  assert.match(prompt, /explicitly asks an available specialist.*call task with that specialistId.*short answer/u);
+  assert.match(prompt, /UNLESS THE USER REQUESTED A SPECIALIST, DO NOT USE SUBAGENTS/u);
   assert.match(prompt, /Maximum 10 task calls in a single model response/);
   assert.match(prompt, /Maximum 50 task calls for the current user request\/run/);
   assert.match(prompt, /Before launching subagents, count the sub-tasks in your private reasoning/);
@@ -259,7 +299,7 @@ test("system prompt supports custom lead subagent orchestration limits", () => {
   assert.match(prompt, /Do not ask it to repeat the complete Markdown or source package in its final reply/);
 });
 
-test("system prompt lists enabled built-in specialists by name and description", () => {
+test("system prompt leaves the specialist routing catalog in the task schema", () => {
   const prompt = buildWorkspaceSystemPrompt([], false, {
     builtinSpecialists: [
       { description: "Searches academic sources across arXiv, PubMed, and CrossRef.", name: "literature-searcher" },
@@ -267,11 +307,7 @@ test("system prompt lists enabled built-in specialists by name and description",
     ],
   });
 
-  assert.match(prompt, /Built-in research specialists available for delegation via the task tool/);
-  assert.match(prompt, /- literature-searcher: Searches academic sources across arXiv, PubMed, and CrossRef\./);
-  assert.match(prompt, /- evidence-extractor: Extracts structured evidence from source texts\./);
-  // The built-in roster is a name/description listing only; instructions are not inlined here.
-  assert.doesNotMatch(prompt, /You are literature-searcher/);
+  assert.doesNotMatch(prompt, /Built-in research specialists|literature-searcher|evidence-extractor/);
 });
 
 test("system prompt omits the built-in specialists section when none are enabled", () => {
@@ -309,6 +345,9 @@ test("memory graph prompt lays out the citation-chain flow in order", () => {
   assert.match(prompt, /artifact\+number for artifacts \(e\.g\. \[artifact1\]\)/i);
   assert.match(prompt, /sourcefile\+number for uploaded data files \(e\.g\. \[sourcefile1\]\)/i);
   assert.match(prompt, /no other formats/i);
+  // Same-source numbers: one declare_claims_batch call declares up to 50 claims.
+  assert.match(prompt, /declare_claims_batch/i);
+  assert.match(prompt, /1-50 claims/i);
   // Provenance chips remain distinct from standard scholarly citations.
   assert.match(prompt, /Academic citations are separate from provenance chips/i);
   assert.match(prompt, /standard marker such as \[1\]/i);
@@ -318,10 +357,31 @@ test("memory graph prompt lays out the citation-chain flow in order", () => {
   assert.match(prompt, /never say .*I will declare these files as artifacts/i);
 });
 
+test("the citation instructions and the tools they keep on the first turn are one list", () => {
+  const part = buildWorkspacePromptParts([], false, { memoryGraphEnabled: true }).find(item => item.id === "citation.governance");
+  assert.ok(part);
+  for (const name of CITATION_CHAIN_TOOL_NAMES) {
+    assert.match(part.content, new RegExp(`\\b${name}\\b`), `the citation instructions name ${name}`);
+  }
+  const deferredNamed = new Set(
+    (part.content.match(/\b[a-z][a-z0-9_]*\b/g) ?? []).filter((token) => isDeferredToolName(token)),
+  );
+  for (const name of deferredNamed) {
+    assert.equal(CITATION_CHAIN_TOOL_NAMES.includes(name), true, `deferred tool ${name} named in citation instructions must be eager`);
+  }
+  // The instructions also name tools that are never deferred; those need no list.
+  for (const name of ["list_artifacts", "declare_artifact"]) {
+    assert.ok(part.content.includes(name), name);
+    assert.equal(CITATION_CHAIN_TOOL_NAMES.includes(name), false, `${name} is not deferred by the shared policy`);
+  }
+});
+
 test("memory graph prompt is absent when the feature is disabled", () => {
   const prompt = buildWorkspaceSystemPrompt([], false, { memoryGraphEnabled: false });
   assert.doesNotMatch(prompt, /Citation chain/i);
   assert.doesNotMatch(prompt, /declare_claim|declare_evidence/i);
+  const scoped = buildWorkspaceSystemPrompt([], false, { memoryGraphEnabled: false, visibleToolNames: new Set(["tool_search"]) });
+  assert.doesNotMatch(scoped, /declare_claim|declare_evidence/i);
 });
 
 test("system prompt preserves MCP importance and separate direct execution consent", () => {
@@ -331,7 +391,8 @@ test("system prompt preserves MCP importance and separate direct execution conse
   assert.match(prompt, /even while the sandbox is ready/);
   assert.match(prompt, /Chat text alone is not consent/);
   assert.match(prompt, /Only a NEW run_direct_shell call with the returned scope can submit that operation/);
-  assert.match(prompt, /Direct consent never inherits sandbox Always Allow/);
+  assert.match(prompt, /Always Allow authorizes a direct host command like any other action/);
+  assert.match(prompt, /covers later runs and child Agents of the same Session until revoked/);
 });
 
 test("network consent guidance prevents alternating single-host retries without accumulating grants", () => {
@@ -341,4 +402,105 @@ test("network consent guidance prevents alternating single-host retries without 
   assert.match(prompt, /observed denial names only hosts attempted in that execution/);
   assert.match(prompt, /reconcile prior side effects, (?:discard any old authorization, )?request the complete known host set/);
   assert.match(prompt, /(?:new token only|use only the new token) for a safe NEW execution/);
+});
+
+test("capability rules follow visible tools while identity, scope and workflow remain protected", () => {
+  const governance = { memoryGraphEnabled: true, subagentOrchestration: true, workflowInstructions: "Retain the user's workflow.",
+    visibleToolNames: new Set(["run_shell", "tool_search"]) };
+  const before = buildWorkspaceSystemPrompt([], true, governance);
+  assert.match(before, /State what you actually ran/);
+  assert.match(before, /Tool discovery never grants permission/);
+  assert.match(before, /Ordinary Markdown links do not replace platform citation references/);
+  assert.match(before, /If no supported graph source is available, report the limitation without inventing evidence/);
+  assert.match(before, /Retain the user's workflow/);
+  assert.doesNotMatch(before, /Citation chain —|SUBAGENT MODE ACTIVE|Managed scientific environments|Before required sandbox HTTP access/);
+  const after = buildWorkspaceSystemPrompt([], true, { ...governance,
+    visibleToolNames: new Set(["run_shell", "request_sandbox_network", "declare_claim", "task", "environment_list"]) });
+  assert.match(after, /Citation chain —/);
+  assert.match(after, /verify the WebPage and its content in the graph/);
+  assert.match(after, /SUBAGENT MODE ACTIVE/);
+  assert.match(after, /Managed scientific environments/);
+  assert.match(after, /Before required sandbox HTTP access/);
+  assert.match(after, /consumed, foreign, or rejected authorization is never reusable/);
+});
+
+test("report language policy is protected and prefers explicit requests over the interface locale", () => {
+  const defaultPrompt = buildWorkspaceSystemPrompt([], false);
+  assert.match(defaultPrompt, /Output language policy: If the user or the task brief explicitly requests a language/);
+  assert.match(defaultPrompt, /Otherwise write in English, the default because no interface language was supplied/);
+  assert.match(defaultPrompt, /In every report artifact, state the output language and its basis/);
+
+  const zh = buildWorkspaceSystemPrompt([], false, { outputLanguage: "zh-CN" });
+  assert.match(zh, /Otherwise write in Simplified Chinese \(zh-CN\), the interface language for this run/);
+  assert.match(zh, /When delegating a report to a subagent, pass any explicit language request or the resolved output language in the task brief or constraints/);
+  const en = buildWorkspaceSystemPrompt([], false, { outputLanguage: "en" });
+  assert.match(en, /Otherwise write in English \(en\), the interface language for this run/);
+
+  const parts = buildWorkspacePromptParts([], false, { outputLanguage: "zh-CN" });
+  const policy = parts.find((part) => part.id === "language.governance");
+  assert.equal(policy?.protected, true);
+  assert.match(policy?.content ?? "", /Output language policy/);
+
+  // A subagent receives the same rule with the locale its parent run carried.
+  const subagent = buildWorkspaceSystemPrompt([], false, {
+    outputLanguage: "zh-CN",
+    subagent: { instructions: "Write the delegated report.", name: "report-writer" },
+  });
+  assert.match(subagent, /Output language policy/);
+  assert.match(subagent, /Simplified Chinese \(zh-CN\)/);
+});
+
+test("runner, transfer and timer rules follow their own tools while execution safeguards remain", () => {
+  const promptFor = (...names: string[]) => buildWorkspaceSystemPrompt([], true, { visibleToolNames: new Set(names) });
+  const transfer = promptFor("workspace_transfer");
+  assert.match(transfer, /Transfer selected files explicitly/);
+  assert.doesNotMatch(transfer, /Foreground wait_ms|Use timer_create|RUNNER_UNAVAILABLE/);
+  const runner = promptFor("wait_for_runner");
+  assert.match(runner, /RUNNER_UNAVAILABLE/);
+  assert.match(runner, /framework automatically pauses the tool/);
+  assert.match(runner, /After cancellation do not resubmit/);
+  assert.match(runner, /Direct execution requires separate explicit consent/);
+  assert.doesNotMatch(runner, /Sandbox and direct tools are peers|Only a NEW run_direct_shell/);
+  const shell = promptFor("run_shell");
+  assert.match(shell, /wait_ms only limits how long you wait; it never kills the command/);
+  assert.match(shell, /never replay a command merely because a notification arrived/);
+  assert.match(shell, /outcome is unknown/);
+  assert.doesNotMatch(shell, /Use timer_create/);
+  assert.match(promptFor("timer_list"), /Use timer_create\/list\/cancel for reminders/);
+  assert.match(promptFor("execution_logs"), /Discover execution_status\/execution_logs\/execution_cancel/);
+  for (const name of ["request_direct_execution", "run_direct_shell"]) {
+    const direct = promptFor(name);
+    assert.match(direct, /Only a NEW run_direct_shell call with the returned scope/);
+    assert.match(direct, /Direct consent never inherits sandbox Always Allow/);
+  }
+});
+
+test("download prerequisites remain visible before PDF extraction is discovered", () => {
+  const before = buildWorkspaceSystemPrompt([], false, { visibleToolNames: new Set(["artifact_download"]) });
+  assert.match(before, /first call artifact_download.*later model turn call paper_extract_pdf/);
+  assert.doesNotMatch(before, /Multiple independent downloads/);
+  const after = buildWorkspaceSystemPrompt([], false, { visibleToolNames: new Set(["paper_extract_pdf"]) });
+  assert.match(after, /Do not issue a PDF extraction in the same turn/);
+});
+
+test("disclosedToolNames filters tool rules without dropping other prompt parts", () => {
+  const prompt = buildWorkspaceSystemPrompt([], true, {
+    disclosedToolNames: new Set(["run_shell"]),
+    memoryGraphEnabled: true,
+  });
+  assert.match(prompt, /You are a local science analysis agent\./);
+  assert.match(prompt, /use a scientific execution tool to save useful tables or figures/);
+  assert.match(prompt, /Prefer run_shell in a sandbox/);
+  assert.doesNotMatch(prompt, /Use timer_create\/list\/cancel for reminders/);
+  // Parts are not filtered by this input: the citation section survives.
+  assert.match(prompt, /Citation chain/);
+});
+
+test("workspaceRulesForTool leaves out rules already in the fixed prompt", () => {
+  assert.ok(workspaceRulesForTool("timer_create").some((rule) => rule.includes("not shell sleep")));
+  assert.deepEqual(workspaceRulesForTool("no_such_tool"), []);
+  const leaving = workspaceRulesForTool("timer_create", new Set(["run_shell"]));
+  assert.ok(leaving.some((rule) => rule.includes("not shell sleep")));
+  assert.ok(leaving.every((rule) => !rule.includes("can notify you in a later turn")));
+  assert.ok(workspaceRulesForTool("write_file").some((rule) => rule.includes("edit_file for creating or updating")));
 });

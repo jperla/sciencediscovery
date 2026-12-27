@@ -42,7 +42,7 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
-import { committedWorkspaceSnapshot, materializeWorkspaceSnapshot, type VersionStore } from "@sciencediscovery/cas";
+import { committedWorkspaceSnapshot, isExternalWorkspaceRoot, materializeWorkspaceSnapshot, type VersionStore } from "@sciencediscovery/cas";
 
 import type { EvolveBudget, EvolveEvent, EvolveEventRecord, EvolveGoal, EvolveRun, EvolveRunFailure } from "@sciencediscovery/schema";
 import { isEvolveRunActive } from "@sciencediscovery/schema";
@@ -218,6 +218,9 @@ export interface EvolveOrchestratorOptions {
    * side that can read it.
    */
   publishResult?: (input: { run: EvolveRun; winnerCodeHash: string }) => Promise<void>;
+  /** Told whenever a run reaches a terminal status, including boots that
+   *  adopt an orphaned run. Used by background watches. */
+  onRunSettled?: (runId: string, status: EvolveRun["status"]) => void;
 }
 
 export interface StartEvolveRunInput {
@@ -340,7 +343,7 @@ export class EvolveOrchestrator {
     // one-model-per-token rule the run follows. Revoked in `finally`, because a
     // probe that leaked a token would leave one alive with no run to end it.
     const judgeToken = judged
-      ? this.runTokens?.issue(probeId, sessionId, judged.judgeModelId)
+      ? this.runTokens?.issue(probeId, sessionId, judged.judgeModelId, { thinkingMode: "enabled", thinkingEffort: "low" })
       : undefined;
     try {
       return await this.sidecar.probe({
@@ -455,6 +458,12 @@ export class EvolveOrchestrator {
         + "the session's committed workspace snapshots",
       );
     }
+    if (await isExternalWorkspaceRoot(versions.dataDir, source)) {
+      throw new DatasetStagingError(
+        "A test-gated evolve run cannot use a Project whose workspace is a local folder: "
+        + "the folder is not versioned. Use a managed Project or a scorecard that does not gate on tests.",
+      );
+    }
     const destination = resolve(this.store.runDirectory(run.id), "workspace");
     const snapshot = await committedWorkspaceSnapshot(versions, source);
     await materializeWorkspaceSnapshot(versions, snapshot, destination);
@@ -543,6 +552,7 @@ export class EvolveOrchestrator {
             + "same design"
           : "the control plane restarted and this search was interrupted; it can be resumed",
       });
+      this.notifyRunSettled(run.id, "failed");
       adopted += 1;
     }
     if (adopted) apiLog.info("evolve_runs_adopted", { count: adopted });
@@ -697,7 +707,7 @@ export class EvolveOrchestrator {
       // run and revoked with it.
       const judged = judgeSetup(run.goal);
       const judgeToken = judged
-        ? this.runTokens?.issue(run.id, run.sessionId, judged.judgeModelId)
+        ? this.runTokens?.issue(run.id, run.sessionId, judged.judgeModelId, { thinkingMode: "enabled", thinkingEffort: "low" })
         : undefined;
       const rubric = judged ? await this.readRubric(judged.rubricCas) : "";
       const scripted = scriptCas(run.goal);
@@ -930,14 +940,36 @@ export class EvolveOrchestrator {
         if (typeof event.attempts === "number") {
           await this.store.patchRun(runId, { candidates: event.attempts });
         }
+        // Expansions the provider failed came back as errors: the slots were paid
+        // for and produced no candidate. Recorded so the card can say how many,
+        // and with the raw reasons for the detail view (#1669).
+        if (typeof event.droppedExpansions === "number" && event.droppedExpansions > 0) {
+          await this.store.patchRun(runId, {
+            droppedExpansions: event.droppedExpansions,
+            ...(Array.isArray(event.droppedReasons) ? { droppedReasons: event.droppedReasons } : {}),
+          });
+        }
         const reported = event.status === "running" || event.status === "pending" ? "failed" : event.status;
         // A budget-tripped run reaches the sidecar as an ordinary stop; the
         // control plane is the only side that knows why it was asked to stop.
         const status = gate && reported === "stopped" ? "budget_exhausted" : reported;
+        // Every expansion lost to the provider is a different failure from a
+        // search that ran and found nothing: the card must be able to say which.
+        // Attempts, not planned: a budget stop leaves planned slots that were
+        // never tried, and counting those as "not dropped" hid a run that lost
+        // every call it made. The PUCT engine now sends the slots it actually
+        // selected (#1669 review F1/F3/F7).
+        const everythingDropped = typeof event.droppedExpansions === "number" && event.droppedExpansions > 0
+          && typeof event.attempts === "number" && event.attempts > 0
+          && event.droppedExpansions >= event.attempts;
+        const providerReason = Array.isArray(event.droppedReasons) && event.droppedReasons.length
+          ? String(event.droppedReasons[0])
+          : undefined;
         const failure = status === "failed"
           ? {
             code: "search_failed" as const,
-            message: entry?.lastError
+            message: (everythingDropped ? providerReason : undefined)
+              ?? entry?.lastError
               ?? gate
               ?? (event.stopReason ? `the search stopped: ${event.stopReason}` : "the search failed before finishing"),
           }
@@ -960,6 +992,7 @@ export class EvolveOrchestrator {
     if (current && !isEvolveRunActive(current.status)) return; // already terminal
     if (bestNodeIndex !== undefined) await this.store.patchRun(runId, { bestNodeIndex });
     await this.store.finishRun(runId, status, failure);
+    this.notifyRunSettled(runId, status);
     if (status === "succeeded" && bestNodeIndex !== undefined) {
       await this.publishWinner(runId, bestNodeIndex);
     } else {
@@ -1032,6 +1065,16 @@ export class EvolveOrchestrator {
       } catch (error) {
         apiLog.warn("evolve_settle_listener_failed", { reason: String(error), runId });
       }
+    }
+  }
+
+  /** Terminal-status hook for background watches; it does not affect the
+   *  run's lifecycle and a failure to notify must not fail the run. */
+  private notifyRunSettled(runId: string, status: EvolveRun["status"]): void {
+    try {
+      this.options.onRunSettled?.(runId, status);
+    } catch (error) {
+      apiLog.warn("evolve_run_settled_hook_failed", { reason: String(error), runId });
     }
   }
 

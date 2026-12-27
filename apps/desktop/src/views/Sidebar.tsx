@@ -12,24 +12,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { commitsOnEnter } from "../app/ime-enter.js";
-import { projectWithName } from "../app/project-name.js";
+import { PANEL_NUDGE_STEP, PANEL_NUDGE_STRIDE, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "../app/panel-width.js";
+import type { SidebarResize } from "../app/use-sidebar-width.js";
 import type { WorkspaceActions } from "../app/use-workspace.js";
+import { sessionBackgroundStatus } from "../app/background-tasks.js";
 import { byRecency, untitled } from "../app/session-order.js";
 import { formatStars, REPO_URL, useGithubStars } from "../app/use-github-stars.js";
-import { openFeedback } from "../feedback/open.js";
-import type { Project, Session, WorkbenchSearchResponse, WorkbenchSearchResult } from "../api/types.js";
+import { openFeedbackTab } from "../feedback/open.js";
+import type { Project, Session, SessionActiveRun, WorkbenchSearchResponse, WorkbenchSearchResult } from "../api/types.js";
 import { hasOpenSurface } from "./dialog-escape.js";
 import { SearchDialog, type SearchKindFilter } from "./SearchDialog.js";
 import { TEXT } from "../text.js";
-import { PromptDialog } from "./PromptDialog.js";
+import { NewProjectDialog } from "./NewProjectDialog.js";
 import { RowMenu, type MenuState } from "./RowMenu.js";
 import { sessionTitle } from "../app/session-title.js";
 import { SidebarToggle } from "./SidebarToggle.js";
 
+const searchIcon = new URL("../assets/icons/search.svg", import.meta.url).href;
+const newSessionIcon = new URL("../assets/icons/new-session.svg", import.meta.url).href;
 const migrationIcon = new URL("../assets/icons/migration.svg", import.meta.url).href;
+
+const feedbackComposeIcon = (
+  <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="14">
+    <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+    <path d="M18.4 2.6a1.9 1.9 0 0 1 2.7 2.7l-8.7 8.7-3.4.7.7-3.4z" />
+  </svg>
+);
+
+const feedbackHistoryIcon = (
+  <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.7" viewBox="0 0 24 24" width="14">
+    <path d="M3 12a9 9 0 1 0 9-9 9.8 9.8 0 0 0-6.7 2.7L3 8" />
+    <path d="M3 3v5h5" />
+    <path d="M12 7v5l4 2" />
+  </svg>
+);
 
 /** One rename in progress, whichever kind of row it started from. A Project
  *  and a Session both rename from a double-click and from their `⋯` menu, and
@@ -57,6 +76,11 @@ interface Props {
   onExportSession?: (session: Session) => void;
   onExportTrajectory?: (session: Session) => void;
   onImportSession?: () => void;
+  /** Narrow screen drawer: the aside is an overlay, the splitter is not drawn,
+   *  and choosing a Session asks the shell to close it. */
+  drawer?: boolean;
+  /** Called after choosing a Session or starting one; only the drawer uses it. */
+  onNavigate?: () => void;
   /** The Project of the open Session, for the fold's highlight. */
   activeProjectId?: string;
   activeSessionId?: string;
@@ -64,16 +88,24 @@ interface Props {
   /** The Projects the user made, oldest first. The inbox is not among them:
    *  its Sessions are the `recent` list, and it gets no fold. */
   projects: Project[];
+  /** The inbox Project's id, so a Session in a Project can be moved back to 会话. */
+  inboxProjectId?: string;
   /** The Sessions that belong to no Project, newest first. */
   recent: Session[];
-  /** Whether the open Session is running a task, which its row shows. */
-  running?: boolean;
+  /** Every Session's own unfinished run, keyed by Session id. A row shows its
+   *  own run whether or not it is the open Session, so switching conversations
+   *  does not hide a background turn. */
+  sessionRuns?: Record<string, SessionActiveRun | undefined>;
   /** What `GET /api/search` answered for the current query, if anything. */
   searchResults?: WorkbenchSearchResponse;
   /** Why the last search failed, when it did. */
   searchError?: string;
   /** The query the results belong to; the field is controlled from the workspace. */
   searchQuery?: string;
+  /** The column's width and the splitter's callbacks. The width is owned by the
+   *  shell, because the panel's budget and the full-screen inset read the same
+   *  number; the column only renders the handle that changes it. */
+  resize: SidebarResize;
   sessionsByProject: Record<string, Session[]>;
 }
 
@@ -98,6 +130,37 @@ export function archiveActionFor(
   // while the pointer is on 归档, not left sitting in the menu.
   if (session.archivedAt !== undefined) return { disabled: false, label: TEXT.menu.restore };
   return { disabled: false, label: TEXT.menu.archive, hint: TEXT.errors.archiveTearsDownKernel };
+}
+
+export interface MoveTarget {
+  id: string;
+  label: string;
+}
+
+/**
+ * What the Session row's 移动到项目 entry offers, and when it is inert.
+ *
+ * Mirrors what the service refuses (`moveSession`): a read-only snapshot, an
+ * archived Session, an active run, or an external-workspace Project on either
+ * side. The same function feeds the menu's standing note.
+ */
+export function moveActionFor(
+  session: Pick<Session, "archivedAt" | "researchSnapshot">,
+  running: boolean,
+  targets: readonly MoveTarget[],
+  sourceExternal = false,
+): { disabled: boolean; note?: string; targets: readonly MoveTarget[] } {
+  if (session.archivedAt !== undefined) {
+    return { disabled: true, note: TEXT.errors.moveBlockedArchived, targets };
+  }
+  const snapshot = session.researchSnapshot;
+  if (snapshot && (snapshot.role === "imported_snapshot" || snapshot.state !== "ready")) {
+    return { disabled: true, note: TEXT.errors.moveBlockedReadOnly, targets };
+  }
+  if (running) return { disabled: true, note: TEXT.errors.moveBlockedByRun, targets };
+  if (sourceExternal) return { disabled: true, note: TEXT.errors.moveBlockedExternal, targets };
+  if (targets.length === 0) return { disabled: true, note: TEXT.errors.moveNoTargets, targets };
+  return { disabled: false, targets };
 }
 
 function basename(session: Session): string {
@@ -186,9 +249,13 @@ export function Sidebar({
   activeProjectId,
   activeSessionId,
   onToggleSidebar,
+  drawer = false,
+  onNavigate,
   projects,
+  inboxProjectId,
   recent,
-  running,
+  resize,
+  sessionRuns,
   searchError,
   searchQuery = "",
   searchResults,
@@ -200,6 +267,33 @@ export function Sidebar({
   sessionsByProject,
 }: Props) {
   const [menu, setMenu] = useState<MenuState>();
+  const feedbackTrigger = useRef<HTMLButtonElement>(null);
+  const feedbackMenuOpen = menu?.className === "feedback-menu";
+
+  const openFeedbackMenu = (trigger: HTMLButtonElement, initialFocus: "first" | "last") => {
+    const rect = trigger.getBoundingClientRect();
+    const activate = (tab: "compose" | "history") => {
+      // The dialog remembers what had focus when it renders. Hand it the entry
+      // rather than the item that is about to unmount, so closing returns the
+      // focus to the entry instead of body.
+      feedbackTrigger.current?.focus();
+      openFeedbackTab(tab);
+    };
+    setMenu({
+      above: true,
+      anchor: trigger,
+      className: "feedback-menu",
+      initialFocus,
+      items: [
+        { icon: feedbackComposeIcon, label: TEXT.feedback.tab.compose, onSelect: () => activate("compose") },
+        { icon: feedbackHistoryIcon, label: TEXT.feedback.tab.history, onSelect: () => activate("history") },
+      ],
+      keyboard: true,
+      width: rect.width,
+      x: rect.left,
+      y: rect.top,
+    });
+  };
   const [renaming, setRenaming] = useState<Renaming>();
   const [creating, setCreating] = useState(false);
   /** Folded-up Projects, by id. Empty means every fold is open — the state a
@@ -211,8 +305,7 @@ export function Sidebar({
    *  others. */
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const stars = useGithubStars();
-  /** Whether the dialog is open. The column spends no row on search any more:
-   *  the magnifier in the title row opens it over the page. */
+  /** Whether the sidebar Search row has opened the workspace dialog. */
   const [searchOpen, setSearchOpen] = useState(false);
 
   // The shell ends the panel's full screen while this palette is open: the
@@ -223,6 +316,24 @@ export function Sidebar({
   }, [onSearchPanelChange, searchOpen]);
   /** 全部 groups every hit by kind; a kind shows only that kind. */
   const [searchKind, setSearchKind] = useState<SearchKindFilter>("all");
+
+  // The drawer takes the focus when it opens and gives it back when it closes,
+  // so a keyboard reader is not left on the page behind the overlay.
+  const asideRef = useRef<HTMLElement>(null);
+  const asideOpener = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!drawer) return;
+    if (typeof document !== "undefined" && typeof HTMLElement !== "undefined") {
+      const active = document.activeElement;
+      asideOpener.current = active instanceof HTMLElement ? active : null;
+    }
+    asideRef.current?.focus?.();
+    return () => {
+      const opener = asideOpener.current;
+      asideOpener.current = null;
+      if (opener !== null && opener.isConnected) opener.focus();
+    };
+  }, [drawer]);
 
   /** Closing is one gesture wherever it starts — ×, the overlay, Escape: the
    *  query clears. The focus goes back to what opened the dialog, and the dialog
@@ -260,13 +371,25 @@ export function Sidebar({
     y: event.clientY,
   });
 
-  const toggleFold = (id: string) =>
+  /** Fold a Project away, or bring it back. Unfolding shows the page a
+   *  Project starts with: asking a list to show past its page is a one-off
+   *  look at that list, not a property of the Project (Issue #2296). The two
+   *  state sets are independent, so they are updated separately — never one
+   *  from inside the other's updater. */
+  const toggleFold = (id: string) => {
     setFolded((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+    setExpanded((current) => {
+      if (!current.has(id)) return current;
+      const next = new Set(current);
+      next.delete(id);
+      return next;
+    });
+  };
 
   const showAll = (key: string) =>
     setExpanded((current) => {
@@ -307,9 +430,18 @@ export function Sidebar({
       className="side-rename-input"
       onBlur={() => commitRename(next)}
       onChange={(event) => editValue(event.target.value)}
+      // The field sits inside the session row button; a click in it is for
+      // the field, not for choosing (and closing) the drawer's session.
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         if (commitsOnEnter(event)) commitRename(next);
-        if (event.key === "Escape") setRenaming(undefined);
+        if (event.key === "Escape") {
+          // Keep the drawer open: Escape leaves the inline rename first and
+          // the surface only closes on a second press (#2205 review).
+          event.stopPropagation();
+          setRenaming(undefined);
+        }
       }}
       value={next.value}
     />
@@ -318,21 +450,69 @@ export function Sidebar({
   const sessionRow = (session: Session) => {
     const active = session.id === activeSessionId;
     const editing = renaming?.kind === "session" && renaming.session.id === session.id;
+    const activeRun = sessionRuns?.[session.id];
+    const backgroundState = sessionBackgroundStatus(session.background);
+    // The Session's own state, not the open view's: a background run keeps its
+    // indicator, and its 归档 entry is inert for the same reason. One read for
+    // the menu's four uses, so the label, hint and note cannot disagree.
+    const archive = archiveActionFor(session, activeRun !== undefined);
+    const sourceExternal = projects.find((project) => project.id === session.projectId)?.workspaceKind === "external";
+    const moveTargets: MoveTarget[] = [
+      ...projects
+        .filter((project) => project.id !== session.projectId && project.workspaceKind !== "external")
+        .map((project) => ({ id: project.id, label: project.name })),
+      ...(inboxProjectId !== undefined && inboxProjectId !== session.projectId
+        ? [{ id: inboxProjectId, label: TEXT.sidebar.recent }]
+        : []),
+    ];
+    const move = moveActionFor(session, activeRun !== undefined, moveTargets, sourceExternal);
     return (
       <div className={`side-row side-sub${active ? " is-active" : ""}`} key={session.id}>
         <button
           className="side-session"
-          onClick={() => void actions.openSession(session.id, session.projectId)}
+          onClick={() => {
+            onNavigate?.();
+            void actions.openSession(session.id, session.projectId);
+          }}
           // Double-click is the design's own rename gesture; the `⋯` menu
           // beside the name opens the same field, which keeps it discoverable.
-          onDoubleClick={() => setRenaming({ kind: "session", session, value: sessionTitle(session.title) })}
-          title={`${basename(session)} · ${TEXT.sidebar.renameHint}`}
+          // The drawer closes on the first click, so its rename entry is the
+          // row menu rather than a double-click that would navigate first.
+          onDoubleClick={onNavigate ? undefined : () => setRenaming({ kind: "session", session, value: sessionTitle(session.title) })}
+          title={onNavigate ? basename(session) : `${basename(session)} · ${TEXT.sidebar.renameHint}`}
           type="button"
         >
           {editing ? renameField(renaming) : <span className="side-session-name">{basename(session)}</span>}
           {/* The run belongs to this Session, not to a section of its own: a
-              second row for it would be the same conversation listed twice. */}
-          {running && active ? <span aria-hidden="true" className="side-spinner" /> : null}
+              second row for it would be the same conversation listed twice.
+              One indicator per row: the server already reduced concurrent runs
+              to the most actionable one. */}
+          {activeRun === undefined ? null : (
+            <span
+              aria-label={TEXT.sidebar.runStatus[activeRun.status]}
+              className={activeRun.status === "running"
+                ? "side-spinner"
+                : `side-run-indicator side-run-${activeRun.status}`}
+              role="img"
+              title={TEXT.sidebar.runStatus[activeRun.status]}
+            >
+              {activeRun.status === "blocked" ? "!" : null}
+            </span>
+          )}
+          {backgroundState === undefined ? null : (
+            <span
+              aria-label={TEXT.sidebar.backgroundStatus[backgroundState]}
+              className={`side-bg-status is-${backgroundState}`}
+              role="img"
+              title={TEXT.sidebar.backgroundStatus[backgroundState]}
+            >
+              {backgroundState === "running" && activeRun === undefined ? (
+                <span aria-hidden="true" className="side-bg-spinner" />
+              ) : null}
+              {backgroundState === "blocked" ? <span aria-hidden="true" className="side-bg-mark">!</span> : null}
+              {backgroundState === "paused" ? <span aria-hidden="true" className="side-bg-mark">Ⅱ</span> : null}
+            </span>
+          )}
           {editing ? null : <span className="side-session-time">{stamp(session)}</span>}
         </button>
         <div className="side-actions">
@@ -348,6 +528,23 @@ export function Sidebar({
                     label: TEXT.menu.rename,
                     onSelect: () => setRenaming({ kind: "session", session, value: sessionTitle(session.title) }),
                   },
+                  {
+                    // A folder with an arrow: filing the Session somewhere else.
+                    icon: (
+                      <svg aria-hidden="true" fill="none" height="15" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="15">
+                        <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+                        <path d="M12 11v5m-2.5-2.5L12 16l2.5-2.5" />
+                      </svg>
+                    ),
+                    disabled: move.disabled,
+                    ...(move.disabled ? {} : {
+                      submenu: move.targets.map((target) => ({
+                        label: target.label,
+                        onSelect: () => void actions.moveSession(session, target.id),
+                      })),
+                    }),
+                    label: TEXT.menu.moveToProject,
+                  },
                   // Archiving is reversible — the Session waits in 设置 → 会话管理
                   // and can be restored — so it runs without a confirmation
                   // dialog. What it does *not* give back is a hint on this entry,
@@ -355,10 +552,8 @@ export function Sidebar({
                   // by the service with a 409, and that one is the menu's `note`,
                   // because it is why the entry is inert.
                   {
-                    disabled: archiveActionFor(session, running === true && active).disabled,
-                    ...(archiveActionFor(session, running === true && active).hint !== undefined
-                      ? { hint: archiveActionFor(session, running === true && active).hint as string }
-                      : {}),
+                    disabled: archive.disabled,
+                    ...(archive.hint !== undefined ? { hint: archive.hint } : {}),
                     // A box with its lid, the same "put it away, it can come
                     // back" idea as the 会话管理 page it lands on. Drawn inline
                     // like the export glyph: the design has no icon font.
@@ -369,7 +564,7 @@ export function Sidebar({
                         <path d="M10 12h4" />
                       </svg>
                     ),
-                    label: archiveActionFor(session, running === true && active).label,
+                    label: archive.label,
                     onSelect: () => {
                       if (session.archivedAt === undefined) actions.archiveSession(session);
                       else actions.restoreSession(session);
@@ -397,9 +592,7 @@ export function Sidebar({
                     onSelect: () => void actions.deleteSession(session),
                   },
                 ],
-                ...(archiveActionFor(session, running === true && active).note !== undefined
-                  ? { note: archiveActionFor(session, running === true && active).note as string }
-                  : {}),
+                ...((archive.note ?? move.note) !== undefined ? { note: archive.note ?? move.note } : {}),
               })
             }
             title={TEXT.sessionBar.sessionMenu}
@@ -434,37 +627,45 @@ export function Sidebar({
 
   return (
     <>
-      <aside className="sidebar">
+      <aside
+        aria-label={drawer ? TEXT.sidebar.title : undefined}
+        className={drawer ? "sidebar is-drawer" : "sidebar"}
+        ref={asideRef}
+        role={drawer ? "dialog" : undefined}
+        tabIndex={drawer ? -1 : undefined}
+      >
       <div className="side-head">
         <span className="side-title">{TEXT.sidebar.title}</span>
+        {onToggleSidebar ? <SidebarToggle onClick={onToggleSidebar} open /> : null}
+      </div>
+
+      <div className="side-new-split"><button className="side-new" onClick={() => {
+        onNavigate?.();
+        actions.newSession();
+      }} type="button">
+        <img alt="" aria-hidden="true" src={newSessionIcon} />
+        <span>{TEXT.sidebar.newTask}</span>
+      </button>
+        <button className="side-new side-import-button" onClick={() => {
+          onNavigate?.();
+          onImportSession?.();
+        }} type="button">
+          <img alt="" aria-hidden="true" src={migrationIcon} /><span>{TEXT.researchPackage.import}</span>
+        </button>
         {onSearch === undefined ? null : (
           <button
             aria-keyshortcuts="Control+K Meta+K"
             aria-label={TEXT.sidebar.searchLabel}
-            className="side-head-button"
+            className="side-new side-search-entry"
             onClick={() => setSearchOpen(true)}
             title={TEXT.sidebar.searchLabelWithShortcut(searchShortcutLabel())}
             type="button"
           >
-            <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round"
-              strokeWidth="1.8" viewBox="0 0 24 24" width="16">
-              <circle cx="11" cy="11" r="7" />
-              <path d="m16.5 16.5 4 4" />
-            </svg>
+            <img alt="" aria-hidden="true" src={searchIcon} />
+            <span>{TEXT.sidebar.searchLabel}</span>
           </button>
         )}
-        {onToggleSidebar ? <SidebarToggle onClick={onToggleSidebar} open /> : null}
-      </div>
 
-      <div className="side-new-split"><button className="side-new" onClick={() => actions.newSession()} type="button">
-        <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round" strokeWidth="1.8" viewBox="0 0 24 24" width="16">
-          <path d="M12 5v14M5 12h14" />
-        </svg>
-        <span>{TEXT.sidebar.newTask}</span>
-      </button>
-        <button className="side-new side-import-button" onClick={() => onImportSession?.()} type="button">
-          <img alt="" aria-hidden="true" src={migrationIcon} /><span>{TEXT.researchPackage.import}</span>
-        </button>
       </div>
 
       <div className="side-scroll">
@@ -477,7 +678,12 @@ export function Sidebar({
             title={TEXT.sidebar.newProject}
             type="button"
           >
-            +
+            {/* The same glyph as 新建会话 and the Project row's `+`, not a text
+              * glyph: a `+` set in the font paints ~10px of ink beside a 16px
+              * stroked icon, which is what made this one look smaller (#2213). */}
+            <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round" strokeWidth="1.8" viewBox="0 0 24 24" width="16">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
           </button>
         </div>
         {projects.length === 0 ? <div className="side-empty">{TEXT.sidebar.noProjects}</div> : null}
@@ -522,7 +728,10 @@ export function Sidebar({
                   <button
                     aria-label={TEXT.sidebar.newSessionInProject(project.name)}
                     className="side-mini-button is-add"
-                    onClick={() => actions.newSession(project.id)}
+                    onClick={() => {
+                      onNavigate?.();
+                      actions.newSession(project.id);
+                    }}
                     title={TEXT.sidebar.newSessionInProject(project.name)}
                     type="button"
                   >
@@ -537,10 +746,32 @@ export function Sidebar({
                   <button
                     aria-label={TEXT.sidebar.projectMenu}
                     className="side-mini-button"
-                    onClick={(event) =>
+                    onClick={async (event) => {
+                      const anchored = anchor(event);
+                      // Moving a healthy folder is not an everyday action: the
+                      // item is offered when the folder is unusable, which is
+                      // the case it recovers from. The server additionally
+                      // refuses while a run is bound to the old folder.
+                      const status = project.workspaceKind === "external"
+                        ? await actions.projectWorkspaceStatus(project)
+                        : undefined;
+                      const canReassign = project.workspaceKind === "external"
+                        && (status === undefined || !status.exists || !status.writable);
                       setMenu({
-                        ...anchor(event),
+                        ...anchored,
                         items: [
+                          ...(project.workspaceKind === "external" ? [
+                            {
+                              icon: "📂",
+                              label: TEXT.projectFolders.open,
+                              onSelect: () => void actions.openProjectFolder(project),
+                            },
+                            ...(canReassign ? [{
+                              icon: "🔁",
+                              label: TEXT.projectFolders.reassign,
+                              onSelect: () => void actions.reassignProjectFolder(project),
+                            }] : []),
+                          ] : []),
                           {
                             icon: "✎",
                             label: TEXT.menu.rename,
@@ -552,8 +783,8 @@ export function Sidebar({
                             onSelect: () => actions.deleteProject(project),
                           },
                         ],
-                      })
-                    }
+                      });
+                    }}
                     title={TEXT.sidebar.projectMenu}
                     type="button"
                   >
@@ -609,38 +840,100 @@ export function Sidebar({
           {stars === undefined ? null : <span className="side-star-count">{formatStars(stars)}</span>}
         </a>
         <button
+          aria-expanded={feedbackMenuOpen}
+          aria-haspopup="menu"
           aria-label={TEXT.feedback.entry}
           className="side-feedback"
-          onClick={() => openFeedback()}
+          onClick={(event) => {
+            const trigger = event.currentTarget;
+            if (menu?.anchor === trigger) {
+              setMenu(undefined);
+              return;
+            }
+            openFeedbackMenu(trigger, "first");
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+            event.preventDefault();
+            const trigger = event.currentTarget;
+            if (menu?.anchor === trigger) {
+              const entries = [...document.querySelectorAll<HTMLButtonElement>(
+                '.feedback-menu button[role="menuitem"]:not([disabled])',
+              )];
+              const target = event.key === "ArrowUp" || event.key === "End" ? entries.length - 1 : 0;
+              entries[target]?.focus();
+              return;
+            }
+            openFeedbackMenu(trigger, event.key === "ArrowUp" || event.key === "End" ? "last" : "first");
+          }}
+          ref={feedbackTrigger}
           title={TEXT.feedback.entry}
           type="button"
         >
-          <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="16">
-            <path d="M4 6h16v10H8l-4 4z" />
-          </svg>
+          {feedbackMenuOpen ? (
+            <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" viewBox="0 0 24 24" width="16">
+              <path d="m6 15 6-6 6 6" />
+            </svg>
+          ) : (
+            <svg aria-hidden="true" fill="none" height="16" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="16">
+              <path d="M4 6h16v10H8l-4 4z" />
+            </svg>
+          )}
           <span>{TEXT.feedback.entry}</span>
         </button>
       </div>
 
+
+
       {creating ? (
-        <PromptDialog
+        <NewProjectDialog
           accept={TEXT.menu.confirm}
-          fieldLabel={TEXT.sidebar.projectName}
           onCancel={() => setCreating(false)}
-          onSubmit={(name) => {
+          onSubmit={(name, externalRoot) => {
             setCreating(false);
-            void actions.createProject(name);
+            void actions.createProject(name, externalRoot);
           }}
-          placeholder={TEXT.sidebar.projectName}
+          projects={projects}
           title={TEXT.sidebar.newProject}
-          validate={(name) =>
-            projectWithName(projects, name) === undefined
-              ? undefined
-              : TEXT.sidebar.projectNameTaken(name)}
         />
       ) : null}
 
       <RowMenu menu={menu} onClose={() => setMenu(undefined)} />
+
+      {/* The column's right edge. The handle sits inside the column because
+          `.sidebar` clips its own overflow; six pixels is the hot zone, and
+          the line it draws on hover or focus is two. */}
+      {drawer ? null : (
+      <div
+        aria-label={TEXT.sidebar.resizeLabel}
+        aria-orientation="vertical"
+        aria-valuemax={SIDEBAR_MAX_WIDTH}
+        aria-valuemin={SIDEBAR_MIN_WIDTH}
+        aria-valuenow={resize.width}
+        className="sidebar-splitter"
+        onDoubleClick={resize.reset}
+        onKeyDown={(event) => {
+          if (event.key === "Home" || event.key === "End") {
+            event.preventDefault();
+            resize.jumpTo(event.key === "Home" ? SIDEBAR_MIN_WIDTH : SIDEBAR_MAX_WIDTH);
+            return;
+          }
+          if (event.key === "Enter") {
+            event.preventDefault();
+            resize.reset();
+            return;
+          }
+          const grow = event.key === "ArrowRight";
+          if (!grow && event.key !== "ArrowLeft") return;
+          event.preventDefault();
+          const step = event.shiftKey ? PANEL_NUDGE_STRIDE : PANEL_NUDGE_STEP;
+          resize.nudge(grow ? step : -step);
+        }}
+        onPointerDown={resize.start}
+        role="separator"
+        tabIndex={0}
+      />
+      )}
       </aside>
 
       {searchOpen && onSearch !== undefined ? (
@@ -654,6 +947,7 @@ export function Sidebar({
           onPick={(result) => {
             setSearchOpen(false);
             setSearchKind("all");
+            onNavigate?.();
             onSearchOpen?.(result);
           }}
           onQuery={(query) => {

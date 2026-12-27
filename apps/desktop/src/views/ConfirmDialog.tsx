@@ -18,6 +18,7 @@ import { commitsOnEnter } from "../app/ime-enter.js";
 import type { ConfirmRequest } from "../app/use-workspace.js";
 import { TEXT } from "../text.js";
 import { useTopmostEscape } from "./use-dialog-escape.js";
+import { useRestoreFocus } from "./use-restore-focus.js";
 
 /**
  * The gate in front of everything irreversible.
@@ -29,8 +30,11 @@ import { useTopmostEscape } from "./use-dialog-escape.js";
 export function ConfirmDialog({
   onDismiss,
   request,
+  restoreFocus,
 }: {
   onDismiss: () => void;
+  /** Where the focus goes when what opened this is gone (a deleted row). */
+  restoreFocus?: () => HTMLElement | null | undefined;
   request: ConfirmRequest;
 }) {
   const [replacement, setReplacement] = useState(request.modelReplacement?.models.length === 1 ? request.modelReplacement.models[0]?.id ?? "" : "");
@@ -52,7 +56,12 @@ export function ConfirmDialog({
   // The confirmation is the topmost dialog whenever it is up: it is the one
   // the reader opened last, and the surface behind it — settings on `window`,
   // a card on `document` — stays open until the question is answered.
-  useTopmostEscape(onDismiss);
+  // Capture phase: the settings modal behind this one registered its own
+  // document listener first, so bubble order would give it Escape (#1839).
+  useTopmostEscape(onDismiss, true, true, true);
+  // The confirmation takes the focus for its buttons and its field; closing it
+  // has to put the reader back where they were (#1853).
+  useRestoreFocus(restoreFocus);
 
   // A confirmation that names its own context wears an eyebrow chip; one that
   // passes "" is a plain decision and shows no chip at all. A chip that repeats
@@ -65,20 +74,31 @@ export function ConfirmDialog({
     ? TEXT.menu.confirm
     : named === request.accept ? "" : named;
 
+  // "plain" is the design's one-decision drawing (#2427): no chip, no ×, no
+  // rules, 400px wide, over a scrim that only dims. It is a variant rather than
+  // the shared default because this shell is the gate in front of every
+  // irreversible action; only 开放网络 asks for the plainer drawing so far.
+  const plain = request.variant === "plain";
+
   return (
-    <div className="modal-backdrop" onPointerDown={onDismiss}>
+    <div className={plain ? "modal-backdrop confirm-backdrop" : "modal-backdrop"} onPointerDown={onDismiss}>
       <div
         aria-labelledby="confirm-title"
-        className="modal-panel modal-panel-narrow confirm-dialog"
+        aria-modal="true"
+        className={plain
+          ? "modal-panel modal-panel-narrow confirm-dialog confirm-dialog-plain"
+          : "modal-panel modal-panel-narrow confirm-dialog"}
         onPointerDown={(event) => event.stopPropagation()}
         role="dialog"
       >
         <header className="modal-header">
           {eyebrow === "" ? null : <span className="modal-eyebrow">{eyebrow}</span>}
           <h2 id="confirm-title">{request.title}</h2>
-          <button aria-label={TEXT.dialog.close} className="modal-close" onClick={onDismiss} type="button">
-            ×
-          </button>
+          {plain ? null : (
+            <button aria-label={TEXT.dialog.close} className="modal-close" onClick={onDismiss} type="button">
+              ×
+            </button>
+          )}
         </header>
         <div className="modal-body">
           <p className={request.warning === true ? "modal-body-warning" : undefined}>
@@ -130,7 +150,7 @@ export function ConfirmDialog({
         </div>
         <footer className="modal-footer confirm-footer">
           <button className="secondary-button" onClick={onDismiss} type="button">
-            {TEXT.menu.cancel}
+            {request.dismiss ?? TEXT.menu.cancel}
           </button>
           <button
             className="primary-button"

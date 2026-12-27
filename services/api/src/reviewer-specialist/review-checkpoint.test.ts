@@ -15,6 +15,9 @@
 import { createTest } from "../../../../test/support/tagged/compat.mjs";
 const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux", "arch:amd64", "arch:arm64"] });
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 
 
 import type {
@@ -32,6 +35,7 @@ import {
   citationReviewClaim,
   isReviewerReportCandidate,
   reviewerCheckpointPromptContent,
+  reviewerLog,
   runReviewerCheckpoint,
 } from "@sciencediscovery/provenance";
 
@@ -292,6 +296,37 @@ test("Reviewer checkpoint excludes Artifacts and versions created by another Ses
     }),
     /Artifact version not found in this Session: artifact-version-2/,
   );
+
+  // When session-1 continues an Artifact originally created in session-2, the
+  // session-1 version itself must be reviewable, while session-2's version stays excluded.
+  const continuedVersion: ScientificArtifactVersion = {
+    ...version,
+    artifactId: foreignArtifact.id,
+    baseVersionId: foreignVersion.id,
+    id: "artifact-version-continued",
+    sessionId: "session-1",
+    turnId: "run-1",
+    version: 2,
+  };
+  const continuedStore = {
+    ...store,
+    getArtifact: (_sessionId: string, artifactId: string) => artifactId === foreignArtifact.id ? foreignArtifact : artifact,
+    getArtifactVersion: (_sessionId: string, versionId: string) =>
+      versionId === continuedVersion.id ? continuedVersion : versionId === foreignVersion.id ? foreignVersion : version,
+    listArtifacts: () => [foreignArtifact],
+    listArtifactVersions: () => [foreignVersion, continuedVersion],
+  } as unknown as SessionStore;
+
+  const continued = await runReviewerCheckpoint({
+    artifactVersionIds: [continuedVersion.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Review continued version owned by current Session",
+    sessionId: "session-1",
+    store: continuedStore,
+  });
+  assert.deepEqual(continued.checkpoint.candidateArtifactVersionIds, [continuedVersion.id]);
+  assert.deepEqual(continued.checkpoint.reviewedArtifactVersionIds, [continuedVersion.id]);
 });
 
 test("Quick checkpoint keeps Citation findings available when the graph is disabled", async () => {
@@ -2081,4 +2116,599 @@ test("a checkpoint with no reviews never reads as a pass", () => {
   const content = reviewerCheckpointPromptContent([]);
   assert.match(content, /Status: NO_ARTIFACTS/);
   assert.doesNotMatch(content, /Status: PASSED/);
+});
+
+test("a checkpoint with a blank reason is refused before it saves a review", async () => {
+  const { cas, saved, store } = fixture();
+  await assert.rejects(
+    () => runReviewerCheckpoint({ cas, parentRunId: "run-1", reason: "   ", sessionId: "session-1", store }),
+    /reason is required/u,
+  );
+  assert.deepEqual(saved, [], "an unexplained review must not be persisted");
+});
+
+/* ------------------------------------------------------------------------- *
+ * Deep Computation branches, content validation, and the semantic cache.
+ * ------------------------------------------------------------------------- */
+
+function reportArtifact(id = "artifact-1", logicalName = "analysis.md"): ScientificArtifact {
+  return {
+    createdAt: "2026-08-03T00:00:00.000Z",
+    createdInSessionId: "session-1",
+    createdInSessionTitle: "Session 1",
+    currentVersion: 1,
+    id,
+    kind: "markdown",
+    logicalName,
+    name: logicalName,
+    origin: "llm_declared",
+    projectId: "project-1",
+    sessionId: "session-1",
+    updatedAt: "2026-08-03T00:00:00.000Z",
+  };
+}
+
+const completeProvenance = (contentHash: string) => async () => ({
+  broken: false,
+  chain: [],
+  startNode: { contentHash, excerpt: "analysis.md", id: "artifact-1#v1", label: "Artifact" as const },
+  truncated: false,
+});
+
+test("Deep computation records unreadable Evidence as insufficient and reuses the verdict", async () => {
+  const { artifact, cas, casReadCount, saved, store, version } = fixture("The response rate was 42% [ev1].");
+  version.references = [{ id: "evidence-1", kind: "evidence", label: "ev1" }];
+  let executions = 0;
+  let evidenceTraces = 0;
+  const semanticReview = {
+    citationSkillHash: "citation-v1",
+    computationSkillHash: "computation-v1",
+    execute: async () => {
+      executions += 1;
+      return JSON.stringify({ computation: { findings: [], status: "COMPLETED" } });
+    },
+    modelIdentity: "model-1",
+  };
+  const options = {
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Deep computation without readable Evidence",
+    reviewLevel: "deep" as const,
+    semanticReview,
+    sessionId: "session-1",
+    store,
+    traceArtifactProvenance: completeProvenance(version.content.hash),
+    traceEvidenceReference: async () => {
+      evidenceTraces += 1;
+      // The node exists and is source-linked, but carries no readable body.
+      return { evidenceFound: true, sourceLinked: true };
+    },
+  };
+  const first = await runReviewerCheckpoint(options);
+  const review = first.reviews[0]!;
+  assert.equal(executions, 0, "an unreadable source is not sent to the model");
+  assert.equal(review.smartStatus, "inconclusive");
+  assert.equal(review.smartDetail?.code, "SMART_COMPUTATION_INCONCLUSIVE");
+  assert.deepEqual(review.smartFindings?.map((finding) => finding.code), ["COMPUTATION_EVIDENCE_INSUFFICIENT"]);
+  assert.ok(evidenceTraces > 0);
+
+  const second = await runReviewerCheckpoint({ ...options, parentRunId: "run-2" });
+  assert.equal(second.reviews[0]?.reusedFromReviewId, review.id, "an evidence-limited verdict is reused");
+  assert.equal(second.checkpoint.skippedArtifactVersionIds.includes(version.id), true);
+  assert.equal(executions, 0);
+  assert.equal(casReadCount(), 1, "reuse does not reread the locked content");
+  assert.equal(saved.length, 2);
+  assert.equal(artifact.id, "artifact-1");
+});
+
+test("Deep computation records an execution failure as inconclusive without inventing a finding", async () => {
+  const { cas, store, version } = fixture("The response rate was 42% [ev1].");
+  version.references = [{ id: "evidence-1", kind: "evidence", label: "ev1" }];
+  let executions = 0;
+  const result = await runReviewerCheckpoint({
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Deep computation execution failure",
+    reviewLevel: "deep",
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      execute: async () => {
+        executions += 1;
+        throw new Error("model gateway closed the stream");
+      },
+      modelIdentity: "model-1",
+    },
+    sessionId: "session-1",
+    store,
+    traceArtifactProvenance: completeProvenance(version.content.hash),
+    traceEvidenceReference: async () => ({ evidence: { content: "The response rate was 42%." }, evidenceFound: true, sourceLinked: true }),
+  });
+  assert.equal(executions, 1);
+  assert.equal(result.reviews[0]?.smartStatus, "inconclusive");
+  assert.equal(result.reviews[0]?.smartDetail?.code, "SMART_EXECUTION_FAILED");
+  assert.match(result.reviews[0]?.smartDetail?.message ?? "", /could not complete/u);
+  assert.deepEqual(result.reviews[0]?.smartFindings, [], "an operational failure is not an Artifact defect");
+});
+
+function artifactClaimFixture() {
+  const { cas, saved, store, version } = fixture("Response rate was 42% [artifact1].");
+  version.references = [{ id: "generated-data-1", kind: "artifact", label: "artifact1", version: 1 }];
+  return { cas, saved, store, version };
+}
+
+test("Deep computation marks a missing E4 probe as inconclusive and reuses it", async () => {
+  const { cas, store, version } = artifactClaimFixture();
+  const options = {
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Deep computation without a gateway",
+    reviewLevel: "deep" as const,
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      execute: async () => JSON.stringify({ computation: { findings: [], status: "COMPLETED" } }),
+      modelIdentity: "model-1",
+    },
+    sessionId: "session-1",
+    store,
+  };
+  const first = await runReviewerCheckpoint(options);
+  assert.equal(first.reviews[0]?.smartStatus, "inconclusive");
+  assert.equal(first.reviews[0]?.smartDetail?.code, "SMART_COMPUTATION_INCONCLUSIVE");
+  assert.equal(first.reviews[0]?.sourceAssessments, undefined);
+
+  const second = await runReviewerCheckpoint({ ...options, parentRunId: "run-2" });
+  assert.equal(second.reviews[0]?.reusedFromReviewId, first.reviews[0]?.id);
+});
+
+test("Deep computation persists an unavailable E4 source as an inconclusive assessment", async () => {
+  const { cas, store, version } = artifactClaimFixture();
+  let probes = 0;
+  const options = {
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Deep computation with an unavailable gateway",
+    reviewLevel: "deep" as const,
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      execute: async () => { throw new Error("the model must not be asked"); },
+      modelIdentity: "model-1",
+      probeComputation: async () => {
+        probes += 1;
+        return { message: "The Artifact is readable but its ExecutionRun is missing.", status: "unavailable" as const };
+      },
+    },
+    sessionId: "session-1",
+    store,
+  };
+  const first = await runReviewerCheckpoint(options);
+  const review = first.reviews[0]!;
+  assert.equal(probes, 1);
+  assert.equal(review.smartStatus, "inconclusive");
+  assert.equal(review.sourceAssessments?.length, 1);
+  assert.equal(review.sourceAssessments?.[0]?.assessment.assessment, "INCONCLUSIVE");
+  assert.equal(review.sourceAssessments?.[0]?.assessment.locatorIds.length, 0);
+  assert.match(review.sourceAssessments?.[0]?.assessment.rationale ?? "", /ExecutionRun is missing/u);
+
+  const second = await runReviewerCheckpoint({ ...options, parentRunId: "run-2" });
+  assert.equal(second.reviews[0]?.reusedFromReviewId, review.id);
+  assert.equal(probes, 1, "the inconclusive source outcome is reused, not probed again");
+});
+
+test("Deep computation does not turn a thrown E4 probe into a pass", async () => {
+  const { cas, saved, store, version } = artifactClaimFixture();
+  await assert.rejects(
+    runReviewerCheckpoint({
+      artifactVersionIds: [version.id],
+      cas,
+      parentRunId: "run-1",
+      reason: "Deep computation with a broken gateway",
+      reviewLevel: "deep",
+      semanticReview: {
+        citationSkillHash: "citation-v1",
+        computationSkillHash: "computation-v1",
+        execute: async () => JSON.stringify({ computation: { findings: [], status: "COMPLETED" } }),
+        modelIdentity: "model-1",
+        probeComputation: async () => { throw new Error("gateway exploded"); },
+      },
+      sessionId: "session-1",
+      store,
+    }),
+    /gateway exploded/u,
+  );
+  // The coordinator records the task as failed; no review is persisted that
+  // could be mistaken for a completed computation check.
+  assert.deepEqual(saved, []);
+});
+
+test("Reviewer checkpoint refuses a report whose locked content fails CAS verification", async () => {
+  const { cas, saved, store, version } = fixture();
+  (cas as unknown as { verify: () => Promise<boolean> }).verify = async () => false;
+  await assert.rejects(
+    runReviewerCheckpoint({
+      artifactVersionIds: [version.id],
+      cas,
+      parentRunId: "run-1",
+      reason: "Integrity check",
+      sessionId: "session-1",
+      store,
+    }),
+    /Locked Artifact content failed CAS verification/u,
+  );
+  assert.deepEqual(saved, []);
+});
+
+test("a batch keeps the reports it reviewed when a later report fails its content check", async () => {
+  const firstArtifact = reportArtifact("artifact-1", "first.md");
+  const secondArtifact = reportArtifact("artifact-2", "second.md");
+  const firstContent = Buffer.from("The first report is complete.");
+  const secondContent = Buffer.from("The second report is complete.");
+  const version = (artifact: ScientificArtifact, id: string, content: Buffer, number: number): ScientificArtifactVersion => ({
+    artifactId: artifact.id,
+    content: { hash: `${artifact.id}-hash`, size: content.length },
+    createdAt: `2026-08-0${number}T00:00:00.000Z`,
+    executionRunIds: [],
+    id,
+    inputArtifactVersionIds: [],
+    mediaType: "text/markdown",
+    projectId: artifact.projectId,
+    sessionId: artifact.sessionId,
+    version: number,
+  });
+  const firstVersion = version(firstArtifact, "first-v1", firstContent, 1);
+  const secondVersion = version(secondArtifact, "second-v1", secondContent, 2);
+  const versions = [firstVersion, secondVersion];
+  const saved: ArtifactReviewRun[] = [];
+  const contents = new Map([[firstVersion.content.hash, firstContent], [secondVersion.content.hash, secondContent]]);
+  const store = {
+    appendArtifactReview: async (review: ArtifactReviewRun) => { saved.push(review); },
+    getArtifact: (_sessionId: string, id: string) => [firstArtifact, secondArtifact].find((item) => item.id === id),
+    getArtifactVersion: (_sessionId: string, id: string) => versions.find((item) => item.id === id),
+    listArtifactReviews: async () => saved,
+    listArtifacts: () => [firstArtifact, secondArtifact],
+    listArtifactVersions: (_sessionId: string, artifactId: string) => versions.filter((item) => item.artifactId === artifactId),
+  } as unknown as SessionStore;
+  const cas = {
+    read: async (hash: string) => contents.get(hash) ?? Buffer.alloc(0),
+    // The second report was replaced after the batch was queued.
+    verify: async (hash: string) => hash !== secondVersion.content.hash,
+  } as unknown as CasStore;
+
+  await assert.rejects(
+    runReviewerCheckpoint({
+      artifactVersionIds: [firstVersion.id, secondVersion.id],
+      cas,
+      parentRunId: "run-1",
+      reason: "Two reports, one integrity failure",
+      sessionId: "session-1",
+      store,
+    }),
+    /Locked Artifact content failed CAS verification/u,
+  );
+  assert.equal(saved.length, 1, "the completed review of the first report is kept");
+  assert.equal(saved[0]?.artifactVersionId, firstVersion.id);
+  assert.equal(saved[0]?.status, "completed");
+});
+
+test("a semantic verdict is reused for new content-identical version of the same report", async () => {
+  const { artifact, cas, casReadCount, saved, store, version } = fixture("The analysis was completed without any literature reference.");
+  const secondContent = Buffer.from("The analysis was completed without any literature reference.");
+  const secondVersion: ScientificArtifactVersion = {
+    ...version,
+    createdAt: "2026-08-04T00:00:00.000Z",
+    id: "artifact-version-2",
+    version: 2,
+  };
+  const firstVersion = version;
+  const versions = [firstVersion, secondVersion];
+  (store as unknown as { getArtifactVersion: (sessionId: string, id: string) => ScientificArtifactVersion | undefined }).getArtifactVersion =
+    (_sessionId: string, id: string) => versions.find((item) => item.id === id);
+  (store as unknown as { listArtifactVersions: () => ScientificArtifactVersion[] }).listArtifactVersions = () => versions;
+  let executions = 0;
+  const semanticReview = {
+    citationSkillHash: "citation-v1",
+    computationSkillHash: "computation-v1",
+    execute: async () => {
+      executions += 1;
+      return JSON.stringify({});
+    },
+    modelIdentity: "model-1",
+  };
+  const first = await runReviewerCheckpoint({
+    artifactVersionIds: [firstVersion.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "First version",
+    reviewLevel: "deep",
+    semanticReview,
+    sessionId: "session-1",
+    store,
+  });
+  // The second version has a new id but byte-identical content, so the model
+  // verdict is reused rather than charged again.
+  const second = await runReviewerCheckpoint({
+    artifactVersionIds: [secondVersion.id],
+    cas,
+    parentRunId: "run-2",
+    reason: "Same content, new version",
+    reviewLevel: "deep",
+    semanticReview,
+    sessionId: "session-1",
+    store,
+  });
+  assert.equal(executions, 0);
+  assert.equal(casReadCount(), 2, "each version's own locked content is still verified");
+  assert.equal(second.reviews[0]?.reusedFromReviewId, first.reviews[0]?.id);
+  assert.equal(second.reviews[0]?.artifactVersionId, secondVersion.id);
+  assert.equal(second.reviews[0]?.reviewLevel, "deep");
+  assert.equal(saved.length, 2);
+  assert.equal(artifact.id, "artifact-1");
+});
+
+test("the two persisted Reviewer events are written by name with their content", async (context) => {
+  const directory = await mkdtemp(resolve(tmpdir(), "sciencediscovery-reviewer-events-"));
+  context.after(() => rm(directory, { force: true, recursive: true }));
+  reviewerLog.setLogDir(directory);
+  const { cas, store, version } = artifactClaimFixture();
+  const result = await runReviewerCheckpoint({
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Persisted events",
+    reviewLevel: "deep",
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      execute: async () => JSON.stringify({ computation: { findings: [], status: "COMPLETED" } }),
+      modelIdentity: "model-1",
+      probeComputation: async () => ({ message: "No E4 source.", status: "unavailable" as const }),
+    },
+    sessionId: "session-1",
+    store,
+  });
+  const review = result.reviews[0]!;
+  const entries = (await readFile(resolve(directory, "reviewer-specialist.ndjson"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line) as { details: Record<string, unknown>; event: string });
+  const persisted = entries.find((entry) => entry.event === "review.persisted");
+  const metrics = entries.find((entry) => entry.event === "review.quality_metrics");
+  assert.ok(persisted, "review.persisted is written");
+  assert.ok(metrics, "review.quality_metrics is written");
+  // The log clips every string value into `{ text, truncated }`.
+  const loggedText = (value: unknown) => (value as { text: string }).text;
+  assert.equal(loggedText(persisted.details.decision), review.decision);
+  assert.equal(loggedText(persisted.details.smartStatus), "inconclusive");
+  assert.deepEqual(
+    (persisted.details.findingCodes as Array<{ text: string }>).map((entry) => entry.text),
+    review.findings.map((finding) => finding.code),
+  );
+  assert.equal(metrics.details.deepReviewCount, 1);
+  assert.equal(metrics.details.inconclusiveAssessmentCount, 1);
+  assert.equal(metrics.details.locatorCoverage, 0);
+  assert.ok(entries.indexOf(persisted) < entries.indexOf(metrics), "persisted is written before its metrics");
+});
+
+test("Deep Citation records an unauthorized connector as an inconclusive source, not a defect", async () => {
+  const { cas, store, version } = fixture([
+    "The first claim uses [1].",
+    "[1] Alpha et al. (2020). PMID: 11111111",
+  ].join("\n"));
+  const reason = "401 Unauthorized from connector scopus";
+  let modelCalls = 0;
+  const result = await runReviewerCheckpoint({
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Citation connector authorization failure",
+    reviewLevel: "deep",
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      execute: async () => { modelCalls += 1; return JSON.stringify({}); },
+      modelIdentity: "model-1",
+      probeCitation: async () => ({ message: reason, status: "unavailable" as const }),
+    },
+    sessionId: "session-1",
+    store,
+  });
+  const review = result.reviews[0]!;
+  assert.equal(modelCalls, 0, "an unavailable source is not sent to the model");
+  assert.deepEqual(review.smartFindings, [], "a connector refusal is operational context, not an Artifact defect");
+  assert.equal(review.citationTasks?.length, 1);
+  assert.equal(review.citationTasks?.[0]?.status, "inconclusive");
+  assert.equal(review.citationTasks?.[0]?.message, reason);
+  assert.equal(review.sourceAssessments?.[0]?.assessment.assessment, "INCONCLUSIVE");
+  assert.equal(review.sourceAssessments?.[0]?.assessment.rationale, reason);
+  assert.equal(review.smartStatus, "inconclusive");
+  assert.equal(review.smartDetail?.code, "SMART_CITATION_INCONCLUSIVE");
+  // The card renders the per-claim INCONCLUSIVE verdict from this record; the
+  // connector's own wording stays here as the diagnostic reason.
+  assert.equal(reviewerCheckpointPromptContent([review]).includes("Reviewer Specialist feedback"), true);
+});
+
+test("Deep Citation starts one task per reference with no hidden total cap", async () => {
+  // Product decision recorded here: the reviewer is bounded per attempt, not by
+  // a total reference budget — every identifiable bibliography entry gets one
+  // task, so a long reference list is neither silently truncated nor charged a
+  // model call when its sources are unavailable.
+  const count = 13;
+  const lines = Array.from({ length: count }, (_value, index) =>
+    `Claim ${index + 1} uses [${index + 1}].\n[${index + 1}] Author${index + 1} et al. (2020). PMID: ${10_000_000 + index}`);
+  const { cas, store, version } = fixture(lines.join("\n"));
+  const result = await runReviewerCheckpoint({
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Long reference list",
+    reviewLevel: "deep",
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      execute: async () => JSON.stringify({}),
+      modelIdentity: "model-1",
+      probeCitation: async () => ({ message: "The connector is offline.", status: "unavailable" as const }),
+    },
+    sessionId: "session-1",
+    store,
+  });
+  const tasks = result.reviews[0]?.citationTasks ?? [];
+  assert.equal(tasks.length, count, "every identifiable reference is queued");
+  assert.equal(new Set(tasks.map((task) => task.key)).size, count);
+  assert.ok(tasks.every((task) => task.status === "inconclusive" && task.attempts === 1));
+  assert.deepEqual(result.reviews[0]?.smartFindings, []);
+});
+
+test(".json is not a report candidate, so the structure check is not reachable", () => {
+  // Decision recorded for the ledger row: a JSON artifact is data, not a
+  // report. The automatic reviewer must not start treating datasets as
+  // deliverables; `quickJsonStructureReview` stays unreachable until a
+  // product decision adds .json to the report whitelist.
+  const artifact = {
+    id: "artifact-json", kind: "other", logicalName: "metrics.json",
+  } as ScientificArtifact;
+  const version = {
+    id: "version-json", mediaType: "application/json", sourcePath: "metrics.json",
+  } as ScientificArtifactVersion;
+  assert.equal(isReviewerReportCandidate(artifact, version), false);
+});
+
+test("Deep Citation excludes local evidence from batches and probes only missing keys individually", async () => {
+  const { cas, store, version } = fixture([
+    "Three references [1], [2], [3].",
+    "[1] Alpha (2020). PMID: 11111111",
+    "[2] Beta (2021). PMID: 22222222",
+    "[3] Gamma (2022). PMID: 33333333",
+  ].join("\n"));
+  const batches: string[][] = [];
+  const singles: string[] = [];
+  const reviewed: string[] = [];
+  const hit = (sourceId: string) => ({ content: `Verified metadata for ${sourceId}.`, sourceId, status: "available" as const });
+  await runReviewerCheckpoint({
+    artifactVersionIds: [version.id],
+    cas,
+    parentRunId: "run-1",
+    reason: "Batch citation review",
+    reviewLevel: "deep",
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      modelIdentity: "model-1",
+      probeLocalCitation: async ({ citation }) => citation?.key === "pmid:11111111" ? hit(citation.key) : undefined,
+      probeCitationBatch: async (requests) => {
+        batches.push(requests.map(({ citation }) => citation!.key));
+        return new Map([["pmid:33333333", hit("pmid:33333333")]]);
+      },
+      probeCitation: async ({ citation }) => {
+        singles.push(citation!.key);
+        return hit(citation!.key);
+      },
+      execute: async ({ citation }) => {
+        if (citation) reviewed.push(citation.key);
+        return JSON.stringify({ citation: { findings: [], status: "INCONCLUSIVE" } });
+      },
+    },
+    sessionId: "session-1",
+    store,
+  });
+  assert.deepEqual(batches, [["pmid:22222222", "pmid:33333333"]]);
+  assert.deepEqual(singles, ["pmid:22222222"]);
+  assert.deepEqual(reviewed, ["pmid:11111111", "pmid:22222222", "pmid:33333333"]);
+});
+
+test("Deep Citation falls back after a batch failure but stops on rate limits", async () => {
+  for (const rateLimited of [false, true]) {
+    const { cas, store, version } = fixture([
+      "Two references [1] and [2].",
+      "[1] Alpha (2020). PMID: 11111111",
+      "[2] Beta (2021). PMID: 22222222",
+    ].join("\n"));
+    let batches = 0;
+    let singles = 0;
+    const result = await runReviewerCheckpoint({
+      artifactVersionIds: [version.id],
+      cas,
+      parentRunId: "run-1",
+      reason: "Batch source failure",
+      reviewLevel: "deep",
+      semanticReview: {
+        citationSkillHash: "citation-v1",
+        computationSkillHash: "computation-v1",
+        modelIdentity: "model-1",
+        probeCitationBatch: async () => {
+          batches++;
+          throw new Error(rateLimited ? "HTTP 429" : "Unsupported combined query");
+        },
+        probeCitation: async () => {
+          singles++;
+          return { status: "unavailable", message: "No matching metadata." };
+        },
+        execute: async () => assert.fail("No source record is available"),
+      },
+      sessionId: "session-1",
+      store,
+    });
+    assert.equal(batches, 1);
+    assert.equal(singles, rateLimited ? 0 : 2);
+    assert.deepEqual(result.reviews[0]?.citationTasks?.map((task) => task.attempts), rateLimited ? [1, 0] : [1, 1]);
+  }
+});
+
+test("Deep Citation keeps local evidence before and after a speculative batch returns HTTP 429", async () => {
+  const ids = Array.from({ length: 9 }, (_, index) => String(index + 1).repeat(8));
+  const { cas, store, version } = fixture([
+    "References " + ids.map((_, i) => `[${i + 1}]`).join(", ") + ".",
+    ...ids.map((id, i) => `[${i + 1}] Paper ${i + 1} (2020). PMID: ${id}`),
+  ].join("\n"));
+  const localKeys = ["pmid:11111111", "pmid:33333333", "pmid:99999999"];
+  const reviewed: string[] = [];
+  const batches: string[][] = [];
+  let singles = 0;
+  const result = await runReviewerCheckpoint({
+    artifactVersionIds: [version.id],
+    cas, store, sessionId: "session-1", parentRunId: "run-1",
+    reason: "Local evidence during provider cooldown",
+    reviewLevel: "deep",
+    semanticReview: {
+      citationSkillHash: "citation-v1",
+      computationSkillHash: "computation-v1",
+      modelIdentity: "model-1",
+      probeLocalCitation: async ({ citation }) => citation && localKeys.includes(citation.key)
+        ? { status: "available", sourceId: citation.key, content: `Local metadata for ${citation.key}` }
+        : undefined,
+      probeCitationBatch: async requests => {
+        batches.push(requests.map(request => {
+          assert.ok(request.citation);
+          return request.citation.key;
+        }));
+        throw new Error("HTTP 429");
+      },
+      probeCitation: async () => {
+        singles++;
+        return { status: "unavailable" };
+      },
+      execute: async ({ citation, prompt }) => {
+        if (!citation) return JSON.stringify({ computation: { findings: [], status: "COMPLETED" } });
+        reviewed.push(citation.key);
+        assert.ok(prompt.includes(`Local metadata for ${citation.key}`));
+        const locatorId = prompt.match(/locator:[a-f0-9]+/u)?.[0];
+        assert.ok(locatorId);
+        return JSON.stringify({ citation: {
+          status: "COMPLETED", assessment: "SUPPORTED", findings: [],
+          locatorIds: [locatorId], rationale: "Local metadata confirms this reference.",
+        } });
+      },
+    },
+  });
+  assert.deepEqual(reviewed, localKeys);
+  assert.equal(singles, 0);
+  assert.deepEqual(batches, [ids.slice(0, 8).map(id => `pmid:${id}`).filter(key => !localKeys.includes(key))]);
+  const tasks = result.reviews[0]?.citationTasks ?? [];
+  assert.equal(tasks.length, ids.length);
+  assert.deepEqual(tasks.filter(t => t.status === "completed").map(t => t.key), localKeys);
+  assert.deepEqual(tasks.filter(t => t.status === "inconclusive").map(t => t.attempts), [1, 0, 0, 0, 0, 0]);
 });

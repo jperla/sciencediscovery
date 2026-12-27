@@ -26,6 +26,7 @@ import { createMcpSourceRegistry } from "@sciencediscovery/mcp-sources";
 import { createPluginScope } from "@sciencediscovery/plugin-sdk";
 import { builtinMcpSourcePlugins } from "@sciencediscovery/mcp-sources/plugin";
 import { CustomMcpServers } from "../mcp/custom-servers.js";
+import { createLlmWikiReadiness } from "../mcp/llm-wiki-readiness.js";
 import { shortErrorMessage } from "@sciencediscovery/operational-logging";
 import { reviewerLog } from "@sciencediscovery/provenance";
 import type {
@@ -37,7 +38,8 @@ import { apiLog, configureApiLogging } from "../logging.js";
 import { MemoryGraphClient, MemoryGraphSink, mgLog } from "@sciencediscovery/memory";
 import { GovernedDownloadManager } from "@sciencediscovery/artifact-manager";
 import { McpGovernanceBroker } from "@sciencediscovery/data-source";
-import { McpNodeClient } from "../mcp/node-client.js";
+import { InkService } from "../ink/service.js";
+import { McpNodeClient, resolveMcpPython } from "../mcp/node-client.js";
 import { PaperService } from "../papers.js";
 import { PermissionDecisionQueue } from "@sciencediscovery/governance";
 import { ProvenanceRecorder } from "@sciencediscovery/provenance";
@@ -51,7 +53,7 @@ import { EvolveAvailability } from "../evolution/availability.js";
 import { EvolveSidecarClient } from "../evolution/sidecar.js";
 import { EvolutionStore } from "../evolution/store.js";
 import { probeEvolveSandbox } from "../evolution/sandbox.js";
-import { describeEvolveBudget } from "../evolution/call-budget.js";
+import { describeEvolveBudget, resolveEvolveThinking } from "../evolution/call-budget.js";
 import { endpointCanDisableThinking } from "../evolution/model-thinking.js";
 import { startProposedRun, summariseRun } from "../evolution/proposal.js";
 import { stopEvolveRunForSession } from "../evolution/stop-run.js";
@@ -61,7 +63,7 @@ import type { EvolveRuntimeFactory } from "../runs/index.js";
 import { ensureConnectorContinuation, publishApprovalModeChange, recoverSessionRuns, scheduleSessionRuns } from "../runs/index.js";
 import type { SkillLibraryCatalog } from "../skill-library-catalog.js";
 import { SkillCatalog } from "@sciencediscovery/specialist";
-import { SessionStore } from "../store.js";
+import { isRunnableQueuedRun, SessionStore } from "../store.js";
 import { NativeWebProviderClient, WebBroker } from "@sciencediscovery/data-source";
 import { nativeConfigurationChoiceRecord } from "../configuration/native-choices.js";
 import type { ServerConfig } from "./config.js";
@@ -89,6 +91,17 @@ export interface ApiServerDependencies {
    *  A case can also swap it to prove which routes charge disk and which only write
    *  the response. */
   measureResearchPackageCapacity?: (dataDir: string) => Promise<PackageCapacity>;
+  /** Test seam: shorten the boot companions' settle delays (production: 10 s for the
+   *  model-secret-key warm, 2 s for the first MCP catalog refresh) so a case can close
+   *  the server while one is in flight without waiting seconds for it. */
+  bootModelSecretKeyWarmDelayMs?: number;
+  bootCatalogRefreshDelayMs?: number;
+  /** Test seam: replace the boot model-secret-key resolution (default `modelSecretKey`)
+   *  so a case can hold it in flight across a close and observe its key-file write. */
+  bootModelSecretKey?: (path: string) => Promise<unknown>;
+  /** Test/embedding seam: use an already-constructed store (e.g. to inject a
+   *  deletion/journal failure at the HTTP boundary). */
+  sessionStore?: SessionStore;
 }
 
 async function initializeComponent<T>(component: string, operation: () => Promise<T>): Promise<T> {
@@ -152,7 +165,7 @@ export function createPlatformServices(
   dependencies: ApiServerDependencies = {},
 ) {
   configureApiLogging(config.dataDir);
-  const store = new SessionStore(config.dataDir, {
+  const store = dependencies.sessionStore ?? new SessionStore(config.dataDir, {
     gatewayIdleTimeoutMs: config.gatewayIdleTimeoutMs,
     gatewayTurnTimeoutMs: config.gatewayTurnTimeoutMs,
     kernelIdleTimeoutMs: config.kernelIdleTimeoutMs,
@@ -163,7 +176,7 @@ export function createPlatformServices(
     runnerMaxWorkspaceBytes: config.runnerMaxWorkspaceBytes,
     uploadMaxFileBytes: config.workspaceUpload.maxFileBytes,
     uploadMaxRequestBytes: config.workspaceUpload.maxRequestBytes,
-  }, config.memoryGraph.neo4jPassword, config.memoryGraph.available !== false);
+  }, config.memoryGraph.neo4jPassword, config.memoryGraph.available !== false, config.accountsBaseUrl);
   const skillCatalog = new SkillCatalog(config.dataDir, repositoryRoot);
   const runnerClient = new RunnerClient(config.runnerUrl, config.runnerToken, () => store.resolveProxy());
   // Execution router: registry + capability probing (reuses the runner's
@@ -182,7 +195,8 @@ export function createPlatformServices(
       let forced = 0;
       for (const project of store.listProjects()) {
         for (const session of store.listSessions(project.id, "all")) {
-          if (session.approvalMode !== "always_allow") continue;
+          if (session.approvalMode !== "always_allow" && session.approvalMode !== "auto") continue;
+          const previousApprovalMode = session.approvalMode;
           const modeChange = await store.setApprovalMode(
             session.id,
             "ask_for_dangerous",
@@ -191,7 +205,7 @@ export function createPlatformServices(
           await publishApprovalModeChange(store, session.id, {
             approvalMode: modeChange.session.approvalMode,
             permissionEpochId: modeChange.permissionEpoch.id,
-            previousApprovalMode: "always_allow",
+            previousApprovalMode,
           });
           forced += 1;
         }
@@ -217,6 +231,11 @@ export function createPlatformServices(
   });
   const memoryGraphSink = new MemoryGraphSink(memoryGraphClient, () => store.getMemoryGraphSettings().enabled);
   const memoryGraphEnabled = () => store.getMemoryGraphSettings().enabled;
+  // Runs for a committed move from the HTTP route and for a move finished by
+  // startup recovery; both are idempotent.
+  store.addMoveListener(({ artifactIds, toProjectId }) => {
+    memoryGraphSink.reprojectArtifacts(toProjectId, artifactIds);
+  });
   const ideaTreeRepository = (sessionId: string) => {
     const session = store.getSession(sessionId);
     if (!session) throw new Error(`Session not found: ${sessionId}`);
@@ -262,9 +281,20 @@ export function createPlatformServices(
     // One instance for both sides: the broker records an outage and the catalog
   // reports it in `getStatus`, so they must not fall back to two defaults.
   const mcpSourceOutages = new SourceOutages();
+  // LLM Wiki's readiness is a property of this deployment (its origin and the
+  // upstream service), so its check lives in its own module rather than in the
+  // shared catalog (review F3). The probe never touches the governance broker:
+  // it runs for the whole instance, before any Session exists, and reports a
+  // status only.
+  const wikiReadiness = createLlmWikiReadiness({
+    source: () => mcpRegistry.get("llm-wiki"),
+    gateway: mcpGateway,
+    proxy: () => mcpProxyMap()["llm-wiki"],
+  });
   const mcpCatalog = new McpSourceCatalog(mcpRegistry, mcpGateway, mcpProxyMap,
     (catalog) => customMcpServers.applyCatalog(catalog), mcpSourceOutages,
-    () => customMcpServers.discoveryRevision());
+    () => customMcpServers.discoveryRevision(), wikiReadiness,
+    () => customMcpServers.disabledSources());
   // WebBroker mirrors successful web_search / web_fetch to the graph (WebPage
   // nodes by URL); the registry's ``toolGraphType(...)`` gates the emit. The
   // sink is the same instance used by the MCP broker — fire-and-forget in
@@ -314,6 +344,16 @@ export function createPlatformServices(
   // Run-scoped model tokens. In memory only: a token that outlived the process
   // would outlive the run it belongs to, and that is the property it exists for.
   const evolveRunTokens = new RunTokenRegistry();
+  // A reading's grant: its own registry and route, so it can neither spend a
+  // search's run nor be spent by one.
+  const inkModelTokens = new RunTokenRegistry();
+  const inkService = new InkService({
+    apiOrigin: `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${config.port}`,
+    python: () => resolveMcpPython(process.env, config.dataDir),
+    stagingRoot: resolve(config.dataDir, "ink-staging"),
+    store,
+    tokens: inkModelTokens,
+  });
   const ideaResearch = createIdeaResearchClient({ url: config.evolve.url, token: config.evolve.internalToken, connection: () => evolveAvailability.connection(),
     apiOrigin: `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${config.port}`, store, tokens: evolveRunTokens });
   const evolveCas = new CasStore(config.dataDir);
@@ -337,6 +377,7 @@ export function createPlatformServices(
     // the sidecar is loopback-only anyway.
     {
       apiOrigin: `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${config.port}`,
+      onRunSettled: (runId, status) => { notifyEvolveSettled(evolutionStore, store, runId, status); },
       cas: evolveCas,
       workspacePath: (sessionId: string) => store.workspacePath(sessionId),
       workspaceVersions: new VersionStore(store.dataDir),
@@ -465,9 +506,10 @@ export function createPlatformServices(
     // Read before the spend checkpoint. The same function that prices the run
     // answers here, so the number the agent shows the user is the number the
     // run gets — including the thinking setting an endpoint cannot honor.
-    getEvolveBudget: async ({ thinking, thinkingEffort }) => describeEvolveBudget(
-      store.getModel(turn.modelId), thinking ?? turn.thinkingMode ?? "auto", thinkingEffort ?? turn.thinkingEffort,
-    ),
+    getEvolveBudget: async (input) => {
+      const policy = resolveEvolveThinking(input, turn, process.env.SCIENCE_AGENT_EVOLVE_INHERIT_THINKING === "1");
+      return describeEvolveBudget(store.getModel(turn.modelId), policy.thinking, policy.thinkingEffort);
+    },
     createEvolveRun: async (input: EvolveRunProposal) => {
       await evolveAvailability.connection();
       store.assertSessionWritable(turn.sessionId);
@@ -483,6 +525,8 @@ export function createPlatformServices(
       if (direction && input.mode === "test_gate") {
         return { refusedBecause: "The user selected a JSON baseline. Choose a scoring mode that evaluates it as the candidate." };
       }
+      const policy = resolveEvolveThinking(input, turn, process.env.SCIENCE_AGENT_EVOLVE_INHERIT_THINKING === "1");
+      input = { ...input, ...policy };
       const proposal = direction ? {
         ...input, startingPointPath: undefined, startingPointText: direction.baseline, editableFields: direction.editable,
       } : input;
@@ -509,6 +553,7 @@ export function createPlatformServices(
             .map((run) => ({ id: run.id, status: run.status })),
           casHas: casHasEvolve,
           model: (id: string) => store.getModel(id),
+          models: () => store.listModels(),
           modelId: turn.modelId,
           orchestrator: evolveOrchestrator,
           // The same store, read back: an evaluator handed in as a path is
@@ -549,9 +594,9 @@ export function createPlatformServices(
       const wanted = runId?.trim().replace(/^subtask:evolve:/, "");
       const runs = await evolutionStore.listRuns(turn.sessionId);
       const run = wanted
-        ? await evolutionStore.readRun(wanted)
+        ? runs.find((candidate) => candidate.id === wanted)
         : runs.sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
-      if (!run) {
+      if (!run || run.sessionId !== turn.sessionId) {
         // The reader is a model deciding what to call next; a bare "not found"
         // leaves it guessing again. The real ids are right here.
         const known = runs.slice(0, 8)
@@ -562,6 +607,11 @@ export function createPlatformServices(
           : "this session has no searches yet.");
       }
       const summary = summariseRun(run, await evolutionStore.readEvents(run.id));
+      if (!isEvolveRunActive(run.status)) {
+        // The Agent is reading the terminal result itself. Do not wake it again
+        // after this turn to report the same completion.
+        store.notifications.markRead({ sessionId: run.sessionId, agentId: "main" }, "background", run.id);
+      }
       if (!summary.bestCodeHash) return summary;
       // Hand the winner over with the numbers. Without it the reader had scores
       // and a one-line change summary, and set out to rebuild the program from
@@ -603,6 +653,8 @@ export function createPlatformServices(
     ideaResearch,
     ideaTreeAuthorities,
     ideaTreeRepository,
+    inkModelTokens,
+    inkService,
     mcpBroker,
     mcpCatalog,
     mcpGateway,
@@ -644,6 +696,18 @@ export function createPlatformServices(
   };
 }
 
+export function notifyEvolveSettled(evolutionStore: EvolutionStore, store: SessionStore, runId: string, status: string): void {
+  // A user stop is not a completion and must not wake the Agent.
+  if (status === "stopped") return;
+  void evolutionStore.readRun(runId).then((run) => {
+    if (!run) return;
+    store.notifications.background({ sessionId: run.sessionId, agentId: "main" }, runId,
+      `Background task evolve run ${runId} finished with status ${status}. Read it with get_evolve_run and report to the user.`);
+  }).catch((error: unknown) => {
+    apiLog.warn("evolve_settle_notification_failed", { reason: error instanceof Error ? error.message : String(error), runId });
+  });
+}
+
 export type PlatformServices = ReturnType<typeof createPlatformServices>;
 
 /** Restore durable work and make the composed platform ready for requests. */
@@ -658,6 +722,7 @@ export async function initializePlatformServices(
     evolutionStore,
     evolveOrchestrator,
     evolveRuntimeFactory,
+    ideaResearch,
     ideaTreeAuthorities,
     ideaTreeRepository,
     mcpBroker,
@@ -673,6 +738,7 @@ export async function initializePlatformServices(
     store,
     webBroker,
   } = services;
+  await initializeComponent("custom_mcp_servers", () => services.customMcpServers.load());
   const connectorPlugins = await services.connectorPlugins;
   await connectorPlugins.start(new AbortController().signal);
   for (const contribution of connectorPlugins.contributions) {
@@ -688,7 +754,6 @@ export async function initializePlatformServices(
     });
   }
   store.setAvailableSkillIds(skillCatalog.ids());
-  await initializeComponent("custom_mcp_servers", () => services.customMcpServers.load());
   await initializeComponent("session_store", () => store.load());
   // A first install opens on one real Session rather than an empty sidebar.
   // Its own runs are finished, so run recovery leaves them alone. A sample
@@ -852,7 +917,14 @@ export async function initializePlatformServices(
 
   for (const project of store.listProjects()) {
     for (const session of store.listSessions(project.id, "all")) {
-      if (!(await store.listSessionRuns(session.id)).some((run) => run.status === "queued")) continue;
+      // Only work the scheduler would actually start wakes it. A delivered run
+      // whose message a running answer already read is not that: starting it
+      // after a restart would ask the model the same sentence again. A held
+      // queue (#2622) stays held across a restart: its waiting rows are skipped
+      // while the Stop gate is closed, and only a directly sent run (or a
+      // system row) wakes the scheduler.
+      const canWake = store.notifications.canWake(session.id);
+      if (!(await store.listSessionRuns(session.id)).some((run) => isRunnableQueuedRun(run, canWake))) continue;
       scheduleSessionRuns(
         store,
         runnerClient,

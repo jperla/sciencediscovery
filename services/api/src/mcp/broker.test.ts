@@ -439,6 +439,15 @@ test("registry-gated mirroring — suppressMemoryGraphMirror keeps the reviewer 
 });
 
 test("llm-wiki get_page mirrors web_page with contentHash from the CAS data pool", async (context) => {
+  // The catalogue reports LLM Wiki as unavailable until a service URL is set
+  // (#2043), and an unavailable source is refused at invocation. This case is
+  // about the mirror, so it configures the source for its own duration.
+  const previousWikiUrl = process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+  process.env.SCIENCE_AGENT_LLM_WIKI_URL = "http://127.0.0.1:8100";
+  context.after(() => {
+    if (previousWikiUrl === undefined) delete process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+    else process.env.SCIENCE_AGENT_LLM_WIKI_URL = previousWikiUrl;
+  });
   const dataDir = resolve(process.cwd(), ".tmp", `mcp-pr9-getpage-${Date.now()}-${process.pid}`);
   await mkdir(dataDir, { recursive: true });
   context.after(() => rm(dataDir, { force: true, recursive: true }));
@@ -566,6 +575,12 @@ test("llm-wiki get_page mirrors web_page with contentHash from the CAS data pool
 });
 
 test("search tools (no body) keep their snippet-only web_page products", async (context) => {
+  const previousWikiUrl = process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+  process.env.SCIENCE_AGENT_LLM_WIKI_URL = "http://127.0.0.1:8100";
+  context.after(() => {
+    if (previousWikiUrl === undefined) delete process.env.SCIENCE_AGENT_LLM_WIKI_URL;
+    else process.env.SCIENCE_AGENT_LLM_WIKI_URL = previousWikiUrl;
+  });
   // web_search carries no ``content`` field on the text block → contentHash
   // must NOT appear on the emitted product (the snippet-only state stays
   // intact).
@@ -745,11 +760,240 @@ test("governance broker bounds admission, maps queue guards, and feeds 429s back
   await assert.rejects(invoke("call-full", "P04638"), /too many parallel requests/);
   invocation = (await store.listMcpInvocations(session.id)).at(-1);
   assert.equal(invocation?.error?.code, "RATE_LIMIT_QUEUE_FULL");
+  assert.match(invocation?.error?.message ?? "", /ptc_sources.*sd_tools\.batch_call/u);
   assert.equal(invocation?.error?.retryable, true);
 
   nextAcquire = async () => { throw new ResourceRateLimitQueueTimeoutError("rest.uniprot.org", 20_000); };
   await assert.rejects(invoke("call-timeout", "P04639"), /no slot became free/);
   invocation = (await store.listMcpInvocations(session.id)).at(-1);
   assert.equal(invocation?.error?.code, "RATE_LIMIT_QUEUE_TIMEOUT");
+  assert.match(invocation?.error?.message ?? "", /sd_tools\.batch_call.*unresolved/u);
   assert.equal(invocation?.queueWaitMs, 20_000);
+
+  await assert.rejects(broker.invoke({
+    input: { accession: "P04640" }, projectId: project.id, sessionId: session.id,
+    sourceId: "uniprot", toolId: "lookup", toolCallId: "nested", turnId: "turn-rate",
+    ptcExecutionId: "existing-ptc", parentToolCallId: "shell",
+  }), /no slot became free/);
+  const nested = (await store.listMcpInvocations(session.id)).at(-1);
+  assert.equal(nested?.error?.code, "RATE_LIMIT_QUEUE_TIMEOUT");
+  assert.doesNotMatch(nested?.error?.message ?? "", /sd_tools/u);
+});
+
+test("arxiv get_paper mirrors a paper product so declare_evidence can cite it", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `mcp-graph-getpaper-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  context.after(() => rm(dataDir, { force: true, recursive: true }));
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "token", baseUrl: "https://models.test/v1", model: "model", name: "Model", vision: false,
+  });
+  const project = await store.createProject("Graph get_paper");
+  const session = await store.createSession(project.id, "arxiv", model.id);
+  await store.updateSession(session.id, { enabledConnectorIds: ["arxiv"] });
+  const { sink, emissions } = recordingSink();
+  const citation = {
+    identifier: "2511.16108v1",
+    identifierType: "arxiv identifier",
+    label: "Arxiv 2511.16108v1: A citable preprint",
+    markdown: "[Arxiv:2511.16108v1](https://arxiv.org/abs/2511.16108v1)",
+    role: "preprint",
+    source: "arxiv",
+    url: "https://arxiv.org/abs/2511.16108v1",
+  };
+  const broker = await brokerWithGateway({
+    dataDir, store, sink,
+    serverId: "biomed", sourceId: "arxiv", toolId: "get_paper",
+    result: {
+      records: [{
+        abstract: "An abstract.",
+        authors: ["A. Author"],
+        citations: [citation],
+        contentScope: "abstract",
+        crossReferences: [],
+        fullTextRetrieved: false,
+        identifier: "2511.16108v1",
+        identifierType: "arxiv identifier",
+        peerReviewStatus: "preprint",
+        primaryCitation: citation,
+        source: "arxiv",
+        structuredData: { published: "2025-11-20T00:00:00Z", updated: "2025-11-21T00:00:00Z" },
+        title: "A citable preprint",
+        url: citation.url,
+        warnings: [],
+        year: "2025",
+      }],
+      retrievedAt: new Date().toISOString(),
+      sourceId: "arxiv",
+      toolId: "get_paper",
+      untrusted: true,
+      warnings: [],
+    } as unknown as McpToolResult,
+  });
+  const request = (toolCallId: string) => ({
+    input: { identifier: "2511.16108" },
+    projectId: project.id,
+    sessionId: session.id,
+    sourceId: "arxiv",
+    toolCallId,
+    toolId: "get_paper",
+    turnId: "turn-get-paper",
+  });
+
+  // Live path: get_paper is in the registry → a Paper product is mirrored (the
+  // pre-#2406 registry had no row, so declare_evidence found no Paper node).
+  const live = await broker.invoke(request("call-getpaper-live"));
+  assert.equal(live.result.records.length, 1);
+  assert.equal(emissions.length, 1, "live path must emit exactly one observeToolCall");
+  const liveEmission = emissions[0]!;
+  assert.equal(liveEmission.toolName, "mcp__arxiv__get_paper");
+  assert.equal(liveEmission.toolType, "search");
+  assert.equal(liveEmission.source, "arxiv");
+  assert.equal(liveEmission.resultCount, 1);
+  assert.equal(liveEmission.products.length, 1);
+  assert.deepEqual(liveEmission.products[0], {
+    productType: "paper",
+    link: "https://arxiv.org/abs/2511.16108v1",
+    title: "A citable preprint",
+    identifier: "2511.16108v1",
+    identifierType: "arxiv identifier",
+    year: "2025",
+    authors: ["A. Author"],
+    abstract: "An abstract.",
+    source: "arxiv",
+  });
+
+  // Cache path: a repeated get_paper still lands the Paper node.
+  const cached = await broker.invoke(request("call-getpaper-cache"));
+  assert.equal(cached.invocation.cache.hit, true);
+  assert.equal(emissions.length, 2, "cache-hit path must emit as well");
+  assert.deepEqual(emissions[1]!.products, liveEmission.products);
+});
+
+test("governance broker threads parentToolCallId and ptcExecutionId across live, cached, and failed invocations", async (context) => {
+  const dataDir = resolve(process.cwd(), ".tmp", `mcp-ptc-parent-${Date.now()}-${process.pid}`);
+  await mkdir(dataDir, { recursive: true });
+  const store = new SessionStore(dataDir);
+  await store.load();
+  const project = await store.createProject("PTC parent link");
+  const session = await store.createSession(project.id, "PTC", {}, {}, { allowUnconfiguredModel: true });
+  await store.updateSession(session.id, { enabledConnectorIds: ["arxiv"] });
+  const registry = createBuiltinMcpSourceRegistry();
+  const getPaper = registry.get("arxiv").manifest.tools.get_paper!;
+  const observedContexts: Array<{ parentToolCallId?: string; ptcExecutionId?: string; toolCallId: string; turnId: string }> = [];
+  let shouldFail = false;
+  const catalog: McpCatalog = {
+    loadedAt: new Date().toISOString(),
+    revision: "catalog-ptc",
+    servers: [{
+      enabled: true,
+      id: "biomed",
+      transport: "stdio",
+      tools: [{
+        description: "get_paper",
+        inputSchema: getPaper.inputSchema,
+        name: getPaper.mcpToolName!,
+        schemaHash: "get_paper",
+      }],
+    }],
+  };
+  const gateway: McpTransportClient = {
+    catalog: async () => catalog,
+    reload: async () => catalog,
+    invoke: async (req) => {
+      observedContexts.push(req.context);
+      if (shouldFail) throw new Error("upstream unavailable");
+      const response: McpInvokeResponse = {
+        attempts: [{ attempt: 1, durationMs: 1, finishedAt: new Date().toISOString(), startedAt: new Date().toISOString(), status: "succeeded" }],
+        content: [{ type: "text", text: JSON.stringify({ id: "2511.16108v1" }) }],
+        durationMs: 1,
+        isError: false,
+        requestId: req.requestId,
+        serverId: req.serverId,
+        toolName: req.toolName,
+      };
+      return response;
+    },
+  };
+  const base = registry.get("arxiv");
+  registry.upsert({
+    ...base,
+    normalizeResult: async () => ({
+      attribution: "arXiv",
+      license: "arXiv",
+      records: [],
+      retrievedAt: new Date().toISOString(),
+      sourceId: "arxiv",
+      toolId: "get_paper",
+      untrusted: true,
+      warnings: [],
+    }),
+  });
+  const broker = new McpGovernanceBroker(dataDir, store, registry, new McpSourceCatalog(registry, gateway), gateway);
+  context.after(async () => { broker.close(); store.close(); await rm(dataDir, { recursive: true, force: true }); });
+
+  const live = await broker.invoke({
+    input: { identifier: "2511.16108" },
+    parentToolCallId: "shell-call-1",
+    projectId: project.id,
+    ptcExecutionId: "ptc-exec-1",
+    sessionId: session.id,
+    sourceId: "arxiv",
+    suppressMemoryGraphMirror: true,
+    toolCallId: "ptc-call-1",
+    toolId: "get_paper",
+    turnId: "turn-ptc",
+  });
+  assert.equal(live.invocation.parentToolCallId, "shell-call-1");
+  assert.equal(live.invocation.ptcExecutionId, "ptc-exec-1");
+  assert.equal(observedContexts[0]?.parentToolCallId, "shell-call-1");
+  assert.equal(observedContexts[0]?.ptcExecutionId, "ptc-exec-1");
+
+  const cached = await broker.invoke({
+    input: { identifier: "2511.16108" },
+    parentToolCallId: "shell-call-1",
+    projectId: project.id,
+    ptcExecutionId: "ptc-exec-1",
+    sessionId: session.id,
+    sourceId: "arxiv",
+    suppressMemoryGraphMirror: true,
+    toolCallId: "ptc-call-2",
+    toolId: "get_paper",
+    turnId: "turn-ptc",
+  });
+  assert.equal(cached.invocation.cache.hit, true);
+  assert.equal(cached.invocation.parentToolCallId, "shell-call-1");
+  assert.equal(cached.invocation.ptcExecutionId, "ptc-exec-1");
+
+  shouldFail = true;
+  await assert.rejects(() => broker.invoke({
+    input: { identifier: "2511.16109" },
+    parentToolCallId: "shell-call-2",
+    projectId: project.id,
+    ptcExecutionId: "ptc-exec-2",
+    sessionId: session.id,
+    sourceId: "arxiv",
+    suppressMemoryGraphMirror: true,
+    toolCallId: "ptc-call-3",
+    toolId: "get_paper",
+    turnId: "turn-ptc",
+  }));
+
+  const stored = await store.listMcpInvocations(session.id);
+  assert.equal(stored.length, 3);
+  assert.deepEqual(
+    stored.map((item) => ({
+      toolCallId: item.toolCallId,
+      parentToolCallId: item.parentToolCallId,
+      ptcExecutionId: item.ptcExecutionId,
+      status: item.status,
+      cacheHit: item.cache.hit,
+    })),
+    [
+      { toolCallId: "ptc-call-1", parentToolCallId: "shell-call-1", ptcExecutionId: "ptc-exec-1", status: "succeeded", cacheHit: false },
+      { toolCallId: "ptc-call-2", parentToolCallId: "shell-call-1", ptcExecutionId: "ptc-exec-1", status: "succeeded", cacheHit: true },
+      { toolCallId: "ptc-call-3", parentToolCallId: "shell-call-2", ptcExecutionId: "ptc-exec-2", status: "failed", cacheHit: false },
+    ],
+  );
 });

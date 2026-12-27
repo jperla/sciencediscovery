@@ -16,7 +16,7 @@
  * The card behind a report's citation chip.
  *
  * A report cites its evidence as `[evidence1]`; pressing one opens this dialog
- * instead of leaving the document. It is the old web UI's `EvidenceModal`,
+ * instead of leaving the document. It is the previous client's `EvidenceModal`,
  * minus the memory-graph explorer: 预览 shows what the node says, and 溯源
  * answers "where did this come from" with one card per upstream source — the
  * paper, uploaded file, or web page the evidence was extracted from. There is
@@ -98,7 +98,7 @@ type LoadState =
   | { status: "unlocated" }
   | { hit: MemoryGraphHit; status: "ready" };
 
-/** The old web UI's classification of an Evidence node's `extra`: content
+/** The previous client's classification of an Evidence node's `extra`: content
  *  fields are the claim itself, everything else is a compact meta strip. */
 const CONTENT_KEYS = ["content", "source_excerpt"] as const;
 
@@ -297,7 +297,7 @@ export function MemoryCardContent({
               record's timestamp were the citation's bookkeeping, not the
               evidence: the reader already sees the content. */}
           <div className="memory-dialog-eyebrow">
-            <span className={`memory-kind-chip is-${kind}`}>{TEXT.memory.chipLabels[kind]}</span>
+            <span className={`memory-kind-chip is-${kind}`}>{TEXT.memory.chipLabels[kind === "workspace_file" ? "sourcefile" : kind]}</span>
           </div>
           <h2 className="evidence-title" title={title}>{title}</h2>
           <button aria-label={TEXT.dialog.close} className="modal-close" onClick={onClose} type="button">
@@ -525,7 +525,7 @@ function MemoryFacts({ hit }: { hit: MemoryGraphHit }) {
 type ProvenanceState =
   | { status: "loading" }
   | { message: string; recovery: ErrorRecovery; status: "error"; title: string }
-  /** Evidence follows the old web UI's 溯源 tab: what the evidence was
+  /** Evidence follows the previous client's 溯源 tab: what the evidence was
    *  extracted from, and nothing else. The claims that cite it belong to the
    *  report, not to the evidence. */
   | { sources: MemoryGraphNode[]; status: "ready" };
@@ -614,7 +614,7 @@ function PaperAbstract({ paragraphs }: { paragraphs: string[] }) {
 }
 
 /**
- * An Evidence's provenance, as the old web UI draws it: one card per upstream
+ * An Evidence's provenance, as the previous client draws it: one card per upstream
  * source, with the card's own kind label. A Paper is its title, abstract and
  * link; an uploaded file is its name and content; a web page is its title,
  * snippet and link.

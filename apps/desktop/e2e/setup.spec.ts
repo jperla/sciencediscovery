@@ -74,7 +74,7 @@ test("a workspace with no model opens the gate, and the shell waits for a tested
 
   // 测试并继续 probes the draft and writes nothing: the way in is offered
   // because the provider answered, not because a profile was saved.
-  await expect(page.getByText("✓ 基础检查通过", { exact: false })).toBeVisible();
+  await expect(page.getByText("✓ 连接成功", { exact: false })).toBeVisible();
   await expect(enter).toBeVisible();
   expect(providerOrModelWrites()).toEqual([]);
   expect(draftProbes()).toHaveLength(1);
@@ -106,6 +106,7 @@ test("a workspace with no model opens the gate, and the shell waits for a tested
   expect(savedProfileTests()).toHaveLength(0);
   await expect(page.getByText("科研会话", { exact: true })).toBeVisible();
   await expect(page.getByText("ScienceDiscovery", { exact: true })).toBeVisible();
-  await expect(page.getByText("自定义网关", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "选择模型", exact: true })).toHaveText("自定义网关 · demo-model");
   expect(mock.state.overrides.modelId).toBe("model-1");
+  expect(mock.state.models.find(model => model.id === mock.state.overrides.modelId)?.model).toBe("demo-model");
 });

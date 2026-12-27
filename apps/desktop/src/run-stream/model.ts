@@ -13,9 +13,13 @@
 // limitations under the License.
 
 import type {
+  ModelInputMetrics,
   ChatMessage,
+  ClientTurnOrigin,
   ComposerReference,
+  PermissionAction,
   PermissionRequest,
+  PlanSnapshot,
   SessionRunBlockedReason,
   SessionRunEndedOn,
   SessionRunStatus,
@@ -23,6 +27,25 @@ import type {
   ToolTrace,
   WorkspaceFile,
 } from "../api/types.js";
+
+/** Frames whose stored age is at most this are still considered live. The
+ *  server writes `age:` at frame-write time; a live frame is normally a few
+ *  milliseconds old, while a replay of an old record is minutes old. */
+export const LIVE_PROGRESS_AGE_MS = 5_000;
+
+/** Whether a progress frame is live rather than a replay of an old record.
+ *  A missing age is a live frame from a writer that did not send one. */
+export function isLiveProgressAge(ageMs: number | undefined): boolean {
+  return ageMs === undefined || ageMs <= LIVE_PROGRESS_AGE_MS;
+}
+
+/** The lead Agent's plan-store id.
+ *
+ *  The service creates the main run's plan store as `"main"` and a subagent's
+ *  under `"subagent:<id>"`; both publish `plan.updated` on the same run stream.
+ *  The live fold line describes the run itself, so only the lead snapshot may
+ *  become its plan stage. `apps/web` already relies on the same id. */
+export const LEAD_AGENT_ID = "main";
 
 /** One model invoke attempt's visible text. A turn can hold several: the model
  *  may be re-invoked after a tool call, and each attempt gets its own
@@ -90,19 +113,40 @@ export interface PermissionEntry {
 }
 
 /**
- * A sandbox network authorization Full access auto-approved for one execution.
+ * One action an approval mode auto-approved for an execution.
  *
- * No card was shown, so without this record the transcript would never say
- * which hosts one execution could reach. It is keyed by the authorization id,
- * so the live event and its replay keep one line.
+ * Always Allow publishes sandbox egress (hosts/purpose); Auto publishes the
+ * read-only decision with its action and reason. Keyed by authorization id, so
+ * the live event and its replay keep one entry.
  */
-export interface AutoAuthorizedNetwork {
+export interface AutoAuthorizedAction {
+  action?: PermissionAction;
   agentId: string;
   authorizationId: string;
+  /** The command or arguments the policy examined, when the source recorded them. */
+  command?: string;
   executionId: string;
-  hosts: string[];
-  purpose: string;
-  runnerId: string;
+  hosts?: string[];
+  purpose?: string;
+  reason?: string;
+  resource?: string;
+  runnerId?: string;
+}
+
+/** One model-client boundary measurement persisted as `model.input`. */
+export type ModelInputObservation = {
+  agentId: string;
+  metrics: ModelInputMetrics;
+};
+
+/** One unrecognised run-stream event type, aggregated for the status strip. */
+export interface UnknownEventKind {
+  /** Normalized event type name, bounded so a malformed frame cannot bloat the UI. */
+  type: string;
+  count: number;
+  /** Stream sequence of the first and latest occurrence, when the frame carried one. */
+  firstSequence?: number;
+  lastSequence?: number;
 }
 
 /**
@@ -139,6 +183,52 @@ export interface RunStreamState {
   /** `run.completed.message.content` — the persisted answer, which outranks
    *  anything assembled from deltas. */
   finalContent?: string;
+  /**
+   * The server's effective no-progress bound for this run (#1630).
+   *
+   * Published on `run.started`, where `0` means the bound is disabled and an
+   * absent value means the record predates the field. The live transcript uses
+   * it as the real "expected" side of elapsed-vs-expected; it never turns it
+   * into an ETA or a percentage.
+   */
+  idleTimeoutMs?: number;
+  /**
+   * Whether the server has paused the run's no-progress idle deadline while it
+   * waits on something outside the run (#1630). The quiet-time note is hidden
+   * while this is true so a paused budget is never shown as overdue.
+   */
+  idleDeadlinePaused?: boolean;
+  /**
+   * When this client last received a real progress event for the live run.
+   *
+   * Deliberately not set by `reduceRunStream`: a replay would then claim the
+   * moment of replay as progress. `use-workspace` stamps it only on the live
+   * stream, and only for events that report model/tool work rather than a
+   * status or title refresh.
+   */
+  lastProgressAt?: number;
+  /**
+   * Whether the last progress frame was live rather than replayed.
+   *
+   * A reopen replays the main stream but not tool/subagent substreams, so all
+   * it can show for a still-working tool is the old `tool.started` frame. The
+   * parent-budget note must wait for a genuinely live frame before it claims a
+   * quiet tool is overdue. Absent means the record predates the field.
+   */
+  lastProgressWasLive?: boolean;
+  /**
+   * The newest `plan.updated` snapshot for the run's lead Agent. Its
+   * in-progress item is one of the real stages the live line can name (#1630).
+   * A subagent's plan snapshot shares the stream but never becomes this.
+   */
+  plan?: PlanSnapshot;
+  /**
+   * The newest model turn the server announced with `agent.phase` (#1630).
+   *
+   * The reducer keeps it so a model-only stretch can say 第 N 轮 instead of
+   * repeating the same planning sentence for the whole run.
+   */
+  phaseTurn?: number;
   /**
    * When the run ended, and when it began — epoch milliseconds, taken from the
    * `SessionRun` snapshots the `run.queued` and `run.status` events carry. Their
@@ -185,7 +275,7 @@ export interface RunStreamState {
   lastSequence?: number;
   modelName?: string;
   /** Every sandbox network grant Full access auto-approved, oldest first. */
-  autoAuthorizedNetworks: AutoAuthorizedNetwork[];
+  autoAuthorizedActions: AutoAuthorizedAction[];
   /** Every authorization request this run raised, oldest first. */
   permissions: PermissionEntry[];
   /**
@@ -218,6 +308,16 @@ export interface RunStreamState {
    *  is what keeps it visible in the transcript from the moment its turn
    *  begins rather than from the moment the answer lands. */
   prompt?: string;
+  /** The structured context references the prompt above was sent with, as
+   *  the run snapshot carries them. The leading row draws these chips before
+   *  the server persists the message; the persisted message takes over once
+   *  it exists. */
+  promptReferences?: ComposerReference[];
+  /** The client's own automatic continuation that sent this run, when nobody
+   *  typed the `prompt`. The leading row above draws the question as the
+   *  reader's own; a continuation has to wait for its marked message instead of
+   *  impersonating the reader while the turn is only queued. */
+  clientOrigin?: ClientTurnOrigin;
   /** The persisted message the question became, as the run's own snapshot
    *  names it. While absent the question has no row of its own in the
    *  transcript, so the `prompt` above is drawn as the leading user row;
@@ -230,13 +330,17 @@ export interface RunStreamState {
   /** True once a terminal `run.status` arrived, or the stream ended. */
   terminal: boolean;
   turns: AssistantTurn[];
+  /** Model-input measurements (`model.input`), oldest first — folded so they are not unknown; not rendered in the transcript. */
+  modelInputs: ModelInputObservation[];
   /** Events this version does not render, counted rather than swallowed. */
   unknownEvents: number;
+  /** Unrecognised events grouped by type, in first-seen order (bounded). */
+  unknownEventKinds: UnknownEventKind[];
 }
 
 export function emptyRunStream(): RunStreamState {
   return {
-    autoAuthorizedNetworks: [],
+    autoAuthorizedActions: [],
     continuedTurns: 0,
     droppedEvents: 0,
     evolveRunsCreated: 0,
@@ -244,8 +348,10 @@ export function emptyRunStream(): RunStreamState {
     pendingResponses: {},
     permissions: [],
     terminal: false,
+    modelInputs: [],
     turns: [],
     unknownEvents: 0,
+    unknownEventKinds: [],
   };
 }
 

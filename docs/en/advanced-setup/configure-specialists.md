@@ -8,9 +8,7 @@ Specify the role's input, judgments, and output. This example checks data rather
 
 ## 2. Create the role
 
-In Desktop, open **Settings → Specialists** and choose **Add specialist**. In
-the legacy Web UI, open **System settings → Specialists** and choose the
-new-role action. Enter a name, description, and instructions:
+In Desktop, open **Specialists** in the left rail and choose **Add specialist**. Enter a name, description, and instructions:
 
 | Field | Example |
 | --- | --- |
@@ -34,32 +32,27 @@ Record limitations when information is insufficient. Do not infer treatment effe
 
 Select only needed connectors. For a private data interface, follow the [custom MCP guide](configure-custom-mcp.md), test it, then return to select it for the role.
 
-The capability mode is chosen in the Desktop **Settings → Specialists** form.
-Specific capability selection is exclusive: a Session bound to the role uses
-only the connectors and skills listed there, intersected with installed and
-enabled sources, and choosing specific with nothing selected means none. Session
-Skill Libraries are not applied while the role is specific, though a library
-explicitly attached to one message still is. Full access keeps the Session's
-set and may add the role's own. In the Web composer, the Session's own sources
-are listed as not applied and cannot be toggled while such a role is bound, so
-the connector count matches what the next run uses. The API writes this explicitly as
-`capabilityAccess: "specific" | "all"`. Records created before that field
-existed are read as `specific` when either list is non-empty, and as `all` when
-both are empty.
+Open the role form from **Specialists** in the Desktop left rail, then choose **Use all capabilities** or **Choose available capabilities** under **Capabilities**. Choosing available capabilities is exclusive: a Session bound to the role uses only the skills and connectors chosen through **Configure skills** and **Configure MCP services**, intersected with installed and enabled sources; selecting nothing means none, and anything not chosen here stays unavailable to the role even when the Session enables it. **Use all capabilities** keeps the Session's sources and may add the role's own. The API writes the mode as `capabilityAccess: "specific" | "all"`. Records created before that field existed are read as `specific` when either list is non-empty, and as `all` when both are empty.
 
-Built-in roles are all `all`: binding one adds its own skill to the Session and
-inherits the Session's connectors and Skill Libraries rather than replacing
-them. Exclusivity is a choice for a custom role, where the Desktop form sets the
-mode. The legacy Web specialist editor has no mode control, so a new role created
-there is `all`; a role loaded there keeps the mode it was stored with.
+All built-in roles use **Use all capabilities** (`all`): binding one adds its own skill to the Session and inherits the Session's connectors and skills rather than replacing them. Exclusivity is a choice for a custom role, where the Desktop form sets the mode.
 
-Where the editor supports per-role skill selection, select `code-engineer`. With the JiuwenSwarm backend, the editor instead explains that Swarm manages skills; it does not provide the same checkboxes. Check availability in the JiuwenSwarm view under **Skills**. Do not assume hidden settings have taken effect.
+In **Configure skills**, select the skills you need, such as `code-engineer`; filter the source with **All skills**, **My skills**, or **Official skills**. If a required skill is not listed, first check that it is installed and enabled under **Skills** in the left rail. Do not assume hidden settings have taken effect.
 
-Save the role. Custom and built-in roles offer enable/disable controls, including bulk actions. Disabling hides the role from new choices and keeps its configuration. Existing session bindings remain visible and marked Disabled; choose None in session settings to stop applying that role in subsequent turns. Built-in roles remain read-only otherwise; create a custom role to change a preset responsibility rather than editing a built-in entry. Automatic review remains a per-session setting.
+Save the role. Custom and built-in roles offer enable/disable controls, including bulk actions. Disabling hides the role from new choices and keeps its configuration. Existing session bindings remain visible and marked Disabled; choose None in session settings to stop applying that role in subsequent turns. Built-in roles remain read-only otherwise; create a custom role to change a preset responsibility rather than editing a built-in entry. Automatic review remains controlled by **Session settings**.
+
+For a native role that must use only a checker, the Specialist API accepts
+`allowedTools: ["mcp__<source-id>__<tool-id>"]`. This ceiling is independent of
+connector/skill access. A delegated task can narrow it but cannot add tools.
+Updates preserve it when omitted; `null` removes it; `[]` allows no tools.
+There is currently no form control for this field. Supply the full checker input
+in the task: a checker-only role cannot read a file path instead of supplied text.
+Hyperbot requires its model gateway to enforce the ceiling and rejects
+allowlisted work on its fixed route. External Codex, Claude Code and ACP
+runtimes cannot be combined with this field.
 
 ## 3. Verify it in a session
 
-Create a Session, upload a small CSV you are authorized to use, select the role in the Session's Specialist selector, and ask: “Check this file's data quality and deliver the checking script and results.”
+Create a Session, upload a small CSV you are authorized to use, select the role under **Experts** in **Session settings**, and ask: “Check this file's data quality and deliver the checking script and results.”
 
 Confirm that execution records show actual file reading, then open the script and results in the artifacts area. If no code ran, inspect model tool support, environment readiness, and approvals. If a source is unavailable, inspect connector configuration. A role label alone does not establish successful work.
 
@@ -74,7 +67,7 @@ Use the trial to improve the description, instructions, and resource scope, then
 
 ## Codex Specialist runtime
 
-Select **Codex** in the Desktop form's runtime picker, or create a custom
+Select **Codex** under **Runtime** in the Specialist form, or create a custom
 Specialist through `POST /api/specialists`:
 
 ```json
@@ -107,7 +100,7 @@ The **Connect Codex to continue** card is the fallback configuration surface.
 Enter the API key only there; never put secrets in chat or Specialist instructions.
 The card also lets you disable native fallback before Codex starts. Keys use the
 authenticated secret endpoint, encrypted separately and scoped to the Session;
-Always-allow cannot supply a key. API-key authentication is supported; host
+Full access cannot supply a key. API-key authentication is supported; host
 ChatGPT OAuth state is never imported. Setup waits count toward the deadline.
 
 The pinned Codex CLI runs inside the Runner's Bubblewrap/seccomp launch profile,

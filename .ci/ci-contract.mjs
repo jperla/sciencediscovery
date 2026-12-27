@@ -34,19 +34,18 @@ export const defaultRepositoryRoot = resolve(dirname(fileURLToPath(import.meta.u
 
 const layerEntryPoints = {
   "ci:l1": "node test/support/tagged/shared.mjs run --profile l1 --slice l1",
-  "ci:e2e": "node test/support/tagged/shared.mjs run --slice e2e",
+  "ci:e2e": "node .ci/run-desktop-e2e.mjs mocked",
   "ci:st": "node .ci/run-layer.mjs st",
   "ci:ut": "node .ci/run-layer.mjs ut",
 };
 
 /**
- * The one runner every hermetic layer calls. `st-real` and `st-npu` are the
- * explicitly opt-in live layers and drive their own scripts; everything the
- * merge gate runs is a slice of the shared plan and nothing else, which is
- * what stops a second, hand-written list of cases from coming back.
+ * The one runner every hermetic layer calls. `st-npu` runs the opt-in `npu`
+ * policy of that same plan, so it obeys the rule below too; only `st-real`
+ * still drives its own script, which is why it alone is exempt.
  */
 const sharedRunner = "test/support/tagged/shared.mjs";
-const optInLayers = new Set(["st-npu", "st-real"]);
+const optInLayers = new Set(["st-real"]);
 const testSourcePattern = /\.test\.(?:mjs|cjs|js|jsx|ts|tsx)$/;
 const skippedDirectories = new Set(["node_modules", "dist", "build", ".venv", "__pycache__"]);
 
@@ -207,8 +206,8 @@ export async function utContractProblems(catalog = defaultCatalog, repositoryRoo
   }
 
   // The entry points every pipeline calls run that same selector, so a local
-  // run and CI cannot end up on different sets. E2E skips the layer wrapper:
-  // run-e2e.sh already owns that layer's run.log.
+  // run and CI cannot end up on different sets. Desktop browser suites use
+  // their own runner and result format.
   const scripts = await repositoryScripts(repositoryRoot);
   for (const [name, command] of Object.entries(layerEntryPoints)) {
     if (!(name in scripts)) problems.push(`script ${name} is missing`);

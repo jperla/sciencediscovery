@@ -24,12 +24,18 @@ export interface CasObjectRef {
 }
 
 export interface ExecutionRun {
+  /** Immutable file tree in the API's local VersionStore. Historical runs may omit it. */
+  workspaceSnapshot?: import("./environment.js").ScientificExecutionResult["workspaceSnapshot"];
   /** Canonical immutable shell context/result digest; rejects conflicting recovery commits. */
   resultDigest?: string;
   /** Historical runs recorded the accelerator device used, if any. */
   accelerator?: Record<string, unknown> | null;
   /** Historical runs may still record direct-v2 / systemd modes from older runners. */
   cgroupMode: "none" | "direct-v2" | "systemd-system" | "systemd-user" | "unavailable";
+  /** Effective CPU cores bound for this execution; absent when unrestricted or historical. */
+  assignedCpuCores?: number;
+  /** Effective CPU affinity list recorded for this execution; absent when unrestricted or historical. */
+  cpuAffinity?: string;
   code: CasObjectRef;
   createdFiles: string[];
   /** Historical runs created before managed environments may contain null. */
@@ -90,9 +96,11 @@ export interface ExecutionRun {
   toolVersion: string;
   turnId: string;
   /**
-   * Sandbox-internal working directory the runner reported (e.g.
-   * `/workspace/subdir`). Historical runs recorded the placeholder
-   * `workspace`; `unavailable` marks runs that failed before execution.
+   * Working directory the runner reported: `/workspace/subdir` where the
+   * sandbox mounts the workspace there, and the workspace's host path under
+   * Seatbelt, which mounts nothing (#2071). Historical runs recorded the
+   * placeholder `workspace`; `unavailable` marks runs that failed before
+   * execution.
    */
   workingDirectory: string;
 }
@@ -446,17 +454,46 @@ export interface ReviewerAuditTask {
   toolCallId: string;
 }
 
-/** Bounded, structured review output that can be safely handed to the lead Agent. */
+/** Whether completed review feedback reached the lead Agent's model input. */
+export type ReviewFeedbackDeliveryStatus = "deferred" | "dropped" | "injected";
+
+/**
+ * Persistent delivery decision for one completed review batch. Every batch ends
+ * with one of these records so a ready record that never reached a model has an
+ * explicit, inspectable reason.
+ */
+export interface ReviewFeedbackDelivery {
+  decidedAt: string;
+  reason:
+    | "live_run_waiting_for_turn_boundary"
+    | "policy"
+    | "run_ended_before_consumption"
+    | "run_not_live"
+    | "run_ended_before_injection"
+    | "run_start"
+    | "run_suspended"
+    | "turn_boundary";
+  runId?: string;
+  status: ReviewFeedbackDeliveryStatus;
+}
+
+/**
+ * Structured review output handed to the lead Agent. Every finding is persisted
+ * (per-field bounded); the prompt renderer caps the visible list and reports
+ * the omitted counts explicitly.
+ */
 export interface ReviewFeedback {
   artifactVersionIds: string[];
   consumedAt?: string;
   createdAt: string;
+  /** Final/most recent delivery decision; absent only on legacy rows. */
+  delivery?: ReviewFeedbackDelivery;
   feedbackFingerprint: string;
   id: string;
   /** Legacy metadata; newly completed reviews are always read-only. */
   policy: ReviewerFeedbackPolicy;
   reviewIds: string[];
-  /** Capped, location-preserving findings safe to hand to the lead Agent. */
+  /** Complete location-preserving findings in critical-first order; display capping happens at render time. */
   findings: Array<Pick<ArtifactReviewFinding, "code" | "evidenceRefs" | "message" | "severity">>;
   sessionId: string;
   status: "consumed" | "dismissed" | "ready";
@@ -504,6 +541,10 @@ export interface ExecutionFileLines {
 /** One execution record as the read route answers it: the stored record plus
  *  the line counts of the files it wrote, keyed by each file's workspace path. */
 export interface SessionExecutionRun extends ExecutionRun {
+  /** Whether each path the execution wrote is still in the Session workspace,
+   *  from its live provenance record. A path omitted here is unknown (an older
+   *  server), not absent. */
+  existingFiles?: Record<string, boolean>;
   lineChanges?: Record<string, ExecutionFileLines>;
   /** The run's net change to each file it wrote, over the same span the file
    *  comparison opens. A run that writes a file twice shows one change here. */

@@ -1,6 +1,6 @@
 # Dynamic context assembly
 
-This page describes the **native Node executor**. The default JiuwenSwarm executor owns its model history, compaction and dynamic context; these native assembly modes are not a switch for JiuwenSwarm. See [Agent backends](../reference/agent-backends.md).
+This page describes the **native Node executor**. The JiuwenSwarm and Hyperbot executors own their model history, compaction and dynamic context; these native assembly modes are not a switch for them. See [Agent backends](../reference/agent-backends.md).
 
 ScienceDiscovery assembles model context entirely inside the Node process.
 `packages/runtime-core` depends only on the stable `ContextAssembler` port;
@@ -84,13 +84,15 @@ Delegation, Artifact, Review, and Memory runtime state. Identity, Governance,
 and RunContract sections are protected and cannot be silently truncated.
 
 Skill bodies continue to use progressive disclosure. The stable System Prompt
-contains only the selected Skill catalog. The complete body enters context
-once through the canonical `read_skill` result; dynamic assembly does not copy
-it into the System Prompt. A durable Skill reference records the frozen
-revision. If compaction removes the original result, the runtime data channel
-marks the instructions unavailable so the Agent can call `read_skill` again.
-Deferred MCP tools remain absent until ToolRegistry promotion and appear in
-the next model turn.
+contains only the selected Skill catalog. The complete body enters context only
+through a complete instruction read — the `read_skill` result or a full
+`read_file` of `<package_path>/SKILL.md` — and dynamic assembly does not copy it
+into the System Prompt. A durable Skill reference records the frozen revision
+and staged package path. If compaction removes or truncates the original result,
+the runtime data channel marks the instructions unavailable and the reminder
+directs the Agent to reload them (`read_file` on `<package_path>/SKILL.md`, or
+`read_skill` when no package path is advertised). Deferred MCP tools remain
+absent until ToolRegistry promotion and appear in the next model turn.
 
 ## Durable state and authority
 
@@ -104,11 +106,11 @@ tool calls and their matching tool results before compaction.
 | --- | --- | --- |
 | Goal/constraints | immutable RunContract | protected RunContract section; structured snapshot retained by the store |
 | Plan | `update_plan` whole-snapshot replacement | protected `plan_state` system section |
-| Skill activation | `read_skill` | hidden `active_skills` reference/reminder; never a second Skill body |
+| Skill activation | `read_skill` or a full `read_file` of `<package_path>/SKILL.md` | hidden `active_skills` reference/reminder; never a second Skill body |
 | Delegation | `task` | hidden bounded `delegations` data message |
 | Artifact | download, extraction, and `declare_artifact` | hidden bounded `artifacts` data message |
 | Review | `review_checkpoint`, `trace_provenance` | hidden bounded `reviews` data message |
-| Memory | `query_graph`, `declare_evidence`, `declare_claim` | hidden bounded `memory` data message |
+| Memory | `query_graph`, `declare_evidence`, `declare_claim`, `declare_claims_batch` | hidden bounded `memory` data message |
 
 System sections contain only runtime authority and stable capability policy.
 Tool/model-derived observations use hidden user messages marked
@@ -167,7 +169,7 @@ All configured values are positive integers:
 | `SCIENCE_AGENT_CONTEXT_CONTRIBUTED_MESSAGE_BUDGET_CHARS` | `100000` | Total string content in contributed messages |
 | `SCIENCE_AGENT_CONTEXT_MAX_CONTRIBUTED_MESSAGES` | `50` | Maximum contributed messages |
 | `SCIENCE_AGENT_CONTEXT_MODEL_MAX_TOKENS` | resolved model context; `131072` fallback | Optional override for model context capacity, including reserved output |
-| `SCIENCE_AGENT_CONTEXT_OUTPUT_RESERVE_TOKENS` | model policy `maxTokens` (`16384` by default) | Capacity kept free for the next model response |
+| `SCIENCE_AGENT_CONTEXT_OUTPUT_RESERVE_TOKENS` | model policy `maxTokens` (`65536` by default) | Capacity kept free for the next model response |
 | `SCIENCE_AGENT_CONTEXT_COMPACTION_PRESSURE_PERCENT` | `80` | Start history pressure handling at this percentage of the effective model input limit |
 | `SCIENCE_AGENT_CONTEXT_COMPACTION_RETAIN_PERCENT` | `16` | Recent canonical-history suffix retained verbatim during summarization; must be below pressure percent |
 | `SCIENCE_AGENT_CONTEXT_COMPACTION_TOOL_PREVIEW_BYTES` | `2048` | Total head/tail bytes retained when a stored tool result is compacted |
@@ -217,12 +219,19 @@ replace history with a larger summary.
 
 If a Provider nevertheless rejects the request as a context-window overflow,
 its adapter normalizes that error. Runtime Core asks the Assembler for one
-forced pressure pass and retries the same LLM turn exactly once. A second
-overflow is surfaced; it cannot create an unbounded retry loop.
+forced pressure pass and retries the same LLM turn exactly once. The
+Assembler's own model-aware budget rejection enters the same one-time recovery
+path; a second overflow is surfaced and cannot create an unbounded retry loop.
+The trace records the effective window, output reserve, their sources, and the
+input estimate; each persisted `model.usage` record carries the same figures
+alongside the provider-billed input and the estimate deviation.
 
-The built-in `ConservativeTokenEstimator` intentionally overestimates mixed
-Chinese/English scientific text. A Model Provider can inject an exact tokenizer
-through the `TokenEstimator` interface without changing the Assembler.
+The built-in `ConservativeTokenEstimator` is intentionally provider-neutral:
+ASCII text (English prose, JSON tool schemas, source code) is estimated at
+about four characters per token, and non-ASCII text such as Chinese at one
+token per code point, so Chinese-heavy input is not under-counted. A Model
+Provider can inject an exact tokenizer through the `TokenEstimator` interface
+without changing the Assembler.
 
 ## Context trace
 

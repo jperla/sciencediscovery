@@ -7,7 +7,7 @@ import type { ExecutionOwner } from "@sciencediscovery/schema";
 
 export interface AgentNotification extends ExecutionOwner {
   id: string;
-  kind: "execution" | "timer";
+  kind: "execution" | "timer" | "background";
   sourceId: string;
   message: string;
   createdAt: number;
@@ -147,16 +147,22 @@ export class AgentNotifications {
 
   unread(owner: ExecutionOwner, limit = 100): AgentNotification[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error("Notification page must contain 1-100 entries");
+    return this.readUnread(owner, limit);
+  }
+
+  private readUnread(owner: ExecutionOwner, limit: number, executionIds?: readonly string[]): AgentNotification[] {
     return this.db.prepare(`SELECT * FROM agent_notifications WHERE session = ? AND agent = ? AND read_at IS NULL
-      ORDER BY created, id LIMIT ?`).all(owner.sessionId, owner.agentId, limit).map((row) => ({
+      ${executionIds ? "AND kind = 'execution' AND source IN (SELECT value FROM json_each(?))" : ""}
+      ORDER BY created, id LIMIT ?`).all(owner.sessionId, owner.agentId,
+        ...(executionIds ? [JSON.stringify(executionIds)] : []), limit).map((row) => ({
         id: String(row.id), sessionId: String(row.session), agentId: String(row.agent),
         kind: row.kind as AgentNotification["kind"], sourceId: String(row.source), message: String(row.message), createdAt: Number(row.created),
       }));
   }
 
-  prepareDelivery(owner: ExecutionOwner): NotificationBatch | undefined {
+  prepareDelivery(owner: ExecutionOwner, executionIds?: readonly string[]): NotificationBatch | undefined {
     if (!this.canWakeAgent(owner)) return undefined;
-    const notifications = this.unread(owner);
+    const notifications = executionIds ? this.readUnread(owner, -1, executionIds) : this.unread(owner);
     return notifications.length ? { ...owner, epoch: this.gate(owner.sessionId).epoch, agentEpoch: this.agentGate(owner).epoch, notifications } : undefined;
   }
 
@@ -200,13 +206,27 @@ export class AgentNotifications {
       .run(owner.sessionId, owner.agentId, executionId);
   }
 
-  complete(owner: ExecutionOwner, executionId: string, message: string): void {
+  complete(owner: ExecutionOwner, executionId: string, message: string, options: { silent?: boolean } = {}): void {
     this.transaction(() => {
-      this.insert(owner, "execution", executionId, message);
+      this.insert(owner, "execution", executionId, message, options.silent === true);
+      if (options.silent === true) {
+        // If a retained notice already existed, it must stay read as well.
+        this.db.prepare("UPDATE agent_notifications SET read_at = coalesce(read_at, ?) WHERE session = ? AND agent = ? AND kind = 'execution' AND source = ?")
+          .run(this.clock(), owner.sessionId, owner.agentId, executionId);
+      }
       // A completion supersedes a reminder for the same execution, not unrelated timers.
       this.db.prepare("UPDATE agent_timers SET state = 'cancelled' WHERE session = ? AND agent = ? AND execution = ? AND state = 'pending'")
         .run(owner.sessionId, owner.agentId, executionId);
     });
+  }
+
+  /** A background task reached its terminal condition. One notice per target
+   *  id; callers that can fire more than once rely on that uniqueness. */
+  background(owner: ExecutionOwner, sourceId: string, message: string): void {
+    // An archived Session is read-only and must not collect new background
+    // completion notices (they would otherwise survive a later restore).
+    if (this.archived(owner.sessionId)) return;
+    this.insert(owner, "background", sourceId, message);
   }
 
   /**
@@ -264,8 +284,9 @@ export class AgentNotifications {
     return message;
   }
 
-  private insert(owner: ExecutionOwner, kind: AgentNotification["kind"], source: string, message: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO agent_notifications(id, session, agent, kind, source, message, created) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(randomUUID(), owner.sessionId, owner.agentId, kind, source, this.validateMessage(message), this.clock());
+  private insert(owner: ExecutionOwner, kind: AgentNotification["kind"], source: string, message: string, silent = false): void {
+    const now = this.clock();
+    this.db.prepare("INSERT OR IGNORE INTO agent_notifications(id, session, agent, kind, source, message, created, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(randomUUID(), owner.sessionId, owner.agentId, kind, source, this.validateMessage(message), now, silent ? now : null);
   }
 }

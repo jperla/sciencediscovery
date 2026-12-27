@@ -44,7 +44,12 @@ export interface McpFailureEnvelope {
   retryAfterMs?: number;
   exception?: string;
   phase?: string;
-  /** Present only for a timeout; other failures must not carry it. */
+  /** HTTP method the failed request used, when the producer knows it. */
+  method?: string;
+  /** Present only for a timeout; other failures must not carry it. Records the
+   * budget that actually limited the call in seconds: the configured per-call
+   * ceiling, or the smaller remaining invocation deadline when the deadline was
+   * tighter or a retry narrowed it. */
   budgetS?: number;
   toolId?: string;
   message?: string;
@@ -112,10 +117,14 @@ export interface McpInvocation {
   mcpServerId?: string;
   mcpToolName?: string;
   normalizedResult?: CasObjectRef;
+  /** Owning model-level tool call (e.g., `run_shell`) for nested PTC calls. */
+  parentToolCallId?: string;
   permissionAuthorizationId?: string;
   /** @deprecated Legacy audit reference retained for persisted invocations. */
   permissionGrantId?: string;
   projectId: string;
+  /** Per-execution PTC bridge identifier when invoked from `run_shell`. */
+  ptcExecutionId?: string;
   /** Time spent waiting for a rate-limit slot before the upstream call started. */
   queueWaitMs?: number;
   rawResponse?: CasObjectRef;
@@ -135,7 +144,9 @@ export interface McpInvocation {
 export interface McpInvokeRequest {
   arguments: JsonValue;
   context: {
+    parentToolCallId?: string;
     projectId: string;
+    ptcExecutionId?: string;
     sessionId: string;
     toolCallId: string;
     turnId: string;

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 /**
- * The artifact behind a citation chip, shown the way the old web UI showed it:
+ * The artifact behind a citation chip, shown the way the previous client showed it:
  * a dialog in the middle of the window with the version picker and the download
  * in its header, and 预览 / 溯源 as its two tabs.
  *
@@ -26,16 +26,15 @@
  * graph), neither of which this window has somewhere to open.
  */
 
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 
 import type { ApiClient } from "../api/client.js";
 import { listArtifactReviews, listReviewerAuditTasks, requestReview } from "../api/reviewer.js";
 import {
-  listArtifactOutputs,
-  listArtifactVersions,
   listSessions,
   readArtifactProvenance,
+  readArtifactRecord,
   type DocumentBytes,
 } from "../api/sessions.js";
 import type {
@@ -51,13 +50,21 @@ import type {
 import { artifactName } from "../app/artifact-labels.js";
 import { readCachedDocument } from "../app/document-cache.js";
 import { documentPayload } from "../app/document-payload.js";
+import { documentKind } from "../app/preview-kind.js";
+import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from "../app/reading-anchor.js";
 import type { PreviewSlot } from "../app/preview-tabs.js";
 import { formatStamp, TEXT } from "../text.js";
-import { useTopmostEscape } from "./use-dialog-escape.js";
+import { useDialogFocusTrap } from "./use-dialog-focus-trap.js";
+import { useTopmostKeys } from "./use-dialog-escape.js";
+import { useRestoreFocus } from "./use-restore-focus.js";
 import { DocumentPreview } from "./DocumentPreview.js";
+import { FullscreenIcon } from "./FullscreenIcon.js";
+import { ReaderFontControls, readerFontStyle, useReaderFont } from "./ReaderFontControls.js";
 import { ReviewArtifactBody } from "./reviewer/ReviewCard.js";
 
 interface Props {
+  /** Where the focus goes when what opened this is gone. */
+  restoreFocus?: () => HTMLElement | null | undefined;
   client: ApiClient;
   onClose: () => void;
   /**
@@ -130,11 +137,19 @@ function downloadDocument(name: string, bytes: DocumentBytes): void {
   const anchor = document.createElement("a");
   anchor.download = name;
   anchor.href = url;
+  anchor.style.display = "none";
+  document.body.append(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  // Chromium/Electron consumes blob URLs asynchronously after the click.
+  // Revoking in the same task can cancel the download before it starts.
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+    anchor.remove();
+  }, 60_000);
 }
 
 export function ArtifactDialog({
+  restoreFocus,
   client,
   onClose,
   onOpenArtifact,
@@ -163,6 +178,11 @@ export function ArtifactDialog({
   /** The checkpoint this tab asked to re-review, until its task leaves the queue. */
   const [reviewQueued, setReviewQueued] = useState<string>();
   const [expanded, setExpanded] = useState(false);
+  /** Whether the preview is stretched over the window. Escape leaves this mode
+   *  before it closes the dialog, and the reader's place is kept by content. */
+  const [fullscreen, setFullscreen] = useState(false);
+  /** The reader's type size, shared with the right panel through the store. */
+  const [readerFont, setReaderFont] = useReaderFont(fullscreen);
   const [attempt, setAttempt] = useState(0);
   /** The scrolling body. Each tab is a page of its own, so 溯源 opens at its
    *  first line even when the reader had read the preview a few screens down;
@@ -170,9 +190,18 @@ export function ArtifactDialog({
    *  keeps its scroll offset across a content swap, which is what put the
    *  provenance record halfway down its own page. */
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Tab stays inside the document while it is open (#1745).
+  const panel = useRef<HTMLElement>(null);
   useEffect(() => {
     if (bodyRef.current !== null) bodyRef.current.scrollTop = 0;
   }, [mode, versionId]);
+  /** The reader's place when the mode starts or ends; the body is wrapped
+   *  again at the other width, so the same offset would name another place. */
+  const anchor = useRef<ReadingAnchor<Element> | undefined>(undefined);
+  const toggleFullscreen = (): void => {
+    anchor.current = bodyRef.current === null ? undefined : captureReadingAnchor(bodyRef.current);
+    setFullscreen((value) => !value);
+  };
   /** Re-reads the version's record without touching the selection. */
   const [provenanceAttempt, setProvenanceAttempt] = useState(0);
 
@@ -180,29 +209,52 @@ export function ArtifactDialog({
   // thing Escape should leave; the viewer handles it, so the dialog stands
   // back until the document is back to its box. The card a citation opens over
   // this dialog is above it too, and takes the key first for the same reason:
-  // the reader goes back one surface at a time.
-  useTopmostEscape(onClose, !expanded);
+// the reader goes back one surface at a time. Inside the dialog the reading
+  // mode is one layer: the first Escape leaves it, the second closes the
+  // dialog, and the shortcut toggles it only on the preview tab.
+  useTopmostKeys(
+    {
+      onEscape: fullscreen ? toggleFullscreen : onClose,
+      onShortcut: mode === "preview" ? toggleFullscreen : undefined,
+    },
+    !expanded,
+  );
+  useRestoreFocus(restoreFocus);
+  useDialogFocusTrap(panel, { initial: "panel" });
+
+  // The reading mode belongs to 预览: the other tabs draw pages of their own,
+  // and the header control that leaves the mode is only there on the preview.
+  useEffect(() => {
+    if (mode !== "preview" && fullscreen) setFullscreen(false);
+  }, [fullscreen, mode]);
+
+  // The body has its new width by now, so the reader's place is put back
+  // before anything is painted.
+  useLayoutEffect(() => {
+    if (bodyRef.current !== null) restoreReadingAnchor(bodyRef.current, anchor.current);
+    anchor.current = undefined;
+  }, [fullscreen]);
 
   // The artifact and every version it has. A citation may pin a version
-  // number (the one the report cited); that pin wins over the newest version,
-  // so an `[artifact1]`@v1 chip opens v1 rather than the drifted latest.
+  // number (the one the report cited); that pin wins over the newest version
+  // below, so an `[artifact1]`@v1 chip opens v1 rather than the drifted latest.
+  //
+  // The id is resolved from the Session's artifact directory, not from
+  // `artifact-outputs`: an uploaded file is an Artifact with no turn, so the
+  // turn-attributed list never held it and every chip for it read as missing.
   useEffect(() => {
     let alive = true;
     setState({ status: "loading" });
     const read = async (): Promise<ArtifactState> => {
       if (target === undefined) return { message: TEXT.memory.artifactMissing, status: "error" };
-      const [outputs, versions] = await Promise.all([
-        listArtifactOutputs(client, target),
-        listArtifactVersions(client, target, current.id),
-      ]);
-      const output = outputs.find((candidate) => candidate.artifact.id === current.id);
-      if (output === undefined) return { message: TEXT.memory.artifactMissing, status: "error" };
+      const record = await readArtifactRecord(client, target, current.id);
+      if (record === undefined) return { message: TEXT.memory.artifactMissing, status: "error" };
+      const newest = record.versions.at(-1);
+      if (newest === undefined) return { message: TEXT.memory.artifactMissing, status: "error" };
       return {
-        output,
+        output: { artifact: record.artifact, version: newest },
         status: "ready",
-        // A Session that predates the version list still has the version its
-        // output names; showing that one beats showing nothing.
-        versions: versions.length > 0 ? versions : [output.version],
+        versions: record.versions,
       };
     };
     void read().then(
@@ -406,6 +458,9 @@ export function ArtifactDialog({
 
   const title = output === undefined ? reference.label || reference.id : artifactName(output);
   const showVersionSources = new Set(versions.map((candidate) => candidate.sessionId)).size > 1;
+  /** The kinds the type-size control acts on, as the panel decides it. */
+  const previewKind = preview.status === "ready" ? documentKind(preview.name, preview.slot.mediaType) : undefined;
+  const textual = previewKind === "markdown" || previewKind === "prose";
 
   const versionOption = (candidate: ScientificArtifactVersion): string => {
     const when = formatStamp(candidate.createdAt);
@@ -440,7 +495,7 @@ export function ArtifactDialog({
   const split = panelOffset > 0;
   const dialog = (
     <div
-      className={`modal-backdrop artifact-backdrop${split ? " is-split" : ""}`}
+      className={`modal-backdrop artifact-backdrop${split ? " is-split" : ""}${fullscreen ? " is-fullscreen" : ""}`}
       onPointerDown={onClose}
       style={split
         ? ({ "--artifact-panel-offset": `${panelOffset}px` } as CSSProperties)
@@ -449,9 +504,11 @@ export function ArtifactDialog({
       <section
         aria-label={title}
         aria-modal="true"
-        className={`artifact-dialog${split ? " is-split" : ""}${bodyLoading ? " is-loading" : ""}`}
+        className={`artifact-dialog${split ? " is-split" : ""}${bodyLoading ? " is-loading" : ""}${fullscreen ? " is-fullscreen" : ""}`}
         onPointerDown={(event) => event.stopPropagation()}
+        ref={panel}
         role="dialog"
+        tabIndex={-1}
       >
         <header className="artifact-dialog-head">
           <div className="artifact-dialog-title">
@@ -483,6 +540,22 @@ export function ArtifactDialog({
                 </select>
               </label>
             )}
+            {/* The two controls the panel also has: the size group acts on
+              prose only, and the full-screen control exists only where the
+              preview has a document to stretch. */}
+            {fullscreen && textual ? <ReaderFontControls onChange={setReaderFont} size={readerFont} /> : null}
+            {mode === "preview" && preview.status === "ready" ? (
+              <button
+                aria-label={fullscreen ? TEXT.workspace.exitFullscreen : TEXT.workspace.fullscreen}
+                aria-pressed={fullscreen}
+                className="artifact-dialog-icon"
+                onClick={toggleFullscreen}
+                title={fullscreen ? TEXT.workspace.exitFullscreen : TEXT.workspace.fullscreen}
+                type="button"
+              >
+                <FullscreenIcon fullscreen={fullscreen} />
+              </button>
+            ) : null}
             <button
               className="artifact-dialog-download"
               disabled={version === undefined || preview.status !== "ready"}
@@ -524,7 +597,12 @@ export function ArtifactDialog({
           </button>
         </nav>
 
-        <div aria-busy={bodyLoading} className="doc-body artifact-dialog-body" ref={bodyRef}>
+        <div
+          aria-busy={bodyLoading}
+          className="doc-body artifact-dialog-body"
+          ref={bodyRef}
+          style={fullscreen && textual ? readerFontStyle(readerFont) : undefined}
+        >
           {bodyLoading ? <p className="doc-note">{TEXT.memory.artifactDialog.loading}</p> : null}
           {state.status === "error" ? (
             <Failure message={state.message} onRetry={() => setAttempt((value) => value + 1)} />
@@ -604,7 +682,9 @@ export function ArtifactDialog({
     </div>
   );
 
-  return typeof document === "undefined" ? dialog : createPortal(dialog, document.body);
+  return typeof document === "undefined" || document.body === undefined
+    ? dialog
+    : createPortal(dialog, document.body);
 }
 
 function Failure({ message, onRetry, title = TEXT.memory.openArtifactFailed }: {
@@ -634,8 +714,15 @@ function downloadScript(item: ArtifactCodeProvenance, version: number): void {
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = `artifact-v${version}-${item.runId}.${extension}`;
+  anchor.style.display = "none";
+  document.body.append(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  // Chromium/Electron consumes blob URLs asynchronously after the click.
+  // Revoking in the same task can cancel the download before it starts.
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+    anchor.remove();
+  }, 60_000);
 }
 
 const ENVIRONMENT_VALUE_PREVIEW = 160;

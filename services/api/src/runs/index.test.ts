@@ -19,7 +19,8 @@ import { mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 
 
-import type { PermissionRequest, RunStreamEvent, SessionRun } from "@sciencediscovery/schema";
+import type { PermissionRequest, ReviewFeedback, RunStreamEvent, ScientificArtifact, ScientificArtifactVersion, SessionRun } from "@sciencediscovery/schema";
+import { DEFAULT_WEB_SETTINGS, lookupModelCatalog } from "@sciencediscovery/schema";
 
 import { installApiTestModelCatalog } from "../model-catalog.fixture.js";
 import { SessionStore } from "../store.js";
@@ -30,14 +31,104 @@ import {
   publishRunEvent,
   buildCompletedToolTrace,
   buildSubagentToolStep,
+  canUseJiuwenSwarmApproval,
   cloneRunEventDetails,
   computeSettingsSnapshot,
   firstUserAuthoredMessage,
+  formatReviewFeedbackContext,
+  productWebSearchReady,
+  queuedRunMessage,
+  reportUiLocale,
+  resolveRunModelFacts,
   resolveSpecialistCapabilities,
   hasConversation,
+  resolveArtifactCitations,
   skillAuthoringCommandPrompt,
+  modelUsageRunEvent,
   splitArtifactVersionSuffix,
+  webSearchReadyForRun,
 } from "./index.js";
+
+test("JiuwenSwarm shell approval does not cover the nested PTC connector", () => {
+  assert.equal(canUseJiuwenSwarmApproval("code", "workspace-code"), true);
+  assert.equal(canUseJiuwenSwarmApproval("connector", "ptc:0123456789abcdef01234567"), false);
+  assert.equal(canUseJiuwenSwarmApproval("connector", "arxiv:get_paper"), true);
+});
+
+test("uiLocale accepts the two interface locales and rejects anything else", () => {
+  assert.equal(reportUiLocale(undefined), undefined);
+  assert.equal(reportUiLocale("zh-CN"), "zh-CN");
+  assert.equal(reportUiLocale("en"), "en");
+  assert.throws(() => reportUiLocale("fr"), /uiLocale must be "zh-CN" or "en"/);
+});
+
+const feedbackFinding = (code: string, severity: "critical" | "warning"): ReviewFeedback["findings"][number] => ({
+  code,
+  evidenceRefs: [],
+  message: `Message ${code}`,
+  severity,
+});
+
+const feedbackRecord = (findings: ReviewFeedback["findings"], summary: ReviewFeedback["summary"]): ReviewFeedback => ({
+  artifactVersionIds: ["version-1"],
+  createdAt: "2026-12-25T00:00:00.000Z",
+  feedbackFingerprint: "fingerprint",
+  findings,
+  id: "feedback-1",
+  policy: "record",
+  reviewIds: ["review-1"],
+  sessionId: "session-1",
+  status: "ready",
+  summary,
+  taskId: "task-1",
+});
+
+test("rendered review feedback shows at most 12 findings critical-first and reports omitted counts", () => {
+  const findings = [
+    ...Array.from({ length: 12 }, (_, index) => feedbackFinding(`W-${index}`, "warning")),
+    feedbackFinding("C-13", "critical"),
+    ...Array.from({ length: 8 }, (_, index) => feedbackFinding(`W-LATE-${index}`, "warning")),
+  ];
+  const context = formatReviewFeedbackContext([
+    feedbackRecord(findings, { critical: 1, inconclusive: 2, warning: 20 }),
+  ]);
+  assert.match(context, /^Audit task-1: 1 critical, 20 warning, 2 inconclusive review\(s\)\.$/mu);
+  assert.match(context, /^- \[critical\/C-13\] Message C-13$/mu, "critical finding reaches the prompt");
+  const detailLines = context.split("\n").filter((line) => line.startsWith("- ["));
+  assert.equal(detailLines.length, 12, "rendered detail list stays capped");
+  assert.equal(detailLines.filter((line) => line.startsWith("- [critical/")).length, 1);
+  assert.equal(detailLines.filter((line) => line.startsWith("- [warning/")).length, 11);
+  assert.ok(context.includes("Showing 12 of 21 findings; omitted: 0 critical, 9 warning."));
+});
+
+test("legacy pre-capped review feedback still discloses the omitted critical", () => {
+  const findings = Array.from({ length: 12 }, (_, index) => feedbackFinding(`W-${index}`, "warning"));
+  const context = formatReviewFeedbackContext([
+    feedbackRecord(findings, { critical: 1, inconclusive: 0, warning: 20 }),
+  ]);
+  assert.match(context, /^Audit task-1: 1 critical, 20 warning, 0 inconclusive review\(s\)\.$/mu);
+  assert.equal(context.split("\n").filter((line) => line.startsWith("- [critical/")).length, 0);
+  assert.ok(context.includes("Showing 12 of 21 findings; omitted: 1 critical, 8 warning."));
+});
+
+test("rendered review feedback lists every finding without an omission line within the budget", () => {
+  const context = formatReviewFeedbackContext([
+    feedbackRecord([feedbackFinding("C-1", "critical"), feedbackFinding("W-1", "warning")], { critical: 1, inconclusive: 0, warning: 1 }),
+  ]);
+  assert.ok(context.includes("- [critical/C-1] Message C-1"));
+  assert.ok(context.includes("- [warning/W-1] Message W-1"));
+  assert.equal(context.includes("Showing "), false, "no omission notice when nothing was omitted");
+});
+
+test("a queued run keeps its interface locale when scheduled", () => {
+  const next = {
+    id: "run-locale", sessionId: "session-locale", prompt: "Write the report",
+    annotationIds: [], references: [], status: "queued", uiLocale: "zh-CN",
+  } as unknown as SessionRun;
+  assert.equal(queuedRunMessage(next).uiLocale, "zh-CN");
+  const withoutLocale = { ...next, uiLocale: undefined } as unknown as SessionRun;
+  assert.equal(queuedRunMessage(withoutLocale).uiLocale, undefined);
+});
 
 test("a later run backfills the first real user goal, not a wake notice", () => {
   const first = { id: "first", role: "user", kind: "message", content: "Research the initial question", createdAt: "2026-07-01T00:00:00Z" } as const;
@@ -46,6 +137,37 @@ test("a later run backfills the first real user goal, not a wake notice", () => 
   assert.equal(firstUserAuthoredMessage([wake, first], later)?.id, "first");
   assert.equal(firstUserAuthoredMessage([], wake), undefined);
   assert.equal(firstUserAuthoredMessage([wake], later)?.id, "later");
+});
+
+test("a reported model usage carries the turn context budget onto the persisted event", () => {
+  const usage = { inputTokens: 42_000, outputTokens: 120, totalTokens: 42_120, cacheReadTokens: null, cacheWriteTokens: null };
+  const contextBudget = {
+    actualInputTokens: 42_000,
+    deviationRatio: 42_000 / 30_000,
+    deviationTokens: 12_000,
+    estimatedInputTokens: 30_000,
+    maxInputTokens: 65_536,
+    modelContextTokens: 81_920,
+    outputReserveTokens: 16_384,
+    windowTokens: 65_536,
+    sources: { modelContextTokens: "model-config" as const, outputReserveTokens: "default" as const, windowTokens: "env" as const },
+  };
+  const reported = {
+    type: "model_usage" as const,
+    usageReported: true,
+    usage,
+    contextBudget,
+  };
+  assert.deepEqual(modelUsageRunEvent(reported, 2), {
+    type: "model.usage",
+    turn: 2,
+    usage,
+    contextBudget,
+  });
+  assert.equal(modelUsageRunEvent({ ...reported, usageReported: false }, 2), undefined);
+  const withoutBudget = modelUsageRunEvent({ type: "model_usage", usageReported: true, usage }, 3);
+  assert.equal(withoutBudget?.type, "model.usage");
+  assert.equal(withoutBudget !== undefined && "contextBudget" in withoutBudget, false);
 });
 
 // Regression for the artifact-chip failure: some models collapse the
@@ -127,6 +249,134 @@ test("a path-only declaration forwards force_new_version to the recorder", () =>
     artifactDeclarationBindingOptions({ toolCallId: "call-1", forceNewArtifact: true }, "run-1"),
     { forceNewArtifact: true },
   );
+});
+
+function artifactFixture(overrides: Partial<ScientificArtifact> = {}): ScientificArtifact {
+  return {
+    createdAt: "2026-12-01T00:00:00Z",
+    createdInSessionId: "sess-owner",
+    createdInSessionTitle: "Owner",
+    currentVersion: 4,
+    id: "art-cross",
+    kind: "figure",
+    logicalName: "figure.svg",
+    name: "figure.svg",
+    origin: "llm_declared",
+    projectId: "proj-1",
+    sessionId: "sess-owner",
+    updatedAt: "2026-12-02T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function versionFixture(version: number, overrides: Partial<ScientificArtifactVersion> = {}): ScientificArtifactVersion {
+  return {
+    artifactId: "art-cross",
+    content: { hash: `hash-${version}`, size: 10 },
+    createdAt: `2026-12-0${version}T00:00:00Z`,
+    executionRunIds: [`exec-${version}`],
+    id: `version-${version}`,
+    inputArtifactVersionIds: [],
+    mediaType: "image/svg+xml",
+    projectId: "proj-1",
+    sessionId: version === 1 ? "sess-owner" : "sess-owner",
+    sourcePath: `figures/figure-v${version}.svg`,
+    turnId: `turn-${version}`,
+    version,
+    ...overrides,
+  };
+}
+
+function citationStore(artifacts: ScientificArtifact[], versions: ScientificArtifactVersion[]) {
+  return {
+    getProjectArtifact: (projectId: string, artifactId: string) =>
+      artifacts.find((candidate) => candidate.projectId === projectId && candidate.id === artifactId),
+    listProjectArtifactVersions: (projectId: string, artifactId: string) =>
+      versions.filter((candidate) => candidate.projectId === projectId && candidate.artifactId === artifactId),
+  };
+}
+
+test("resolveArtifactCitations pins a cross-Session cite to the latest version and carries its catalog record", () => {
+  const artifact = artifactFixture();
+  const versions = [versionFixture(1), versionFixture(4, {
+    content: { hash: "hash-4", size: 20 },
+    sessionId: "sess-owner",
+  })];
+  const resolved = resolveArtifactCitations(citationStore([artifact], versions), "proj-1", {
+    artifact1: "art-cross",
+  });
+  assert.ok(!("error" in resolved));
+  assert.deepEqual(resolved.aliases, { artifact1: "art-cross" });
+  assert.deepEqual(resolved.versions, { artifact1: 4 });
+  // The record travels with the claim so the sidecar can rebuild a missing
+  // Artifact node; the owning Session (not the declaring one) rides along.
+  assert.deepEqual(resolved.metadata.artifact1, {
+    artifactId: "art-cross",
+    version: 4,
+    sessionId: "sess-owner",
+    projectId: "proj-1",
+    path: "figures/figure-v4.svg",
+    logicalName: "figure.svg",
+    mediaType: "image/svg+xml",
+    contentHash: "hash-4",
+    turnId: "turn-4",
+    executionRunId: "exec-4",
+  });
+});
+
+test("resolveArtifactCitations honors an explicit #vN and falls back to the artifact name for a missing sourcePath", () => {
+  const artifact = artifactFixture();
+  const versions = [versionFixture(1, { sourcePath: undefined }), versionFixture(4)];
+  const resolved = resolveArtifactCitations(citationStore([artifact], versions), "proj-1", {
+    artifact1: "art-cross#v1",
+  });
+  assert.ok(!("error" in resolved));
+  assert.deepEqual(resolved.versions, { artifact1: 1 });
+  assert.equal(resolved.metadata.artifact1!.path, "figure.svg");
+});
+
+test("resolveArtifactCitations treats an omitted artifact alias map as empty", () => {
+  const resolved = resolveArtifactCitations(citationStore([], []), "proj-1", undefined);
+  assert.ok(!("error" in resolved));
+  assert.deepEqual(resolved, { aliases: {}, metadata: {}, versions: {} });
+});
+
+test("resolveArtifactCitations reports a catalog miss as artifact_version_not_found before the sidecar runs", () => {
+  const resolved = resolveArtifactCitations(citationStore([], []), "proj-1", {
+    artifact1: "art-absent",
+  });
+  assert.ok("error" in resolved);
+  assert.equal(resolved.error.code, "artifact_version_not_found");
+  assert.match(resolved.error.message, /not in this Project/);
+});
+
+test("resolveArtifactCitations falls back an out-of-range #v suffix to the latest version", () => {
+  // The observed Swarm case cites an undeclared artifact as `#v6`. Creating the
+  // artifact with one version would not produce the version-specific error:
+  // an out-of-range suffix deliberately falls back to the latest version.
+  const resolved = resolveArtifactCitations(citationStore([artifactFixture()], [versionFixture(1)]), "proj-1", {
+    artifact1: "art-cross#v6",
+  });
+  assert.ok(!("error" in resolved));
+  assert.deepEqual(resolved.versions, { artifact1: 1 });
+});
+
+test("resolveArtifactCitations names a missing version only when the catalog has a gap", () => {
+  const resolved = resolveArtifactCitations(citationStore([artifactFixture()], [versionFixture(1), versionFixture(3)]), "proj-1", {
+    artifact1: "art-cross#v2",
+  });
+  assert.ok("error" in resolved);
+  assert.equal(resolved.error.code, "artifact_version_not_found");
+  assert.match(resolved.error.message, /art-cross has no version 2/);
+});
+
+test("resolveArtifactCitations refuses a deleted artifact", () => {
+  const artifact = artifactFixture({ deletedAt: "2026-12-06T00:00:00Z" });
+  const resolved = resolveArtifactCitations(citationStore([artifact], [versionFixture(1)]), "proj-1", {
+    artifact1: "art-cross",
+  });
+  assert.ok("error" in resolved);
+  assert.equal(resolved.error.code, "artifact_version_not_found");
 });
 
 test("Skill authoring slash commands expand into guarded Agent workflows", () => {
@@ -263,6 +513,28 @@ test("subagent tool steps retain cloneable details through the assembly path", (
   });
 });
 
+test("a command that exited non-zero is a failed step in both transcripts", () => {
+  type Ended = Parameters<typeof buildSubagentToolStep>[0];
+  // #2058: the model receives a non-zero exit as a result rather than a tool
+  // error, so `isError` alone would record the failed command as completed.
+  const failedCommand: Ended = { isError: false, toolCallId: "shell-1", toolName: "run_shell", type: "tool_execution_end",
+    result: { content: [{ type: "text", text: '{"outcome":"command-failed","exitCode":1}' }],
+      details: { exitCode: 1, outcome: "command-failed", state: "completed" } } };
+  assert.equal(buildCompletedToolTrace(failedCommand).status, "failed");
+  assert.equal(buildSubagentToolStep(failedCommand).status, "failed");
+  // The lifecycle state is kept as the Runner reported it.
+  assert.deepEqual(buildSubagentToolStep(failedCommand).details, { exitCode: 1, outcome: "command-failed", state: "completed" });
+
+  const succeeded: Ended = { ...failedCommand, result: { content: [{ type: "text", text: "ok" }],
+    details: { exitCode: 0, outcome: "succeeded", state: "completed" } } };
+  assert.equal(buildCompletedToolTrace(succeeded).status, "completed");
+  assert.equal(buildSubagentToolStep(succeeded).status, "completed");
+  // A result that carries no verdict keeps following the error flag.
+  const unmarked: Ended = { ...failedCommand, result: { content: [{ type: "text", text: "ok" }] } };
+  assert.equal(buildSubagentToolStep(unmarked).status, "completed");
+  assert.equal(buildSubagentToolStep({ ...unmarked, isError: true }).status, "failed");
+});
+
 test("tool trace assembly omits details that cannot be cloned or serialized", () => {
   const trace = buildCompletedToolTrace({
     isError: false,
@@ -277,6 +549,33 @@ test("tool trace assembly omits details that cannot be cloned or serialized", ()
 
   assert.equal("details" in trace, false);
   assert.equal(trace.status, "completed");
+});
+
+test("run model facts prefer the user's stated window over the endpoint listing and the catalog", () => {
+  installApiTestModelCatalog();
+  const catalogWindow = lookupModelCatalog("gpt-5.5", "openai")?.contextWindow;
+  assert.ok(catalogWindow && catalogWindow > 0);
+
+  const both = resolveRunModelFacts({
+    model: "gpt-5.5",
+    endpointFacts: { contextWindow: 65_536, maxOutputTokens: 4_096 },
+    facts: { contextWindow: 2_000_000 },
+  }, "openai");
+  assert.equal(both.contextWindow, 2_000_000);
+  assert.equal(both.origins.contextWindow, "user");
+  assert.equal(both.maxOutputTokens, 4_096, "a limit the user did not state still follows the endpoint listing");
+  assert.equal(both.origins.maxOutputTokens, "remote");
+
+  const endpointOnly = resolveRunModelFacts({
+    model: "gpt-5.5",
+    endpointFacts: { contextWindow: 65_536 },
+  }, "openai");
+  assert.equal(endpointOnly.contextWindow, 65_536);
+  assert.equal(endpointOnly.origins.contextWindow, "remote");
+
+  const catalogOnly = resolveRunModelFacts({ model: "gpt-5.5" }, "openai");
+  assert.equal(catalogOnly.contextWindow, catalogWindow);
+  assert.equal(catalogOnly.origins.contextWindow, "catalog");
 });
 
 test("run snapshots narrow legacy Responses max to the selected model wire capability", async (context) => {
@@ -662,4 +961,57 @@ test("a request with no run to own it is skipped rather than failing the decisio
   const { published, store } = permissionStreamStore([]);
   await publishResolvedPermissions(store, "session-f", [permissionRequest("request-6", "nothing")]);
   assert.deepEqual(published, []);
+});
+
+test("default all mode inherits skills without changing explicit backend selections or expert scope", async context => {
+  installApiTestModelCatalog();
+  const { randomUUID } = await import("node:crypto");
+  const root = resolve(process.cwd(), ".tmp", "r", `sdk-inherit-${randomUUID().slice(0, 8)}`);
+  await mkdir(root, { recursive: true });
+  const store = new SessionStore(root);
+  context.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  store.setAvailableSkillIds(["code-engineer", "report-writer"]);
+  const provider = await store.createProvider({ apiToken: randomUUID(), presetId: "openai" });
+  const model = await store.materializeProviderModel(provider.id, "gpt-5.5");
+  const project = await store.createProject("Default Desktop selection");
+  const session = await store.createSession(project.id, "Global inheritance", model.id);
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, ["code-engineer", "report-writer"]);
+  assert.equal(computeSettingsSnapshot(store, session.id).skillSelectionMode, "all");
+  await store.updateSession(session.id, { skillSelectionMode: "selected", enabledSkillIds: ["code-engineer"] });
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, ["code-engineer"]);
+  assert.equal(computeSettingsSnapshot(store, session.id).skillSelectionMode, "selected");
+  const expert = await store.createSpecialist({ capabilityAccess: "specific", connectorIds: [],
+    enabledSkillIds: ["code-engineer"], name: "Restricted expert", description: "One skill", instructions: "Use selected skills only." });
+  await store.updateSession(session.id, { specialistId: expert.id });
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, ["code-engineer"]);
+  await store.updateSpecialist(expert.id, { enabledSkillIds: [] });
+  assert.deepEqual(computeSettingsSnapshot(store, session.id).enabledSkillIds, []);
+});
+
+test("a Hyperbot Bot without native web_search records the product Web search the run can execute", async () => {
+  const webSearch = async () => [];
+  const off = { ...DEFAULT_WEB_SETTINGS, freeSearchEngines: { bing: false, "brave-html": false, duckduckgo: false, keenable: false },
+    paidSearchProviders: [], providers: [] };
+  const freeEngine = { ...off, freeSearchEngines: { ...off.freeSearchEngines, duckduckgo: true } };
+  const paidKey = { ...off, paidSearchProviders: ["deepseek" as const],
+    providers: [{ hasApiKey: true, provider: "deepseek" as const }] };
+  assert.equal(productWebSearchReady(undefined, () => freeEngine), false,
+    "the product tool exists only when the Web connector supplies it");
+  assert.equal(productWebSearchReady(webSearch, () => off), false,
+    "no enabled engine or provider key means no product search");
+  assert.equal(productWebSearchReady(webSearch, () => freeEngine), true);
+  assert.equal(productWebSearchReady(webSearch, () => paidKey), true);
+  const hyperbotConfig = { url: new URL("https://hyperbot.example/"), token: "fixture-token",
+    modelRoute: "science-gateway", mode: "fixed" as const, model: "fixture", botId: "bot-1" };
+  assert.equal(await webSearchReadyForRun({ hyperbotConfig, webSearch, settings: () => freeEngine,
+    nativeWebSearchAvailable: async () => false }), true,
+  "a Bot without web_search still has the product search this run submits");
+  assert.equal(await webSearchReadyForRun({ hyperbotConfig, webSearch, settings: () => off,
+    nativeWebSearchAvailable: async () => true }), true, "a native grant alone is search");
+  assert.equal(await webSearchReadyForRun({ hyperbotConfig, webSearch, settings: () => off,
+    nativeWebSearchAvailable: async () => false }), false);
+  assert.equal(await webSearchReadyForRun({ webSearch, settings: () => freeEngine,
+    nativeWebSearchAvailable: async () => { throw new Error("no Hyperbot run"); } }), true,
+  "a non-Hyperbot run never probes the Bot");
 });

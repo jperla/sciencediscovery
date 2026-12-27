@@ -6,7 +6,7 @@ It suits questions such as “Which catalyst designs should I explore for degrad
 
 ## Start a research task
 
-Enter `/idea-tree` in a conversation, followed by your goal, constraints, and available evidence. `/idea-tree-team` opens the same workflow.
+Enter `/idea-tree` in a conversation, followed by your goal, constraints, and available evidence. `/idea-tree-team` opens the same workflow. The command is not a message on its own: the composer will not send it without a research task, and shows a hint above the disabled send button — a research cannot start from the command alone.
 
 The agent first searches and reads relevant sources, then prepares evidence, references, and uncertainties before starting Idea Tree. It uses existing material directly when that evidence is sufficient or you explicitly ask to skip retrieval.
 
@@ -22,12 +22,12 @@ Each round proposes a batch of candidates, develops and assesses them, and adds 
 
 ## Choose a template and exploration intensity
 
-Open **System settings → Idea Tree**, select a template and intensity, and save. Changes apply to new research; an existing research task keeps its original settings.
+Open **Settings → Idea Tree**, select a template and intensity, and save. Changes apply to new research; an existing research task keeps its original settings.
 
 | Research template | Assessment focus |
 |---|---|
-| General scientific hypothesis exploration | Scientific validity, evidence and validation readiness, feasibility and risk |
-| Water treatment material design | Activity, stability, sustainability |
+| General scientific hypothesis | Scientific validity, evidence and validation readiness, feasibility and risk |
+| Water-treatment materials | Activity, stability, sustainability |
 
 Choose **Quick**, **Standard**, or **Deep**. Quick gives an initial view of possible directions; Standard suits general exploration; Deep allows more branches and assessment rounds, usually taking more time and model usage. Research finishes when it reaches limits such as rounds or candidate count, or has no direction left to expand.
 
@@ -41,7 +41,7 @@ A high score means a proposal looks promising under the current evidence and cri
 
 ## View and control research
 
-Click **View research progress** on the Idea Tree card to open the tree. Select a node to read its design, assessments, and summary.
+Click the Idea Tree card to open its task panel on the **Optimization Tree** tab. Select a node to read its design, assessments, and summary.
 
 - **Pause** settles within about 0.25 s even while a model request is in flight: the engine abandons that response, and the panel names the queued action, the bound and the round. A request that was already sent may still be billed, its usage is recorded as unknown, and its worker may stay busy until that request ends or reaches the proxy limit.
 - **Continue** resumes from saved progress. After a service restart or failed call, read the interruption reason and resolve it before continuing.

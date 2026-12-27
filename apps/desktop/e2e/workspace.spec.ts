@@ -35,7 +35,7 @@
  */
 import { expect, test, type Page } from "@playwright/test";
 
-import { TOKEN, TOKEN_STORAGE_KEY, installMockApi, makeSession } from "./fixtures.js";
+import { TOKEN, TOKEN_STORAGE_KEY, installMockApi, makeSession, makeSessionWithTranscript } from "./fixtures.js";
 
 /** A drag carrying one file. The overlay reads `DataTransfer.types`, so the
  *  transfer has to be a real one rather than an empty object. */
@@ -103,8 +103,8 @@ test("a chosen file is uploaded to the open session and held in the composer's t
     name: "data.csv",
   });
 
-  // The card is the receipt: it says the file landed, and where it went is the
-  // panel's business, not a toast the user has to catch.
+  // The card is the receipt: it says the file landed. The panel neither opens
+  // nor changes tab for the upload, so the card is the only confirmation.
   const card = page.locator(".attach-card");
   await expect(card).toHaveCount(1);
   await expect(card.locator(".attach-name")).toHaveText("data.csv");
@@ -141,6 +141,45 @@ test("an image pasted into the composer becomes an attachment card and uploads",
         call.method === "POST" && call.path === "/api/sessions/session-1/workspace/upload",
     ),
   ).toHaveLength(1);
+});
+
+test("a successful upload leaves a closed workspace panel closed", async ({ page }) => {
+  const mock = await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
+  await page.goto("/");
+  await expect(page.locator(".side-row.is-active .side-session-name")).toHaveCount(1);
+  await expect(page.locator(".app-shell")).toHaveClass(/workspace-hidden/u);
+
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "上传文件" }).click();
+  await (await picker).setFiles({
+    buffer: Buffer.from("a,b\n1,2\n"),
+    mimeType: "text/csv",
+    name: "picked.csv",
+  });
+  await expect(page.locator(".attach-card.is-uploaded .attach-name")).toHaveText(["picked.csv"]);
+  await expect(page.locator(".app-shell")).toHaveClass(/workspace-hidden/u);
+
+  const dragged = await transfer(page, "dropped.csv");
+  await page.dispatchEvent("body", "dragenter", { dataTransfer: dragged });
+  await expect(page.locator(".drop-overlay")).toBeVisible();
+  await page.dispatchEvent("body", "drop", { dataTransfer: dragged });
+  await expect(page.locator(".attach-card.is-uploaded .attach-name"))
+    .toHaveText(["picked.csv", "dropped.csv"]);
+  await expect(page.locator(".app-shell")).toHaveClass(/workspace-hidden/u);
+
+  expect(await pasteImage(page, "pasted.png")).toBe(false);
+  await expect(page.locator(".attach-card.is-uploaded .attach-name"))
+    .toHaveText(["picked.csv", "dropped.csv", "pasted.png"]);
+  await expect(page.locator(".app-shell")).toHaveClass(/workspace-hidden/u);
+  await expect(page.locator(".workspace-panel")).toBeHidden();
+  expect(mock.state.files.map((file) => (file as { path: string }).path))
+    .toEqual(["picked.csv", "dropped.csv", "pasted.png"]);
+
+  // Opening the panel afterwards still lands on 产物: the upload did not move
+  // its group to 工作区 behind the closed door either.
+  await page.getByRole("button", { name: "工作区面板" }).click();
+  await expect(page.locator(".workspace-panel")).toBeVisible();
+  await expect(page.locator(".panel-group-tab.is-active")).toHaveText("产物");
 });
 
 test("a text-only paste adds no attachment and leaves the browser's paste alone", async ({ page }) => {
@@ -205,12 +244,16 @@ test("a paste while another upload is on the wire is refused with its own messag
 });
 
 test("a file over the health-reported ceiling is refused without a request", async ({ page }) => {
-  const mock = await installMockApi(page, { sessions: [makeSession()] });
+  const mock = await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
   await page.goto("/");
+  await expect(page.locator("main .message.assistant")).toContainText("晶格常数是 5.43 Å。");
+  const upload = page.locator("main .composer:not(.is-landing)")
+    .getByRole("button", { name: "上传文件", exact: true });
+  await expect(upload).toHaveAttribute("title", /单个文件最大 10 MiB/);
 
   // The fixture reports a 10 MiB ceiling; go one byte over it.
   const chooserPromise = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "上传文件" }).click();
+  await upload.click();
   await (await chooserPromise).setFiles({
     buffer: Buffer.alloc(10 * 1024 * 1024 + 1),
     mimeType: "application/octet-stream",
@@ -296,6 +339,11 @@ test("an archived session opens from 会话管理 read-only and refuses the drop
     await expect(dialog).toBeHidden();
     // The conversation opens read-only: the composer says why it is inert.
     await expect(page.getByPlaceholder("已归档的会话不能发消息，恢复后即可继续。")).toBeDisabled();
+    // An archived Session keeps its bar even with an empty transcript: the bar is
+    // where its read-only badge is named, and #2217 leaves archived Sessions
+    // unchanged (#2217 review).
+    await expect(page.locator(".task-head-title")).toHaveText("晶体结构分析");
+    await expect(page.locator(".research-readonly-badge")).toBeVisible();
   });
 
   await test.step("2. The drop is refused and says why", async () => {

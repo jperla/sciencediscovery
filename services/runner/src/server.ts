@@ -15,6 +15,10 @@
 import { createReadStream, rmSync } from "node:fs";
 import { chmod, link, lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+// Embedders of createRunnerServer use the same concrete manager types as its
+// built declaration, including their private implementation identities.
+export { EnvironmentStore } from "./environment-store.js";
+export { KernelManager } from "./kernel-manager.js";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -45,6 +49,7 @@ import type {
   ShellExecutionRequest,
   UninstallEnvironmentRequest,
 } from "@sciencediscovery/schema";
+import { externalEnvironmentSupport } from "@sciencediscovery/schema";
 
 import {
   boundedExecutionTimeoutMs,
@@ -61,6 +66,8 @@ import {
   RESOURCE_LIMIT_MODE,
   RUNNER_VERSION,
   sandboxLaunchProfile,
+  assertExternalWorkspaceGrant,
+  authorizedWorkspaceRoots,
   validatedWorkspace,
   type ExecutorConfig,
 } from "./executor.js";
@@ -74,14 +81,15 @@ import { resolveEgressInterpreter } from "./egress-bridge.js";
 import { assertUnixSocketPathFits, EgressGatewayRegistry } from "./egress-gateway.js";
 import { resolveEgressSocketDirectory } from "./egress-socket-root.js";
 import { SECCOMP_BASELINE_VERSION } from "./seccomp.js";
-import { EnvironmentStore } from "./environment-store.js";
+import { CodedEnvironmentError, EnvironmentStore } from "./environment-store.js";
 import { collectRunnerResources } from "./resources.js";
+import { currentCpuCapacity, formatCpuIdList, parseCpuIdList } from "./cpu-affinity.js";
 import { KernelManager } from "./kernel-manager.js";
 import { SessionEnvProfileStore } from "./session-env-profile.js";
 import { ShellSessionManager } from "./shell-session-manager.js";
 import { agentExecutionKey, KeyedTaskQueue, requestAgentExecutionKey } from "./agent-execution.js";
 import { ExecutionManager, ExecutionManagerError } from "./execution-manager.js";
-import { committedWorkspaceSnapshot, publishWorkspaceFile, RefStore, streamSnapshotFile, VersionStore, withWorkspaceMutation,
+import { committedWorkspaceSnapshot, markExternalWorkspaceRoot, publishWorkspaceFile, RefStore, streamSnapshotFile, VersionStore, withWorkspaceMutation,
   workspaceSnapshotFiles, type AgentStateRef, type SnapshotFile } from "@sciencediscovery/cas";
 import { HostNpuJobBroker } from "./npu-broker.js";
 
@@ -127,6 +135,7 @@ const repositoryRoot = resolve(moduleDirectory, "../../..");
 const DISABLED_SCIENTIFIC_ENVS: ScientificEnvsCapability = {
   available: false,
   enabled: false,
+  external: { ...externalEnvironmentSupport(process.platform), reason: "Scientific environments are disabled by configuration", supported: false },
   languages: [],
   provisioner: null,
   startersReady: false,
@@ -305,10 +314,20 @@ async function resolveExecutionWorkspace(
   execution: PythonExecutionRequest | ShellExecutionRequest,
 ): Promise<void> {
   if (execution.runnerWorkspaceKey) {
+    // A logical remote workspace and a host path the control API authorized are
+    // different machines' paths; a request carrying both is malformed.
+    if (execution.workspaceExternalRoot) throw new Error("An external workspace cannot be resolved through runnerWorkspaceKey");
     execution.workspaceRoot = await remoteWorkspaceRoot(config.dataDir, execution.runnerWorkspaceKey);
     delete execution.readOnlyWorkspaceRoot;
   }
-  execution.workspaceRoot = await validatedWorkspace(config.dataDir, execution.workspaceRoot, config.extraWorkspaceRoots);
+  if (execution.workspaceExternalRoot) await assertExternalWorkspaceGrant(config.dataDir, execution.workspaceExternalRoot);
+  execution.workspaceRoot = await validatedWorkspace(config.dataDir, execution.workspaceRoot, authorizedWorkspaceRoots(config, execution));
+  if (execution.workspaceExternalRoot) {
+    // Record the grant before any execution wraps this root: workspace
+    // versioning then knows not to snapshot the user's whole folder and not to
+    // leave coordination or a failure marker beside it.
+    await markExternalWorkspaceRoot(config.dataDir, execution.workspaceRoot);
+  }
 }
 
 function currentExecutionUser(): string {
@@ -351,6 +370,16 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env, cwd = rep
     }
     return value;
   };
+  const rawMaxCpuCores = env.SCIENCE_AGENT_MAX_CPU_CORES?.trim();
+  const maxCpuCores = rawMaxCpuCores ? Number(rawMaxCpuCores) : 0;
+  if (!Number.isSafeInteger(maxCpuCores) || maxCpuCores < 0) {
+    throw new Error("SCIENCE_AGENT_MAX_CPU_CORES must be a non-negative integer");
+  }
+  const rawCpuCoreIds = env.SCIENCE_AGENT_CPU_CORE_IDS?.trim();
+  const cpuCoreIds = rawCpuCoreIds ? parseCpuIdList(rawCpuCoreIds, "SCIENCE_AGENT_CPU_CORE_IDS") : [];
+  if (maxCpuCores > 0 && cpuCoreIds.length > 0) {
+    throw new Error("SCIENCE_AGENT_MAX_CPU_CORES and SCIENCE_AGENT_CPU_CORE_IDS cannot both be set");
+  }
   const requestedProvider = env.SCIENCE_AGENT_SANDBOX_PROVIDER?.trim() || "auto";
   if (!["auto", "bubblewrap", "seatbelt", "none"].includes(requestedProvider)) {
     throw new Error("SCIENCE_AGENT_SANDBOX_PROVIDER must be auto, bubblewrap, seatbelt, or none");
@@ -377,6 +406,8 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env, cwd = rep
     execTimeoutMs,
     maxOutputBytes: parseByteQuota("SCIENCE_AGENT_MAX_OUTPUT_BYTES", DEFAULT_MAX_OUTPUT_BYTES),
     maxWorkspaceBytes: parseByteQuota("SCIENCE_AGENT_MAX_WORKSPACE_BYTES", DEFAULT_MAX_WORKSPACE_BYTES),
+    maxCpuCores,
+    cpuCoreIds,
     host: env.SCIENCE_AGENT_RUNNER_HOST?.trim() || "127.0.0.1",
     ...(env.SCIENCE_AGENT_RUNNER_SOCKET?.trim() ? { socketPath: resolve(cwd, env.SCIENCE_AGENT_RUNNER_SOCKET.trim()) } : {}),
     npuBrokerEnabled: /^(?:1|true|yes)$/i.test(env.SCIENCE_AGENT_NPU_BROKER?.trim() || "0"),
@@ -400,6 +431,73 @@ export function loadRunnerConfig(env: NodeJS.ProcessEnv = process.env, cwd = rep
       : undefined,
     shellSessionIdleMs,
   };
+}
+
+/**
+ * How long a stop waits for running executions to be cancelled and recorded.
+ * It stays below the launcher's ten seconds, so the Runner still chooses its own
+ * exit if an execution will not die.
+ */
+export const RUNNER_SHUTDOWN_GRACE_MS = 8_000;
+
+/**
+ * How long a stop waits for the synchronous executions it has aborted to finish
+ * releasing their workspaces. It is part of the grace above, not added to it,
+ * and it is shorter, so that on a slow stop the deadline is what ends the wait.
+ */
+const SYNCHRONOUS_DRAIN_MS = RUNNER_SHUTDOWN_GRACE_MS / 2;
+
+/** What a server owns and must stop before its process leaves, in order. */
+const serverCleanupSteps = new WeakMap<Server, Array<() => Promise<void>>>();
+const serverCleanupRuns = new WeakMap<Server, Promise<void>>();
+
+function registerServerCleanup(server: Server, step: () => Promise<void>): void {
+  serverCleanupSteps.set(server, [...serverCleanupSteps.get(server) ?? [], step]);
+}
+
+/**
+ * Run a server's cleanup steps once. A service stop and the server's own close
+ * event both arrive here, and the second one waits on the first.
+ *
+ * Every step runs even when an earlier one fails: a ledger that will not close
+ * must not leave Shell sessions, kernels and gateways open behind it. The first
+ * failure is reported once all of them have run.
+ */
+function runServerCleanup(server: Server): Promise<void> {
+  const running = serverCleanupRuns.get(server);
+  if (running) return running;
+  const run = (async () => {
+    let failed = false;
+    let failure: unknown;
+    for (const step of serverCleanupSteps.get(server) ?? []) {
+      try {
+        await step();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+    }
+    if (failed) throw failure;
+  })();
+  serverCleanupRuns.set(server, run);
+  return run;
+}
+
+/**
+ * Stop a Runner server: refuse new connections, cancel what it is running and
+ * record each outcome, then end the connections that are left. It resolves when
+ * the cleanup has finished, whether or not every connection has closed yet.
+ */
+export async function stopRunnerServer(server: Server): Promise<void> {
+  try {
+    server.close();
+  } catch {
+    // Already closed: its cleanup has run, or is running.
+  }
+  await runServerCleanup(server);
+  server.closeAllConnections();
 }
 
 export function createRunnerServer(
@@ -447,6 +545,8 @@ export function createRunnerServer(
     idleTimeoutMs: config.shellSessionIdleMs ?? config.scientificKernelIdleMs,
     maxOutputBytes: config.maxOutputBytes,
     maxWorkspaceBytes: config.maxWorkspaceBytes,
+    maxCpuCores: config.maxCpuCores,
+    cpuCoreIds: config.cpuCoreIds,
   }, profiles, gateways);
   // Probing NPUs costs one throwaway sandbox per card, so the inventory is
   // cached: a status poll must not re-probe the whole machine every few seconds.
@@ -499,13 +599,16 @@ export function createRunnerServer(
         if (signal.aborted) throw new Error("Runner execution aborted before start");
         status.startedAt = new Date().toISOString();
         status.status = "running";
-        if (language !== "shell" && environmentStore?.capability.available) {
+        const requestedRevision = (execution as PythonExecutionRequest).environmentRevisionId;
+        const externalRevision = Boolean(requestedRevision && environmentStore?.isExternalRevision(requestedRevision));
+        if (language !== "shell" && environmentStore && (environmentStore.capability.available || externalRevision)) {
+          const store = environmentStore;
           const request = execution as PythonExecutionRequest;
           const environmentId = request.environmentRevisionId
-            ? environmentStore.getRevision(request.environmentRevisionId)?.environmentId
+            ? store.getRevision(request.environmentRevisionId)?.environmentId
             : `starter-${request.language ?? "python"}`;
           if (!environmentId) throw new Error("Unknown environment revision; select a current environment");
-          return await environmentStore.withRuntime(environmentId, async (runtime) => {
+          return await store.withRuntime(environmentId, async (runtime) => {
             if (signal.aborted) throw new Error("Runner execution aborted before start");
             if (request.environmentRevisionId && runtime.revision.id !== request.environmentRevisionId) {
               throw new Error("Historical environment revisions are audit-only; select the latest environment");
@@ -533,11 +636,15 @@ export function createRunnerServer(
       activeExecutions.delete(status.executionId);
     }
   };
+  // One controller per synchronous request in flight, so a service stop can
+  // end them the way a client disconnect does.
+  const synchronousSignals = new Set<AbortController>();
   const abortOnDisconnect = async <T>(
     response: ServerResponse,
     operation: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> => {
     const controller = new AbortController();
+    synchronousSignals.add(controller);
     const abort = () => {
       if (!response.writableEnded) controller.abort();
     };
@@ -546,10 +653,14 @@ export function createRunnerServer(
       return await operation(controller.signal);
     } finally {
       response.removeListener("close", abort);
+      synchronousSignals.delete(controller);
     }
   };
 
-  const server = createServer(async (request, response) => {
+  // Status entries can disappear as soon as a queued request is cancelled.
+  // Keep ownership through the handler's final error logging as well.
+  const requestWork = new Set<Promise<unknown>>();
+  const handleRequest = async (request: IncomingMessage, response: ServerResponse) => {
     try {
       const url = new URL(request.url ?? "/", "http://runner.local");
       if (request.method === "GET" && url.pathname === "/health") {
@@ -557,6 +668,7 @@ export function createRunnerServer(
           sendJson(response, 200, { status: "ok" });
           return;
         }
+        const cpuCapacity = await currentCpuCapacity();
         sendJson(response, 200, {
           execution: await readiness.get(),
           cgroupDelegated: false,
@@ -570,6 +682,10 @@ export function createRunnerServer(
           maxFileBytes: MAX_RUNNER_FILE_BYTES,
           maxOutputBytes: config.maxOutputBytes,
           maxWorkspaceBytes: config.maxWorkspaceBytes,
+          maxCpuCores: config.maxCpuCores ?? 0,
+          cpuCoreIds: config.cpuCoreIds ?? [],
+          availableCpuCores: cpuCapacity.availableCpuCores,
+          allowedCpuIds: cpuCapacity.allowedCpuIds,
           networkPolicy: "none",
           noNewPrivileges: executorSandboxKind(config) === "bubblewrap",
           npuBroker: npuBroker.capability(),
@@ -806,6 +922,24 @@ export function createRunnerServer(
         sendJson(response, 200, npuBroker.listJobSummaries(requireNpuSessionId(url)));
         return;
       }
+      if (request.method === "POST" && url.pathname === "/npu/jobs/fence/clear") {
+        const body = await readBody(request);
+        const timestamp = request.headers[EXECUTION_TIMESTAMP_HEADER] as string | undefined;
+        const signature = request.headers[EXECUTION_SIGNATURE_HEADER] as string | undefined;
+        if (!verifyExecutionSignature(config.authToken, timestamp, body, signature)) {
+          sendJson(response, 401, { error: "Invalid or expired NPU fence clear signature" } satisfies ApiError);
+          return;
+        }
+        const payload = body.trim() ? JSON.parse(body) as { confirmed?: boolean } | null : {};
+        if (payload?.confirmed !== true) {
+          sendJson(response, 400, { error: "NPU fence clear requires operator confirmation" } satisfies ApiError);
+          return;
+        }
+        const result = npuBroker.clearProcessFence();
+        logger.warn("npu_broker_fence_cleared", result);
+        sendJson(response, 200, result);
+        return;
+      }
       if (request.method === "POST" && url.pathname === "/npu/jobs") {
         const body = await readBody(request);
         const timestamp = request.headers[EXECUTION_TIMESTAMP_HEADER] as string | undefined;
@@ -864,7 +998,17 @@ export function createRunnerServer(
       }
       if (request.method === "GET" && url.pathname === "/environments") {
         if (!environmentStore) throw new Error("Scientific environments are unavailable");
-        sendJson(response, 200, environmentStore.list());
+        sendJson(response, 200, environmentStore.listAll());
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/environments/validate-external") {
+        if (!environmentStore) throw new Error("Scientific environments are unavailable");
+        const input = JSON.parse(await readBody(request)) as { interpreterPath?: unknown };
+        if (typeof input.interpreterPath !== "string" || !input.interpreterPath.trim()) {
+          sendJson(response, 400, { error: "interpreterPath is required" } satisfies ApiError);
+          return;
+        }
+        sendJson(response, 200, await environmentStore.validateExternal(input.interpreterPath));
         return;
       }
       if (request.method === "GET" && url.pathname === "/environment-setup") {
@@ -936,13 +1080,39 @@ export function createRunnerServer(
       if (request.method === "POST" && url.pathname === "/environments") {
         if (!environmentStore) throw new Error("Scientific environments are unavailable");
         const input = JSON.parse(await readBody(request)) as CreateEnvironmentRequest & { networkProxy?: import("@sciencediscovery/schema").ResolvedProxy };
+        if (input.kind === "external") {
+          if (input.language !== "python") throw new Error("External environments support Python only");
+          if (typeof input.interpreterPath !== "string" || !input.interpreterPath.trim()) {
+            throw new Error("interpreterPath is required for an external environment");
+          }
+          sendJson(response, 201, await environmentStore.createExternal({
+            interpreterPath: input.interpreterPath,
+            name: input.name,
+          }));
+          return;
+        }
         sendJson(response, 201, await environmentStore.withNetworkProxy(input.networkProxy, () => environmentStore.createTask(input.name, input.language, input.baseEnvironmentId)));
+        return;
+      }
+      const authorizationMatch = url.pathname.match(/^\/environments\/([^/]+)\/authorization$/);
+      if (authorizationMatch && request.method === "PUT") {
+        if (!environmentStore) throw new Error("Scientific environments are unavailable");
+        const input = JSON.parse(await readBody(request)) as { authorized?: unknown };
+        if (typeof input.authorized !== "boolean") throw new Error("authorized must be a boolean");
+        sendJson(response, 200, await environmentStore.setExternalInstallAuthorization(
+          decodeURIComponent(authorizationMatch[1]!), input.authorized,
+        ));
         return;
       }
       const environmentMatch = url.pathname.match(/^\/environments\/([^/]+)$/);
       if (environmentMatch && request.method === "DELETE") {
         if (!environmentStore) throw new Error("Scientific environments are unavailable");
         const id = decodeURIComponent(environmentMatch[1]!);
+        if (environmentStore.isExternalEnvironment(id)) {
+          await environmentStore.deleteExternal(id);
+          sendJson(response, 200, { deleted: id });
+          return;
+        }
         const revisionIds = environmentStore.listRevisions()
           .filter((revision) => revision.environmentId === id)
           .map((revision) => revision.id);
@@ -963,7 +1133,7 @@ export function createRunnerServer(
         const workspaceRoot = input.runnerWorkspaceKey
           ? await validatedWorkspace(config.dataDir, await remoteWorkspaceRoot(config.dataDir, input.runnerWorkspaceKey))
           : input.workspaceRoot ? await validatedWorkspace(config.dataDir, input.workspaceRoot, config.extraWorkspaceRoots) : undefined;
-        const previousRevisionId = environmentStore.list().find((environment) => environment.id === environmentId)?.currentRevisionId;
+        const previousRevisionId = environmentStore.getEnvironment(environmentId)?.currentRevisionId;
         const revision = await environmentStore.withNetworkProxy(input.networkProxy, () => environmentStore.install(
           environmentId,
           input.packages,
@@ -983,7 +1153,7 @@ export function createRunnerServer(
         if (!environmentStore) throw new Error("Scientific environments are unavailable");
         const input = JSON.parse(await readBody(request)) as UninstallEnvironmentRequest;
         const environmentId = decodeURIComponent(uninstallMatch[1]!);
-        const previousRevisionId = environmentStore.list().find((environment) => environment.id === environmentId)?.currentRevisionId;
+        const previousRevisionId = environmentStore.getEnvironment(environmentId)?.currentRevisionId;
         const revision = await environmentStore.uninstall(environmentId, input.packages);
         if (kernelManager && previousRevisionId) {
           await kernelManager.teardownRevision(previousRevisionId, "Environment Revision changed; persistent memory was lost");
@@ -1125,28 +1295,68 @@ export function createRunnerServer(
       if (response.headersSent) response.destroy();
       else sendJson(response, error instanceof ExecutionManagerError ? error.statusCode : 400, {
         error: error instanceof Error ? error.message : "Runner request failed",
-        ...(error instanceof ExecutionManagerError ? { code: error.code } : {}),
+        ...(error instanceof ExecutionManagerError || error instanceof CodedEnvironmentError ? { code: error.code } : {}),
       } satisfies ApiError);
     }
+  };
+  const server = createServer((request, response) => {
+    const work = handleRequest(request, response);
+    requestWork.add(work);
+    void work.then(() => requestWork.delete(work), () => requestWork.delete(work));
   });
-  server.once("close", () => {
-    void managedExecutions.close();
-    void shellSessions.close();
-    void gateways.close();
+  // Each resource closes in its own step, in this order. Executions come first,
+  // so each one is cancelled and recorded while the gateway and the Shell
+  // session it may still be using are open. A step that fails does not stop the
+  // steps after it.
+  registerServerCleanup(server, async () => {
+    // A stop is a disconnect for every synchronous request in flight. Each one
+    // then aborts its own execution and releases its workspace lease.
+    for (const controller of synchronousSignals) controller.abort();
   });
+  registerServerCleanup(server, () => managedExecutions.close());
+  registerServerCleanup(server, () => shellSessions.close());
+  registerServerCleanup(server, async () => {
+    // The aborted synchronous executions release their leases before the process may leave.
+    for (let waited = 0; activeExecutions.size > 0 && waited < SYNCHRONOUS_DRAIN_MS; waited += 10) {
+      await new Promise((done) => setTimeout(done, 10));
+    }
+  });
+  registerServerCleanup(server, async () => {
+    while (requestWork.size) await Promise.allSettled([...requestWork]);
+  });
+  registerServerCleanup(server, () => gateways.close());
+  server.once("close", () => { void runServerCleanup(server); });
   return server;
 }
 
 /**
- * `domain-allowlist` and `open` need a host interpreter for the in-sandbox
- * egress bridge. Report it so the API can tell an admin why the mode is
- * unavailable instead of letting every execution fail with the same error.
+ * The startup banner's sandbox-network clause. It must not advertise a boundary
+ * the host cannot hold: a proxy-only Runner offers `none` alone, so the
+ * allowlist/open sentence is reserved for a capability that lists those modes
+ * and says the host enforces them (#2056).
+ */
+export function sandboxNetworkBanner(capability: SandboxNetworkCapability): string {
+  const offered = capability.available
+    && capability.modes.includes("domain-allowlist")
+    && capability.modes.includes("open")
+    // Absence is unknown, never enforced (the schema says so), and this is the
+    // line an operator reads first: fail closed when the field is missing.
+    && capability.enforced === true;
+  return offered
+    ? ", domain-allowlist and open available"
+    : ` (domain-allowlist unavailable: ${capability.unavailableReason ?? "the host cannot enforce it"})`;
+}
+
+/**
+ * Which network modes this Runner can actually enforce. `domain-allowlist` and
+ * `open` need a host interpreter for the in-sandbox egress bridge on
+ * bubblewrap, and the host itself holds the boundary on the other backends.
  *
  * Every agent run reads runner health before it starts, so this only consults
  * the process-wide interpreter probe: no subprocess per request, and no data
  * directory writes. Staging the bridge script stays on the launch path.
  */
-async function sandboxNetworkCapability(
+export async function sandboxNetworkCapability(
   sandbox: SandboxKind,
   gateways: Pick<EgressGatewayRegistry, "socketPath">,
 ): Promise<SandboxNetworkCapability> {
@@ -1162,13 +1372,29 @@ async function sandboxNetworkCapability(
       unavailableReason: error instanceof Error ? error.message : "The sandbox egress socket path is unavailable",
     };
   }
-  // [windows-desktop] "none" (Windows direct execution) filters through the
-  // same runner-owned TCP gateway as Seatbelt (env-injected proxy), so every
-  // mode stays available.
-  if (sandbox !== "bubblewrap") return { available: true, modes: ["none", "domain-allowlist", "open"] };
+  // Seatbelt is deny-by-default and only permits the runner-owned loopback
+  // proxy port, so the host enforces the boundary.
+  if (sandbox === "seatbelt") {
+    return { available: true, modes: ["none", "domain-allowlist", "open"], enforced: true, enforcement: "seatbelt" };
+  }
+  // [windows-desktop] Direct execution launches on the host network: the
+  // runner-owned TCP gateway plus proxy environment variables filter only what
+  // honours them, and a raw socket leaves unrestricted (#2056). Advertising
+  // domain-allowlist/open here claimed a boundary the host does not hold, so
+  // only No network is offered and the refusal is stated as the reason.
+  if (sandbox === "none") {
+    return {
+      available: true,
+      modes: ["none"],
+      enforced: false,
+      enforcement: "proxy",
+      unavailableReason: "Direct execution has no network namespace or firewall: only clients that honour the runner proxy are "
+        + "filtered, so a domain allowlist cannot be enforced. Use a sandboxed Runner for domain-allowlist or open network.",
+    };
+  }
   try {
     await resolveEgressInterpreter();
-    return { available: true, modes: ["none", "domain-allowlist", "open"] };
+    return { available: true, modes: ["none", "domain-allowlist", "open"], enforced: true, enforcement: "namespace" };
   } catch (error) {
     return {
       available: false,
@@ -1183,11 +1409,15 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
   const logger = createOperationalLogger({ category: "runner", dataDir: config.dataDir, service: "runner" });
   const environmentStore = new EnvironmentStore({
     allowedChannels: config.scientificAllowedChannels ?? ["conda-forge"],
+    bwrapPath: config.bwrapPath,
     enabled: config.scientificEnvsEnabled === true,
     packageCacheDir: config.scientificPackageCacheDir,
+    platform: process.platform,
     provisionerPath: config.provisionerPath,
     root: resolve(config.dataDir, "scientific-envs"),
     runnerVersion: RUNNER_VERSION,
+    sandboxProvider: config.sandboxProvider,
+    ...(config.seatbeltPath ? { seatbeltPath: config.seatbeltPath } : {}),
   });
   await environmentStore.initialize();
   const readiness = new RunnerReadiness(
@@ -1246,6 +1476,8 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
     idleTimeoutMs: config.shellSessionIdleMs ?? config.scientificKernelIdleMs,
     maxOutputBytes: config.maxOutputBytes,
     maxWorkspaceBytes: config.maxWorkspaceBytes,
+    maxCpuCores: config.maxCpuCores,
+    cpuCoreIds: config.cpuCoreIds,
   }, envProfiles, egressGateways);
   const kernelManager = new KernelManager({
     bwrapPath: config.bwrapPath,
@@ -1256,6 +1488,8 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
     idleTimeoutMs: config.scientificKernelIdleMs,
     maxOutputBytes: config.maxOutputBytes,
     maxWorkspaceBytes: config.maxWorkspaceBytes,
+    maxCpuCores: config.maxCpuCores,
+    cpuCoreIds: config.cpuCoreIds,
   }, environmentStore, (sessionId, agentId, permissionEpochId) => (
     envProfiles.get(sessionId, agentId, permissionEpochId)
   ), egressGateways);
@@ -1270,7 +1504,8 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
     egressGateways,
     readiness,
   );
-  server.once("close", () => { void kernelManager.close(); });
+  registerServerCleanup(server, () => kernelManager.close());
+  server.once("close", () => { void runServerCleanup(server); });
   if (config.socketPath) {
     // A stale socket file from a killed runner would make bind fail; only this
     // product writes into the directory it hands out, so removing it is safe.
@@ -1286,19 +1521,12 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
     if (config.socketPath) server.listen(config.socketPath, ready);
     else server.listen(config.port, config.host, ready);
   });
-  if (config.socketPath) {
-    const socketPath = config.socketPath;
+  const socketPath = config.socketPath;
+  if (socketPath) {
     await chmod(socketPath, 0o600);
+    // A stale socket file would make the next start's bind fail; only this
+    // product writes into the directory it hands out.
     server.once("close", () => { void rm(socketPath, { force: true }); });
-    // A socket-mode runner is tied to the SSH session that started it, and that
-    // session ends with a hangup rather than a graceful stop. Removing the
-    // socket here keeps a dead address from being left behind on the host.
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) {
-      process.once(signal, () => {
-        rmSync(socketPath, { force: true });
-        process.exit(0);
-      });
-    }
     logger.info("service_started", { socketPath });
     console.log(`ScienceDiscovery runner listening on unix:${socketPath}`);
   } else {
@@ -1307,6 +1535,43 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
     logger.info("service_started", { host: config.host, port });
     console.log(`ScienceDiscovery runner listening on http://${config.host}:${port}`);
   }
+  // A service stop arrives as a signal. With no handler the process simply
+  // left: executions stayed `running`, and the next start could not tell whether
+  // their processes were still alive, so it quarantined the workspace while a
+  // writer might still have been in it (#2278). The stop now cancels them the
+  // way a request to cancel does, records each outcome, and only then exits.
+  // A socket-mode runner is tied to the SSH session that started it, and that
+  // session ends with a hangup rather than a graceful stop, so it stops on one.
+  let stopping = false;
+  const stopHandlers = (socketPath ? ["SIGHUP", "SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM"] as const)
+    .map((signal) => {
+      const handler = (): void => {
+        if (stopping) return;
+        stopping = true;
+        logger.info("service_shutdown_started", { signal });
+        // Nothing else may submit through the socket from here on.
+        if (socketPath) rmSync(socketPath, { force: true });
+        const deadline = setTimeout(() => {
+          logger.error("service_shutdown_timed_out", { signal, timeoutMs: RUNNER_SHUTDOWN_GRACE_MS });
+          process.exit(1);
+        }, RUNNER_SHUTDOWN_GRACE_MS);
+        void stopRunnerServer(server).then(() => {
+          clearTimeout(deadline);
+          logger.info("service_shutdown_completed", { signal });
+          process.exit(0);
+        }, (error: unknown) => {
+          clearTimeout(deadline);
+          logger.error("service_shutdown_failed", { errorMessage: shortErrorMessage(error), signal });
+          process.exit(1);
+        });
+      };
+      process.on(signal, handler);
+      return { handler, signal };
+    });
+  // A server that was closed by its caller, as tests do, leaves no handler behind.
+  server.once("close", () => {
+    for (const { handler, signal } of stopHandlers) process.off(signal, handler);
+  });
   // F10.6p: heartbeat. The runner is a single event loop; a field incident
   // (2026-10-19) left it listening but never answering — alive on the port,
   // frozen inside — and nothing in its log showed when it stopped making
@@ -1322,11 +1587,16 @@ export async function startRunnerServer(config = loadRunnerConfig()): Promise<Se
   const outputLabel = config.maxOutputBytes === 0
     ? "unlimited (no truncation)"
     : `${config.maxOutputBytes} bytes (truncate)`;
+  const cpuLabel = (config.cpuCoreIds?.length ?? 0) > 0
+    ? `cores ${formatCpuIdList(config.cpuCoreIds!)}`
+    : (config.maxCpuCores ?? 0) > 0
+      ? `first ${config.maxCpuCores} allowed cores`
+      : "unlimited";
   const sandboxNetwork = await sandboxNetworkCapability(sandbox, egressGateways);
   console.log(
     `Sandbox: ${sandbox} (${RUNNER_VERSION}); sandbox network access: default none`
-    + `${sandboxNetwork.available ? ", domain-allowlist and open available" : ` (domain-allowlist unavailable: ${sandboxNetwork.unavailableReason})`}`
-    + "; no CPU/memory quotas; "
+    + sandboxNetworkBanner(sandboxNetwork)
+    + `; CPU affinity: ${cpuLabel}; no cgroup CPU/memory quotas; `
     + `workspace quota: ${workspaceLabel}; output budget: ${outputLabel}; `
     + `runner execution timeout bound: ${config.execTimeoutMs === 0 ? "none" : `${config.execTimeoutMs / 1000}s`}`
     + " (a request's Execution timeout applies too; the stricter one wins)",

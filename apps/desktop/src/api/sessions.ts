@@ -16,6 +16,7 @@ import { ApiRequestError, type ApiClient } from "./client.js";
 import type {
   ArtifactVersionProvenance,
   CreateSessionRequest,
+  Environment,
   Project,
   RuntimeSettingsDetails,
   ScientificArtifact,
@@ -27,6 +28,7 @@ import type {
   SessionFileDiff,
   SessionListState,
   SessionRun,
+  SessionEnvironmentSelection,
   Subagent,
   UpdateSessionRequest,
   WorkspaceConflictPolicy,
@@ -64,10 +66,41 @@ export function ensureInbox(client: ApiClient): Promise<Project> {
 export async function createProject(
   client: ApiClient,
   name: string,
+  externalRoot?: string,
 ): Promise<{ firstSession: Session; project: Project }> {
   return client.request<{ firstSession: Session; project: Project }>("/api/projects", {
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, ...(externalRoot ? { externalRoot, workspaceKind: "external" } : {}) }),
     method: "POST",
+  });
+}
+
+/** Whether a Project's workspace is usable right now. A managed Project always
+ *  answers `exists: true`; an external one reports a moved or missing folder
+ *  instead of the app creating a new empty one. */
+export function getProjectWorkspace(
+  client: ApiClient,
+  projectId: string,
+): Promise<{
+  exists: boolean;
+  externalRoot?: string;
+  reason?: string;
+  workspaceKind: "managed" | "external";
+  writable: boolean;
+}> {
+  return client.request(`/api/projects/${encodeURIComponent(projectId)}/workspace`);
+}
+
+/** Point an external Project at another folder. The server validates the path
+ *  and refuses a managed Project: only the folder of an external Project can
+ *  be reassigned, and only through this explicit request. */
+export function updateProjectWorkspace(
+  client: ApiClient,
+  projectId: string,
+  externalRoot: string,
+): Promise<Project> {
+  return client.request<Project>(`/api/projects/${encodeURIComponent(projectId)}/workspace`, {
+    body: JSON.stringify({ externalRoot }),
+    method: "PUT",
   });
 }
 
@@ -117,11 +150,41 @@ export function updateSession(
   });
 }
 
+/** Move a Session (with its workspace, artifacts and live state) to another
+ *  Project, including the inbox Project. The server validates the target and
+ *  refuses a read-only Session, an active run, or a running export. */
+export function moveSession(
+  client: ApiClient,
+  sessionId: string,
+  projectId: string,
+): Promise<Session> {
+  return client.request<Session>(`/api/sessions/${encodeURIComponent(sessionId)}/move`, {
+    body: JSON.stringify({ projectId }),
+    method: "POST",
+  });
+}
+
 /** The Session's own settings record: `overrides` is what it has pinned,
  *  `sources` says which layer each field came from. The Idea Tree card reads
  *  this so it opens on the values in force rather than on the global ones. */
 export function getSessionSettings(client: ApiClient, sessionId: string): Promise<RuntimeSettingsDetails> {
   return client.request<RuntimeSettingsDetails>(`/api/sessions/${encodeURIComponent(sessionId)}/settings`);
+}
+
+/** The environment choices offered to one Session. External records are global. */
+export function listExternalEnvironments(client: ApiClient): Promise<Environment[]> {
+  return client.request<Environment[]>("/api/environments");
+}
+
+export function updateSessionEnvironment(
+  client: ApiClient,
+  sessionId: string,
+  selection: SessionEnvironmentSelection,
+): Promise<RuntimeSettingsDetails> {
+  return client.request<RuntimeSettingsDetails>(`/api/sessions/${encodeURIComponent(sessionId)}/environment`, {
+    body: JSON.stringify(selection),
+    method: "PUT",
+  });
 }
 
 /** The only place a run id is available after the fact: `POST /messages`
@@ -183,6 +246,74 @@ export function reorderSessionRunQueue(
 }
 
 /**
+ * Put a queued run into the conversation now, instead of waiting for it to
+ * reach the head of the queue.
+ *
+ * The press is the whole instruction: the server marks the run as sent and the
+ * running answer picks it up at its next turn boundary. Nothing is aborted —
+ * the answer that is streaming keeps streaming, and the message joins it.
+ * The run stays queued server-side until it is actually delivered, so undoing
+ * is just a delete on the same path.
+ */
+export function deliverQueuedRun(client: ApiClient, sessionId: string, runId: string): Promise<SessionRun> {
+  return client.request<SessionRun>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/deliver`,
+    { method: "POST" },
+  );
+}
+
+/**
+ * Send one waiting row on its own while the queue is held (#2622).
+ *
+ * Unlike `deliverQueuedRun`, which only records a press for the running answer
+ * to pick up at its next turn boundary, this asks the server to start the row
+ * directly: the run is marked `directSend` and the scheduler starts it at once.
+ * The gate stays closed, so every other waiting row stays held where it is.
+ * Used by the queue card's 立即发送 whenever no turn is streaming — the idle
+ * held queue after a Stop, and any other idle queue where the route is
+ * idempotent for a row that is not waiting.
+ */
+export function sendQueuedRunNow(client: ApiClient, sessionId: string, runId: string): Promise<SessionRun> {
+  return client.request<SessionRun>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/send-now`,
+    { method: "POST" },
+  );
+}
+
+/**
+ * True for a run that belongs in the queue card: it is still waiting for its
+ * turn, has NOT been pressed ↑, and has not been handed over yet.
+ *
+ * `status === "queued"` is not the same question, and neither is the mark on
+ * its own. A run waits in two different states, and the card must draw the row
+ * in neither of them:
+ *
+ * - Pressed, not yet taken in. The press only records the request; the run
+ *   keeps `queued` until the running answer reaches its next turn boundary. A
+ *   filter that asks about the status alone puts the row back under the bubble
+ *   standing for it on every refresh.
+ * - Taken in, not yet started. The server writes the message, clears the
+ *   request mark and names the message it wrote (`userMessageId`) — but it
+ *   leaves `status: "queued"`, because the run itself has not begun. So this
+ *   state looks exactly like a run nobody has touched: queued, unmarked. Asking
+ *   about the mark alone put the row back the moment the delivery landed, which
+ *   is the press apparently doing nothing.
+ *
+ * `userMessageId` is the second half of the answer: a run that has already
+ * written its message is no longer waiting for a slot, whatever its status
+ * says. Together the two fields describe the whole of "still in the card".
+ */
+export function isAwaitingQueueSlot(run: SessionRun): boolean {
+  // `directSend` is not a delivery mark (#2622): the server's own predicate
+  // keeps a directly sent row in the queue until the scheduler actually starts
+  // it, and a row sent while the queue is held can wait behind the active run.
+  // It therefore stays in the card, like any other row waiting for its slot,
+  // until it starts or leaves `queued`.
+  return run.status === "queued"
+    && run.sendNowRequestedAt === undefined && run.userMessageId === undefined;
+}
+
+/**
  * Stop whichever run is active. Cancelling is not optional UI: a browser that
  * disconnects does not cancel its run, so closing the tab or reloading leaves
  * the model working and the account paying. Only this call stops it.
@@ -203,7 +334,12 @@ export function listArtifacts(client: ApiClient, sessionId: string): Promise<Sci
 }
 
 /** Each Artifact paired with the version this Session produced, so the panel
- *  does not have to ask again which version is current. */
+ *  does not have to ask again which version is current.
+ *
+ * This is the turn-attributed list: the route only answers versions carrying a
+ * `turnId`, which is what lets a transcript place one under the run that wrote
+ * it. Uploads have no turn, so they are not here; `listSessionArtifactDirectory`
+ * is the list for 产物. */
 export function listArtifactOutputs(
   client: ApiClient,
   sessionId: string,
@@ -211,6 +347,128 @@ export function listArtifactOutputs(
   return client.request<SessionArtifactOutput[]>(
     `/api/sessions/${encodeURIComponent(sessionId)}/artifact-outputs`,
   );
+}
+
+/**
+ * The Session's Artifact directory, and the Artifacts whose versions could not
+ * be read this time.
+ *
+ * `outputs` holds every version of the Artifacts that answered. A caller that
+ * already listed the Session must not treat a `failedArtifactIds` entry as
+ * deleted: a transient versions failure says nothing about whether the
+ * Artifact is still there.
+ */
+export interface SessionArtifactDirectory {
+  failedArtifactIds: string[];
+  outputs: SessionArtifactOutput[];
+}
+
+/** Remembers whether a server answers the single-request directory route, so
+ *  talking to an older API does not probe a 404 for every listed Session. */
+const artifactDirectoryRoute = new WeakMap<ApiClient, boolean>();
+const artifactDirectoryProbe = new WeakMap<ApiClient, Promise<void>>();
+
+function isMissingArtifactDirectoryRoute(reason: unknown): boolean {
+  return reason instanceof ApiRequestError
+    && (reason.status === 405
+      || (reason.status === 404 && !/^session not found\b/i.test(reason.message.trim())));
+}
+
+/**
+ * The Session's Artifact directory: every Artifact the Session created or
+ * produced, paired with each of its versions.
+ *
+ * 产物 used to be drawn from `artifact-outputs` alone, so an uploaded file —
+ * registered as an Artifact when it arrives, but without a `turnId` — was in
+ * the workspace and in `/artifacts` and still never appeared in the panel.
+ * This reads the single-request `/artifact-directory` endpoint first so a
+ * workspace with many Sessions and Artifacts avoids an N×M fan-out of per-
+ * Artifact `/versions` calls, and falls back to `/artifacts` plus `/versions`
+ * when talking to an older server that lacks the route. In the fallback path,
+ * one artifact's failed versions read leaves that artifact out and reports its
+ * id rather than discarding the versions the other reads returned.
+ */
+export async function listSessionArtifactDirectory(
+  client: ApiClient,
+  sessionId: string,
+): Promise<SessionArtifactDirectory> {
+  const directoryPath = `/api/sessions/${encodeURIComponent(sessionId)}/artifact-directory`;
+  while (artifactDirectoryRoute.get(client) === undefined) {
+    const pending = artifactDirectoryProbe.get(client);
+    if (pending !== undefined) {
+      await pending;
+      continue;
+    }
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    artifactDirectoryProbe.set(client, gate);
+    try {
+      const outputs = await client.request<SessionArtifactOutput[]>(directoryPath);
+      artifactDirectoryRoute.set(client, true);
+      return { failedArtifactIds: [], outputs };
+    } catch (reason) {
+      if (!isMissingArtifactDirectoryRoute(reason)) throw reason;
+      artifactDirectoryRoute.set(client, false);
+    } finally {
+      artifactDirectoryProbe.delete(client);
+      release();
+    }
+  }
+  if (artifactDirectoryRoute.get(client) === true) {
+    const outputs = await client.request<SessionArtifactOutput[]>(directoryPath);
+    return { failedArtifactIds: [], outputs };
+  }
+  const artifacts = await listArtifacts(client, sessionId);
+  const versions = await Promise.allSettled(
+    artifacts.map((artifact) => listArtifactVersions(client, sessionId, artifact.id)),
+  );
+  const outputs: SessionArtifactOutput[] = [];
+  const failedArtifactIds: string[] = [];
+  artifacts.forEach((artifact, index) => {
+    const read = versions[index];
+    if (read?.status === "fulfilled") {
+      outputs.push(...read.value.map((version) => ({ artifact, version })));
+    } else {
+      failedArtifactIds.push(artifact.id);
+    }
+  });
+  return { failedArtifactIds, outputs };
+}
+
+/**
+ * One Artifact and all its versions, resolved by id for the citation dialog.
+ *
+ * A citation carries an artifact id, not a listed output: an upload has no
+ * `artifact-outputs` row, and its version picker needs the whole version list.
+ * `artifact-outputs` is still read as a fallback so a Session whose version
+ * list predates the route keeps the version it already listed.
+ *
+ * The two directory reads are independent: a failed `/artifacts` must not take
+ * the dialog down for a turn output `artifact-outputs` still lists, because the
+ * dialog rendered that output before the directory existed. If both fail the
+ * read is a failure, not a missing Artifact, and stays one.
+ */
+export async function readArtifactRecord(
+  client: ApiClient,
+  sessionId: string,
+  artifactId: string,
+): Promise<{ artifact: ScientificArtifact; versions: ScientificArtifactVersion[] } | undefined> {
+  const [artifacts, outputs] = await Promise.allSettled([
+    listArtifacts(client, sessionId),
+    listArtifactOutputs(client, sessionId),
+  ]);
+  if (artifacts.status === "rejected" && outputs.status === "rejected") throw artifacts.reason;
+  const directory = artifacts.status === "fulfilled" ? artifacts.value : [];
+  const attributed = outputs.status === "fulfilled" ? outputs.value : [];
+  const artifact = directory.find((candidate) => candidate.id === artifactId)
+    ?? attributed.find((candidate) => candidate.artifact.id === artifactId)?.artifact;
+  if (artifact === undefined) return undefined;
+  const versions = await listArtifactVersions(client, sessionId, artifactId);
+  if (versions.length > 0) return { artifact, versions };
+  const fallback = attributed
+    .filter((candidate) => candidate.artifact.id === artifactId)
+    .map((candidate) => candidate.version);
+  return fallback.length > 0 ? { artifact, versions: fallback } : undefined;
 }
 
 /**
@@ -317,7 +575,8 @@ export async function readArtifactVersion(
  *
  * `maxBytes` is checked against the declared length before the body is read, so
  * a caller that only needs an image preview cannot be made to hold a very large
- * file in memory. A caller that omits it reads whatever the server sends.
+ * file in memory. A response that declares no length is bounded as it streams,
+ * so a chunked or proxied file cannot slip past the same limit.
  */
 export async function readWorkspaceFile(
   client: ApiClient,
@@ -328,12 +587,42 @@ export async function readWorkspaceFile(
   const response = await client.fetchStream(
     `/api/sessions/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}`,
   );
+  const mediaType = response.headers.get("content-type") ?? "";
   const declared = Number(response.headers.get("content-length"));
+  const tooLarge = () => new ApiRequestError(`File exceeds ${maxBytes} bytes`, 413, "FILE_TOO_LARGE");
   if (maxBytes !== undefined && Number.isFinite(declared) && declared > maxBytes) {
     await response.body?.cancel().catch(() => undefined);
-    throw new ApiRequestError(`File exceeds ${maxBytes} bytes`, 413, "FILE_TOO_LARGE");
+    throw tooLarge();
   }
-  return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "" };
+  // A response may omit `content-length` (chunked or proxied). The bound is
+  // enforced on the bytes as they arrive, so such a file is never read whole
+  // into memory before the size is known.
+  if (maxBytes === undefined) {
+    return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType };
+  }
+  // A body-less response carries no payload; the bound is met trivially rather
+  // than falling back to a read that the limit would not see.
+  if (response.body === null) return { bytes: new Uint8Array(0), mediaType };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, mediaType };
 }
 
 /** The server requires the id repeated back as confirmation, so a stray call

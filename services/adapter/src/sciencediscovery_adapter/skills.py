@@ -52,6 +52,22 @@ _NAME_LINE = re.compile(r"^name:.*$", re.MULTILINE)
 # ever younger than the last write and the TTL bounds external edits (a direct
 # JW-web change) before a read sees them. 0 disables the cache entirely.
 DEFAULT_LIST_CACHE_TTL_S = 30.0
+# A non-atomic rewrite of skills_state.json by another process can briefly leave
+# invalid JSON. Import/toggle/state reads serialize through _defaults_lock; keep
+# bounded retries for that external window before failing the listing.
+_STATE_READ_ATTEMPTS = 5
+_STATE_READ_RETRY_DELAY_S = 0.02
+
+# ScienceDiscovery's default research profile. Explicit SDK toggles always win.
+DEFAULT_DISABLED_BUILTINS = frozenset({
+    "skill-creator", "skill-creator-normal", "swarmskill-creator", "skill-omni-creation",
+    "skill-gen-4-enterprise-doc", "pptx-generator", "financial-document-parser",
+    "advanced-daily-report", "harmonyos-dev-suite", "delayed-restart-app",
+    "cross-channel-history-retrieval", "dynamic-memory-cli", "huawei-cloud-maas-setup",
+})
+LEGACY_IDEA_TREE_SKILLS = frozenset({
+    "creative-material-design", "assessment-screening", "insight-aggregator",
+})
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +104,7 @@ class SkillSync:
         self._rpc = rpc
         self._url = mgmt_url
         self._lock = asyncio.Lock()
+        self._defaults_lock = asyncio.Lock()
         # JiuwenSwarm's directory of each imported skill -> its ScienceDiscovery id, for sandbox_skill_paths.
         self.directories: dict[str, str] = {}
         self._list_cache_ttl_s = list_cache_ttl_s
@@ -143,11 +160,61 @@ class SkillSync:
                 found[name] = Path(path).parent
         return found
 
+    async def _apply_research_defaults(self, skills: list[dict[str, Any]]) -> bool:
+        """Initialize only absent toggles through SDK RPC; preserve packages and explicit choices.
+
+        SDK skills.list paths point at installed <skills>/<name>/SKILL.md. The
+        canonical skills_state.json beside those directories distinguishes an
+        implicit enabled default from a user's explicit enable, which the list
+        response alone cannot do. Never write that SDK file ourselves.
+        """
+        changed = False
+        installed_names = {skill.get("name") for skill in skills if skill.get("installed") is not False and isinstance(skill.get("name"), str)}
+        async with self._defaults_lock:
+            for skill in skills:
+                name, path = skill.get("name"), skill.get("path")
+                if not isinstance(name, str) or not isinstance(path, str) or not path or skill.get("installed") is False:
+                    continue
+                # Keep the secondary presentation implementation when the preferred package is absent.
+                if name == "pptx-generator" and "ppt-creation" not in installed_names:
+                    continue
+                directory = Path(path).parent
+                marker = _marker(directory)
+                skill_id = marker.get("id") if marker else None
+                retired = isinstance(skill_id, str) and skill_id in LEGACY_IDEA_TREE_SKILLS
+                native = marker is None and skill.get("is_builtin_source") and name in DEFAULT_DISABLED_BUILTINS
+                if not retired and not native:
+                    continue
+                state_file = directory.parent / "skills_state.json"
+                for attempt in range(_STATE_READ_ATTEMPTS):
+                    try:
+                        state = json.loads(state_file.read_text(encoding="utf-8"))
+                        break
+                    except FileNotFoundError:
+                        state = {}
+                        break
+                    except ValueError as error:
+                        if attempt + 1 >= _STATE_READ_ATTEMPTS:
+                            raise RuntimeError("Cannot read SDK skill choices; research defaults were not applied") from error
+                        await asyncio.sleep(_STATE_READ_RETRY_DELAY_S)
+                    except OSError as error:
+                        raise RuntimeError("Cannot read SDK skill choices; research defaults were not applied") from error
+                if not isinstance(state, dict) or not isinstance(state.get("skill_configs", {}), dict):
+                    raise RuntimeError("Invalid SDK skill choices; research defaults were not applied")
+                if name in state.get("skill_configs", {}):
+                    continue
+                await self._set_enabled(name, False)
+                changed = True
+        return changed
+
     async def listed(self) -> list[dict[str, Any]]:
         """The skills JiuwenSwarm has installed, each with where it came from: `sciencediscovery` (imported from
         ScienceDiscovery, with its id there), `builtin` (shipped with JiuwenSwarm) or JiuwenSwarm's own source name."""
+        raw = await self._raw_listed()
+        if await self._apply_research_defaults(raw):
+            raw = await self._raw_listed()
         skills: list[dict[str, Any]] = []
-        for skill in await self._raw_listed():
+        for skill in raw:
             name, path = skill.get("name"), skill.get("path")
             if not isinstance(name, str) or skill.get("installed") is False:
                 continue
@@ -164,6 +231,10 @@ class SkillSync:
 
     async def set_enabled(self, name: str, enabled: bool) -> None:
         """Switch a skill on or off for every session (JiuwenSwarm applies it to sessions started afterwards)."""
+        async with self._defaults_lock:
+            await self._set_enabled(name, enabled)
+
+    async def _set_enabled(self, name: str, enabled: bool) -> None:
         answer = await self._rpc(self._url, "skills.toggle", {"name": name, "enabled": enabled})
         if not answer.get("success", False):
             raise RuntimeError(str(answer.get("detail") or answer)[:300])
@@ -240,7 +311,11 @@ class SkillSync:
                 skill_md = package / "SKILL.md"
                 skill_md.write_text(_renamed(skill_md.read_text(encoding="utf-8"), name), encoding="utf-8")
             (package / MARKER).write_text(json.dumps({"id": skill_id, "hash": digest}), encoding="utf-8")
-            answer = await self._rpc(self._url, "skills.import_local", {"path": str(package), "force": True}, timeout=120)
+            # JiuwenSwarm rewrites skills_state.json during import. Take the
+            # state-file read lock here (inside sync's _lock, never the reverse)
+            # so a concurrent listed() cannot observe a partial write.
+            async with self._defaults_lock:
+                answer = await self._rpc(self._url, "skills.import_local", {"path": str(package), "force": True}, timeout=120)
         if not answer.get("success", False):
             raise RuntimeError(str(answer.get("detail") or answer)[:300])
         # Write-through: the cached list predates this import.

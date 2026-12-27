@@ -206,11 +206,34 @@ datas += collect_data_files(
     include_py_files=False,
     includes=DATA_FILE_PATTERNS,
 )
-datas += collect_data_files(
-    "jiuwenswarm.agents.harness.code.rails.sdd.design_rail",
-    include_py_files=False,
-    includes=["**/*.yaml", "**/*.yml", "**/*.json", "**/*.md", "**/*.mjs"],
+# PyInstaller's importlib-based collect_data_files() silently omitted nine
+# deeply nested Markdown templates from this namespace package on Windows
+# (observed in the installed payload on 2026-12-13). Walk the staged source
+# tree directly so package discovery and namespace-package metadata cannot
+# drop runtime assets. The assembler's A6 gate compares the full source asset
+# set with the frozen onedir before creating its manifest.
+design_rail_relative = os.path.join(
+    "jiuwenswarm", "agents", "harness", "code", "rails", "sdd", "design_rail",
 )
+design_rail_root = os.path.join(project_root, *design_rail_relative.split(os.sep))
+design_rail_datas = collect_tree_data_files(
+    design_rail_root,
+    design_rail_relative,
+    ["**/*.yaml", "**/*.yml", "**/*.json", "**/*.md", "**/*.mjs"],
+)
+required_design_rail_template = os.path.join(
+    design_rail_root, "skills", "aet-req-analysis", "scripts", "_templates",
+    "req-analysis", "components", "acceptance-plan.aet.md",
+)
+if not os.path.isfile(required_design_rail_template):
+    raise SystemExit(
+        "SD freeze: required design-rail template is missing from the staged JiuwenSwarm source: "
+        + required_design_rail_template
+    )
+if not any(os.path.normcase(src) == os.path.normcase(required_design_rail_template)
+           for src, _ in design_rail_datas):
+    raise SystemExit("SD freeze: required acceptance-plan template was not selected for the frozen payload")
+datas += design_rail_datas
 for package_root in DISPATCH_PACKAGE_ROOTS:
     datas += collect_tree_data_files(
         os.path.join(symphony_root, package_root),
@@ -254,6 +277,24 @@ for _lazy_pkg in lazy_packages:
         )
     lazy_submodules += _mods
 
+# [SD-D3 F3/zz] The frozen exe does not receive PYTHONPATH (PyInstaller
+# starts with `_internal` on sys.path only), so the adapter package the runtime
+# hook imports -- `sciencediscovery_adapter.memory_tools_patch` -- has to be
+# collected into the PYZ explicitly. Without this the hook's import raises
+# ImportError, the except clause swallows it, and the packaged desktop runs
+# with the upstream memory-tool behaviour while the docs say otherwise.
+adapter_src = os.path.join(sd_repo_root, "services", "adapter", "src")
+if not os.path.isdir(os.path.join(adapter_src, "sciencediscovery_adapter")):
+    raise SystemExit(
+        f"SD-D3: adapter package missing at {adapter_src}/sciencediscovery_adapter -- "
+        "the frozen runtime hook imports sciencediscovery_adapter.memory_tools_patch and "
+        "cannot run without it"
+    )
+adapter_hiddenimports = [
+    "sciencediscovery_adapter",
+    "sciencediscovery_adapter.memory_tools_patch",
+]
+
 hiddenimports = webview_hiddenimports + http2_submodules + [
     "matplotlib",
     "pandas",
@@ -289,7 +330,7 @@ hiddenimports = webview_hiddenimports + http2_submodules + [
     "jiuwenswarm.channels.web.app_web",
     "jiuwenswarm.server.app_agentserver",
     "jiuwenswarm.gateway.app_gateway",
-] + openjiuwen_submodules + symphony_submodules + team_kv_cache_hiddenimports + dispatch_submodules + lazy_submodules
+] + openjiuwen_submodules + symphony_submodules + team_kv_cache_hiddenimports + dispatch_submodules + lazy_submodules + adapter_hiddenimports
 
 # [SD-D3 3] runtime hook: sitecustomize chain + CREATE_NO_WINDOW.
 _sd_runtime_hook = os.path.join(SPEC_DIR, "sd_runtime_hook.py")
@@ -382,7 +423,7 @@ with open(_sd_tree_hook, "w", encoding="utf-8") as _fh:
 
 a = Analysis(
     [entry_script],
-    pathex=[project_root, symphony_root],
+    pathex=[project_root, symphony_root, adapter_src],
     binaries=_bundled_binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -397,6 +438,24 @@ a = Analysis(
 )
 
 pyz = PYZ(a.pure)
+
+# [SD-D3 F3/zz] Build-time proof that the runtime hook's imports are inside the
+# archive. A module that only exists as a source path (or that static analysis
+# missed) is absent from the TOC, and the exe would start with an ImportError
+# the hook swallows. Fail the build instead of shipping an unpatched runtime.
+_pyz_toc = getattr(pyz, "toc", None)
+if _pyz_toc is None:
+    raise SystemExit(
+        "SD-D3: cannot inspect the PYZ TOC (PyInstaller API changed); refusing to build "
+        "without proving the frozen runtime hook's imports are packaged"
+    )
+_pyz_names = {entry[0] for entry in _pyz_toc}
+_missing_adapter = [name for name in adapter_hiddenimports if name not in _pyz_names]
+if _missing_adapter:
+    raise SystemExit(
+        "SD-D3: adapter modules missing from the PYZ TOC: "
+        f"{_missing_adapter} -- the frozen runtime hook would import them and fail at startup"
+    )
 
 exe = EXE(
     pyz,

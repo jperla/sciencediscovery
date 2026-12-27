@@ -2,7 +2,7 @@
 
 本文列出 Agent 循环中模型可见的全部工具。工具由 `packages/workspace` 的 `createWorkspaceTools` 构建，并由 `packages/tools` 注册和调度：**实现全部在 Node 控制面**，模型请求里只带名称、描述与 JSON Schema（见 [agent-backend.md](../developer-docs/agent-backend.md)）。除标注「恒有」外，工具是否出现取决于会话配置；最终列表还会经 `toolPolicy` 过滤（子 Agent 可被限制为白名单子集）。
 
-下表描述**产品自有工具**及 native executor 的可见名称。默认 JiuwenSwarm 后端会用自己的网页工具替换 `web_search`/`web_fetch`，用 todo 工具替换 `update_plan`，子代理默认仍通过平台 `task` 桥接；还可能出现其它 Swarm 工具。开关和边界见 [Agent 后端](agent-backends.md)。
+下表描述**产品自有工具**及 native executor 的可见名称。Hyperbot 后端提交同一张表，但去掉或改名其中几项，并叠加 Hyperbot 原生工具，清单见 [Agent 后端](agent-backends.md#使用-hyperbot-后端)。JiuwenSwarm 后端的替换关系与开关同样见 [Agent 后端](agent-backends.md)。
 
 ## 基础工具（恒有）
 
@@ -12,12 +12,13 @@
 | `read_file` | `path`，可选 `offset`、`limit` | 分页读工作区文本：单次最多 2000 行或 40 KiB，用 `offset` 续读；路径经工作区逃逸校验。二进制文件只返回媒体类型与大小，正文与 base64 都不进入模型输入 |
 | `get_file_provenance` | `path` | 返回后端已记录的文件身份、当前来源、修订历史、执行上下文、上游来源链和关联产物版本；`origin: unknown` 表示来源不可证实，Agent 不得自行推断 |
 | `list_artifacts` | 无 | 列出当前 Project 中跨 Session 的用户可见产物，包含来源、创建 Session 快照和最新版本元数据 |
-| `read_artifact` | `artifact_id` 或 `name`，可选 `version`、`offset`、`limit` | 按 Project 产物身份分页读取指定版本：文本返回 UTF-8，单页最多 2000 行或 40 KiB，并给出行范围与下一 `offset`；二进制版本只返回 `binary: true` 与媒体类型、大小，不返回正文或 base64 |
+| `read_artifact` | `artifact_id` 或 `name`，可选 `version`、`offset`、`limit` | 按 Project 产物身份分页读取指定版本：文本返回 UTF-8，单页最多 2000 行或 40 KiB，并给出行范围与下一 `offset`；二进制版本只返回 `binary: true` 与媒体类型、大小，不返回正文或 base64。Hyperbot 下改名为 `read_project_artifact`，原名留给 Hyperbot 原生的任务附件读取 |
 | `declare_artifact` | `path` 或 `paths`（1–50 项），可选 `name`、`description`、`new_artifact`；修订需同时给 `artifact_id` 与 `base_version_id` | 将当前 Agent 可写工作区内的文件显式声明为 Project 产物。仅凭 path 且同名产物由另一个 Session 创建时返回 `ARTIFACT_SESSION_CONFLICT`，并给出解析到的 `artifact_id` 与当前版本：同时带上二者重试即有意续写该链（CAS 生效），或传 `new_artifact: true` 声明为独立产物。若新产物名与已有产物仅大小写或 Unicode 拼写不同，返回 `ARTIFACT_NAME_COLLISION`：在大小写不敏感的桌面文件系统上二者是同一个文件；消息会给出已有产物及其拼写。请改用已有拼写，或带 `artifact_id` + `base_version_id` 续写已有链；`new_artifact: true` 不能绕过该规则。单 `path` 保留原返回，`name` 默认等于规范化后的工作区相对 `path`，可显式覆盖为其它安全逻辑路径；`paths` 优先且逐项返回 `ok/error`，成功项不回滚，每项使用自身完整相对 path 并忽略顶层 `name/description`；name 中的 `/` 在产物侧边栏显示为虚拟目录，不创建或移动物理文件；预览 kind 由服务端内部推断，最终报告也必须声明 |
-| `run_shell` | `command` 或 `scriptPath` 二选一，可选 `arguments`、`runner_id`、`environment_id`、`wait_ms`、`background` | Agent × Runner Workspace 中的新沙箱进程；按环境 ID 使用最新版，无跨调用 cd/export/解释器内存；等待到期不停止进程 |
+| `run_shell` | `command` 或 `scriptPath` 二选一，可选 `arguments`、`runner_id`、`environment_id`、`wait_ms`、`background` | Agent × Runner Workspace 中的新沙箱进程；按环境 ID 使用最新版，无跨调用 cd/export/解释器内存；`scriptPath` 仅接受 Bash 脚本并以 `/usr/bin/bash` 执行，Python/R 脚本须通过 `command` 指定显式解释器（例如 `command="python analysis.py"` 或 `command="Rscript analysis.R"`）；等待到期不停止进程，停止 run 会取消其非终态执行 |
 | `execution_status` / `execution_logs` / `execution_cancel` | Execution ID；状态支持列举/等待，日志支持 cursor | 独立管理通道，不另起 Shell、不取 Workspace 写锁 |
 | `workspace_transfer` | workspaces/start/list/status/cancel；显式 Workspace ID 与文件映射 | 复制已提交快照，记录逐文件结果与部分成功，不自动声明 Artifact |
 | `timer_create` / `timer_list` / `timer_cancel` | `after_ms` 与 `at` 二选一，message，可选 execution_id；取消用 timer_id | 所属 Agent 的一次性提醒；Stop/Archive 禁止自动唤醒并取消待触发提醒 |
+| `schedule_create` / `schedule_list` / `schedule_view` / `schedule_edit` | 创建：`title`（≤120）、`prompt`、`target`（`this_session` / `new_once` / `new`），以及 `rrule`（DTSTART + RRULE）、`cron`（5 段，显式 IANA 时区）、`every_seconds`、`after_seconds` 四选一。列表：可选 `active`、`limit`、`offset`。查看：`id`。编辑：`id`、`action`（`update` / `pause` / `resume` / `delete`），可选 `title`、`prompt`、`rrule`、`cron`、`every_seconds`、`after_seconds`、`timezone`、`target`、`active`、`expectedUpdatedAt` | Host 定时任务；最小间隔 60 秒，每个 Agent 最多 10 个活跃任务，投递历史保留 50 条。创建、更新和恢复需要用户明确授权；所属 Agent 暂停或删除运行中的任务不需要新的授权卡片。每次到点按 target 把 prompt 作为正常模型回合入队。重启后错过的发生时间最多补投一次，随后计算下一次未来时间；目标会话不可用或已归档时记录失败并暂停任务 |
 | `read_tool_output` | `ref`；可选且互斥的行范围（`offset`、`limit`）、字符范围（`charOffset`、`charLimit`）或文本搜索（`query`、`contextChars`、`maxMatches`、`caseSensitive`） | 从已存工具结果中恢复一个明确缺失的事实；重复或累计读取过多会提示收敛，但不会阻止合理读取 |
 
 所有工具结果在进入模型输入前经过同一个边界：普通的非自限界结果超过 8 KiB 时原样落盘并在消息元数据中附结构化 ref，保证后续压缩可恢复；超过 2000 行或 50 KiB 时，首次展示即改为 head/tail 预览 + ref。完整正文按 Session 保存在 `<dataDir>/tool-outputs/<sessionId>/`。`read_tool_output` 应优先用 `query` 做普通文本搜索，常规文本使用行范围，只有单行过宽时才使用字符范围；三种模式的返回都限制在约 40 KiB。工具在单次 AgentRun 内按 ref 统计读取，重复范围/查询或累计约 64/96 KiB 时会提醒模型只为明确缺失信息继续读取，但不会阻断合理操作。阈值可通过 `.env.example` 中的 `SCIENCE_AGENT_TOOL_OUTPUT_*` 环境变量调整。
@@ -29,7 +30,7 @@
 显式 `recovery_context` 仅在当前前提条件与正常权限通过后建立关联的新尝试；
 读取元数据不会启动任务。
 
-## 产品 Web 工具（native 默认可见；JiuwenSwarm 可使用自有工具）
+## 产品 Web 工具（native 默认可见；Hyperbot 目录在 Bot 授权原生 `web_search` / `fetch_webpage` 时不提交对应的产品工具）
 
 | 工具 | 参数 | 行为与边界 |
 |---|---|---|
@@ -42,9 +43,9 @@
 
 | 工具 | 出现条件 | 参数要点 |
 |---|---|---|
-| `update_plan` | native Agent run，或设置 `SCIENCE_AGENT_JIUWENSWARM_PLANNING=update_plan` 的 JiuwenSwarm run | 完整替换的 `plan` 快照（0–20 项，每项包含 `step` 与状态），以及可选 `explanation`；空列表表示清空计划 |
+| `update_plan` | native 或 Hyperbot Agent run，或设置 `SCIENCE_AGENT_JIUWENSWARM_PLANNING=update_plan` 的 JiuwenSwarm run | 完整替换的 `plan` 快照（0–20 项，每项包含 `step` 与状态），以及可选 `explanation`；空列表表示清空计划 |
 | `task` | 主运行注入（子 Agent 内不可再派生） | `description`（≤80 字符）、`prompt`（≤20000）、可选 `brief`（Brief v1 契约，见 [subagent-orchestration.md](../developer-docs/subagent-orchestration.md#41-subagent-brief-v1-契约)）、`inputPaths`（≤50）、`max_turns`（≤300）、`timeout_seconds`（≤3600）、`specialistId`、`tools`（白名单，≤32）；同轮多次调用可并行 |
-| `query_graph` | 在 System Settings 中启用 ScienceMemory | `query`：跨会话记忆图的大小写不敏感子串搜索，返回 `{hits, total, truncated}` |
+| `query_graph` | 在 **设置 → 科学记忆** 中启用科学记忆 | `query`：跨会话记忆图的大小写不敏感子串搜索，返回 `{hits, total, truncated}` |
 
 `update_plan` 是 run 范围内的轻量进度快照，不是审批门禁，也不是治理实体。每次调用都会完整替换计划，因此新增、删除、重排和状态更新共用一个接口。同一 LLM step 声明多个 `update_plan` 时，只提交模型声明顺序中的最后一次；此前调用以 superseded 成功结束。成功提交的 `plan.updated` 写入 run event stream，并折叠后注入下一次模型调用；主 Agent 与各子 Agent 分别维护自己的快照。
 
@@ -65,7 +66,7 @@
 | `environment_install` | `environmentId`、`packages[]`，可选 `manager` / `channels[]` / `indexUrl` | `manager` 默认 `conda`；Python 环境可选 `pip` 安装一个或多个 PyPI 规格或当前 Session workspace 相对 `.whl`。仅 `manager=pip` 可传独立 HTTPS `indexUrl`，效果等价于单次 `pip --index-url` 并覆盖全局 pip 源。包规格不接受远程 URL；本地 wheel 按 SHA-256 持久保存并写入 revision snapshot。conda 渠道仍须在白名单或内置镜像预设内 |
 | `environment_uninstall` | `environmentId`、`packages[]` | 使用 conda package spec 卸载；成功产生新 revision |
 
-四个 mutation 工具使用独立的 `code / scientific-environments` 权限资源；base 始终只读。Agent 系统提示明确要求通过这些工具治理托管前缀，不把 `run_shell` 中直调 conda/mamba/micromamba/pip 作为支持路径。系统设置中的 pip 源可选 `Official upstream`、`Tsinghua TUNA`、`USTC` 或 `Huawei Cloud`，其中 `Huawei Cloud` 使用 `https://mirrors.huaweicloud.com/repository/pypi/simple`；conda 源可选前三项，不提供 Huawei Cloud 预设。设置页只显示来源名称，不附加地区描述。源优先级为“单次显式源 > 全局选择 > 官方上游”。设置页没有 Session workspace 上下文，因此 pip 只能使用 PyPI 名称规格，不能提交本地 wheel 路径。`indexUrl` 仅在 `manager=pip` 时有效，必须是符合实现校验的 HTTPS 且不得含凭据、query 或 fragment（长度 ≤2048、无空白/控制字符，首尾空白会被裁剪）。离线缓存模式仍校验该字段，但安装命令会静默忽略网络 index，改用 `--no-index --find-links`。pip 自定义源应通过结构化的 `indexUrl` 表达，不要用 `run_shell` 直调 pip 拼参数。等价于 `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu` 的受控调用示例：
+四个 mutation 工具使用独立的 `code / scientific-environments` 权限资源；base 始终只读。Agent 系统提示明确要求通过这些工具治理托管前缀，不把 `run_shell` 中直调 conda/mamba/micromamba/pip 作为支持路径。在 **设置 → 运行环境** 的 **全局安装源** 中，pip 源可选 `Official upstream`、`Tsinghua TUNA`、`USTC` 或 `Huawei Cloud`，其中 `Huawei Cloud` 使用 `https://mirrors.huaweicloud.com/repository/pypi/simple`；conda 源可选前三项，不提供 Huawei Cloud 预设。该页只显示来源名称，不附加地区描述。源优先级为“单次显式源 > 全局选择 > 官方上游”。该页没有 Session workspace 上下文，因此 pip 只能使用 PyPI 名称规格，不能提交本地 wheel 路径。`indexUrl` 仅在 `manager=pip` 时有效，必须是符合实现校验的 HTTPS 且不得含凭据、query 或 fragment（长度 ≤2048、无空白/控制字符，首尾空白会被裁剪）。离线缓存模式仍校验该字段，但安装命令会静默忽略网络 index，改用 `--no-index --find-links`。pip 自定义源应通过结构化的 `indexUrl` 表达，不要用 `run_shell` 直调 pip 拼参数。等价于 `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu` 的受控调用示例：
 
 ```json
 {
@@ -98,13 +99,13 @@
 | `get_evolve_budget` | 部署注册了演进能力 | 读取当前 Session 模型上一次搜索实际会拿到的预算 —— run 将记录的 thinking 设置、每种算法的单次调用上限、以及整次 run 的 token 与时长上限。应在向用户请求花钱的 checkpoint 之前读取，使用户批准的是上限与总量，而不是被请求的设置 |
 | `get_evolve_run` | 部署注册了演进能力 | 读取某次搜索的状态与结果。不是等待机制 —— 面板会自行流式显示进度，轮询它只会花掉搜索需要的预算 |
 | `stop_evolve_run` | 部署注册了演进能力且能停止 run | `runId`（必填，`create_evolve_run` 返回的 id）。用户的评分公式或评估器改变时，先停掉正在跑的搜索再提新的：同时跑两个搜索会平分预算、各按不同公式打分，用户也无法判断哪个结果算数。停止一个已结束的搜索不会报错，只回它的终态 |
-| `read_skill` | 本次运行至少选择一个技能 | `skillId`（枚举限定为本次运行选中的技能）；按需读取冻结 revision 的完整 `SKILL.md` instructions，并列出可选 supporting resources |
-| `read_skill_resource` | 选中的技能中至少一个带文本资源 | `skillId`（枚举限定为本次运行选中的技能）+ `path`；读取 `read_skill` 后按需加载 supporting resource，返回有界 UTF-8 内容，**从不**执行或安装 |
-| `create_skill` | 主 Agent 本次运行选中且已通过 `read_skill` 加载 `skill-creator` | 从用户明确描述生成持久化但未激活的 Skill 草稿；同名待审 Skill 的再次修改会更新同一个审核项，并与上一次 Agent 提案做 Diff；对话中提供审核入口，用户确认后把审核内容发布为 Skill Library 的新不可变版本，并同时装进技能目录 |
+| `read_skill` | 本次运行至少选择一个技能（Hyperbot 目录不提交，改用原生 `read_skill`） | `skillId`（枚举限定为本次运行选中的技能）；按需读取冻结 revision 的完整 `SKILL.md` instructions，并列出可选 supporting resources |
+| `read_skill_resource` | 选中的技能中至少一个带文本资源（Hyperbot 目录不提交，改用原生 `read_skill` 的资源路径） | `skillId`（枚举限定为本次运行选中的技能）+ `path`；读取 `read_skill` 后按需加载 supporting resource，返回有界 UTF-8 内容，**从不**执行或安装 |
+| `create_skill` | 主 Agent 本次运行选中且已通过 `read_skill` 加载 `skill-creator` | 从用户明确描述生成持久化但未激活的 Skill 草稿；同名待审 Skill 的再次修改会更新同一个审核项，并与上一次 Agent 提案做 Diff。草稿的审核、确认与发布目前只通过 API 提供（`/api/skill-review-drafts`、`/api/skill-libraries`），桌面端 **技能** 页面没有草稿审核或发布入口 |
 | `propose_skill_library_update` | 本次运行有可写的 Skill Library（内置库只读） | 根据 `libraryId`、可选 `baseVersionId`、1–16 个操作和理由创建待处理的自进化提案；执行 dry-run 提交并返回 diff、诊断与冲突，不移动库的 head |
 | `publish_skill_library_update` | 本次运行有可写的 Skill Library，且用户已授权 | 在 `host` 权限提示下（资源 `skill-library-proposals:<ids>`，审批卡片 `skill-publish`）发布同一库的 1–50 个提案。所有仍待处理的提案会合并为一个新的不可变库版本；已发布的 id 视为已满足并返回其既有 `publishedVersionId`，因此重试丢失的响应是安全的，全部为已发布提案的批次不会创建新版本。已拒绝或不存在的 id 会报错，并点明 id 与状态 |
 
-技能加载流程见 [skill-progressive-disclosure.md](../developer-docs/skill-progressive-disclosure.md)。本次运行已选技能的**完整冻结包**在沙箱启动前就已放入只读的 `$SCIENCEDISCOVERY_SKILLS_DIR/<skillId>`，Prompt 逐个给出包路径和包 hash。引用时用该变量而不是它展开后的值——`/skills` 只在 bubblewrap 下成立。`read_file` 与 `list_files` 可直接分页读取包内文件，并接受 `$SCIENCEDISCOVERY_SKILLS_DIR/...`、`${SCIENCEDISCOVERY_SKILLS_DIR}/...` 和裸 bind 路径三种写法；`run_shell` 的 `scriptPath` 也可以直接指向包内脚本并用 `arguments` 传显式 argv，无需先复制到工作区。`$SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR` 是为后续自演进预留的可写目录，默认为空。放入技能包**不等于**自动执行或安装其中的 `scripts/`；执行必须由 Agent 显式发起。`read_skill` / `read_skill_resource` 作为兼容通道保留。
+技能加载流程见 [skill-progressive-disclosure.md](../developer-docs/skill-progressive-disclosure.md)。本次运行已选技能的**完整冻结包**在沙箱启动前就已放入只读的 `$SCIENCEDISCOVERY_SKILLS_DIR/<skillId>`，Prompt 逐个给出包路径和包 hash。引用时用该变量而不是它展开后的值——`/skills` 只在 bubblewrap 下成立。`read_file` 与 `list_files` 可直接分页读取包内文件，并接受 `$SCIENCEDISCOVERY_SKILLS_DIR/...`、`${SCIENCEDISCOVERY_SKILLS_DIR}/...` 和裸 bind 路径三种写法；`run_shell` 的 `scriptPath` 也可以直接指向包内 Bash 脚本并用 `arguments` 传显式 argv，无需先复制到工作区（非 Bash 脚本会在派发前被拒绝，须通过 `command` 指定显式解释器执行）。`$SCIENCEDISCOVERY_SKILL_EXTENSIONS_DIR` 是为后续自演进预留的可写目录，默认为空。放入技能包**不等于**自动执行或安装其中的 `scripts/`；执行必须由 Agent 显式发起。`read_skill` / `read_skill_resource` 作为兼容通道保留。Hyperbot 后端不提交这两个工具，并在提示词中要求模型只用原生 `read_skill` / `search_skills`、不要用 `read_file` 直读包。
 
 `run_npu_job` 是独立、显式启用的 Host NPU Broker，不是通用宿主 Shell。Broker 只启动白名单固定入口并校验 Session 归属。Agent 传 `environment_id`，API 将其最新版转换为 Broker 内部审计字段；旧 Revision ID 不能作为环境选择项。通过 `environment_list` 和受控环境工具准备依赖后传入环境 ID。NPU 硬件可用性和特定 workload 验证与常规沙箱 Shell 分开管理。
 

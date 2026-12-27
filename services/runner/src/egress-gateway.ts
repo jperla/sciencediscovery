@@ -23,6 +23,7 @@ import { resolve } from "node:path";
 import {
   allowedDomainMatches,
   isIpLiteral,
+  isLoopbackHost,
   type ResolvedProxy,
   type SandboxNetworkAccess,
 } from "@sciencediscovery/schema";
@@ -122,7 +123,16 @@ export function isPrivateAddress(address: string, family: number): boolean {
     if (value.startsWith("fe80:") || value.startsWith("fc") || value.startsWith("fd")) return true;
     // IPv4-mapped IPv6 (::ffff:10.0.0.1) is still the IPv4 address.
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(value);
-    return mapped ? isPrivateAddress(mapped[1]!, 4) : false;
+    if (mapped) return isPrivateAddress(mapped[1]!, 4);
+    // WHATWG URL parsing canonicalizes the dotted spelling to two hex groups.
+    // Apply the same IPv4 decision after that normalization, too.
+    const hexadecimal = /^::ffff:([a-f\d]{1,4}):([a-f\d]{1,4})$/u.exec(value);
+    if (hexadecimal) {
+      const high = Number.parseInt(hexadecimal[1]!, 16);
+      const low = Number.parseInt(hexadecimal[2]!, 16);
+      return isPrivateAddress(`${high >>> 8}.${high & 255}.${low >>> 8}.${low & 255}`, 4);
+    }
+    return false;
   }
   const octets = address.split(".").map(Number);
   const [first, second] = octets as [number, number];
@@ -165,6 +175,7 @@ export class EgressGateway {
   private readonly tcpHost?: string;
   private tcpPort?: number;
   private closed = false;
+  private readonly sockets = new Set<Socket>();
   /**
    * Outbound route for traffic the allowlist already accepted. Mutable because
    * one gateway serves a policy revision for as long as that revision is in
@@ -182,6 +193,7 @@ export class EgressGateway {
     this.tcpHost = options.tcpHost;
     this.resolveAddresses = options.resolveAddresses ?? ((host) => lookup(host, { all: true }));
     this.server = createHttpServer();
+    this.server.on("connection", (socket) => this.trackSocket(socket));
     this.server.on("connect", (request, clientSocket: Socket, head: Buffer) => {
       void this.handleConnect(request, clientSocket, head);
     });
@@ -227,9 +239,19 @@ export class EgressGateway {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    // HTTP's closeAllConnections excludes upgraded CONNECT sockets. Leaving
+    // these alive makes execution finalization wait for a remote idle timeout.
+    for (const socket of this.sockets) socket.destroy();
     this.server.closeAllConnections();
     await new Promise<void>((resolveClose) => this.server.close(() => resolveClose()));
     if (!this.tcpHost) await rm(this.socketPath, { force: true });
+  }
+
+  private trackSocket(socket: Socket): void {
+    if (this.closed) { socket.destroy(); return; }
+    if (this.sockets.has(socket)) return;
+    this.sockets.add(socket);
+    socket.once("close", () => this.sockets.delete(socket));
   }
 
   /**
@@ -257,7 +279,10 @@ export class EgressGateway {
   /** Decide one target. `domain-allowlist` checks the allowlist first, then the
    * resolved address class; `open` skips the allowlist but keeps the
    * private-address filter, so an open sandbox still cannot probe this
-   * deployment's own network.
+   * deployment's own network. A loopback host (`127.0.0.1` or `localhost`) is
+   * decided by the loopback entries of the allowlist itself: there is nothing
+   * to resolve, and the entry's own port scoping is the authorization (issue
+   * #2817, local scoring services). Every other IP literal stays denied.
    */
   async decide(host: string, port: number): Promise<EgressGatewayDecision> {
     if (this.access.mode === "none") {
@@ -265,6 +290,15 @@ export class EgressGateway {
     }
     if (this.access.mode === "open") {
       return this.decideOpen(host);
+    }
+    if (isLoopbackHost(host)) {
+      if (allowedDomainMatches(this.access.allowedDomains, host, port)) {
+        return { address: "127.0.0.1", allowed: true };
+      }
+      return {
+        allowed: false,
+        reason: `${host}:${port} is loopback; sandbox network access allows loopback only through an allowed-domains entry such as ${host}:${port}`,
+      };
     }
     if (isIpLiteral(host)) {
       return { allowed: false, reason: `${host} is an IP address; sandbox network access allows domain names only` };
@@ -311,7 +345,7 @@ export class EgressGateway {
   }
 
   private note(allowed: boolean, host: string, port: number, detail: { proxy?: string; reason?: string } = {}): void {
-    if (!allowed && this.access.mode === "domain-allowlist" && !isIpLiteral(host)
+    if (!allowed && this.access.mode === "domain-allowlist" && !isIpLiteral(host) && !isLoopbackHost(host)
       && !allowedDomainMatches(this.access.allowedDomains, host, port) && this.deniedHosts.size < 16) {
       this.deniedHosts.add(`${host.toLowerCase().replace(/\.$/, "")}:${port}`);
     }
@@ -336,21 +370,30 @@ export class EgressGateway {
     // The allowlist decision comes first and is unconditional: a refused target
     // is answered here, so no proxy ever learns the sandbox wanted to reach it.
     const decision = await this.decide(host, port);
+    if (this.closed || clientSocket.destroyed) return;
     if (!decision.allowed) {
       this.note(false, host, port, { reason: decision.reason });
       clientSocket.end(`HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nX-Sandbox-Network: ${decision.reason}\r\n\r\n`);
       return;
     }
+    // A loopback entry authorizes the host's own machine (issue #2817): that
+    // destination is by definition not behind this deployment's outbound proxy,
+    // so the connection dials the loopback address directly. Only the
+    // domain-allowlist path has such an entry; open mode keeps its configured
+    // proxy route (issue #2856).
+    const direct = this.access.mode === "domain-allowlist" && isLoopbackHost(host);
     let proxy: URL | undefined;
-    try {
-      proxy = egressProxyForTarget(this.proxy, { host, port, tls: true });
-    } catch (error) {
-      const reasons = failureReasons(error, { proxied: true, target: `${host}:${port}` });
-      this.note(false, host, port, { reason: reasons.logged });
-      clientSocket.end(
-        `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nX-Sandbox-Network: ${reasons.sandbox}\r\n\r\n`,
-      );
-      return;
+    if (!direct) {
+      try {
+        proxy = egressProxyForTarget(this.proxy, { host, port, tls: true });
+      } catch (error) {
+        const reasons = failureReasons(error, { proxied: true, target: `${host}:${port}` });
+        this.note(false, host, port, { reason: reasons.logged });
+        clientSocket.end(
+          `HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nX-Sandbox-Network: ${reasons.sandbox}\r\n\r\n`,
+        );
+        return;
+      }
     }
     this.note(true, host, port, { ...(proxy ? { proxy: proxyEndpoint(proxy) } : {}) });
 
@@ -370,6 +413,9 @@ export class EgressGateway {
       clientSocket.destroy();
     };
     const tunnel = (upstream: Socket) => {
+      this.trackSocket(upstream);
+      // DNS/proxy negotiation can finish after the execution released us.
+      if (this.closed || clientSocket.destroyed) { upstream.destroy(); return; }
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       // Bytes the client pipelined behind the CONNECT were already read off the
       // socket by the HTTP parser; without this they would be silently dropped.
@@ -378,6 +424,7 @@ export class EgressGateway {
       clientSocket.pipe(upstream);
       upstream.on("error", (error: Error) => fail(error));
       clientSocket.on("error", () => upstream.destroy());
+      clientSocket.once("close", () => upstream.destroy());
     };
     if (proxy) {
       // The proxy resolves the name itself, so the pinned address is not used
@@ -391,6 +438,7 @@ export class EgressGateway {
       return;
     }
     const upstream = connect({ host: decision.address!, port }, () => tunnel(upstream));
+    this.trackSocket(upstream);
     upstream.once("error", (error) => fail(error));
   }
 
@@ -420,19 +468,25 @@ export class EgressGateway {
       response.end(`${decision.reason}\n`);
       return;
     }
+    // Same rule as CONNECT: a loopback entry reaches the host's own machine,
+    // which an outbound proxy never sits in front of (issue #2817). Open mode
+    // has no loopback entry and keeps using the configured proxy (issue #2856).
+    const direct = this.access.mode === "domain-allowlist" && isLoopbackHost(target.hostname);
     let proxy: URL | undefined;
     let authorization: string | undefined;
-    try {
-      proxy = egressProxyForTarget(this.proxy, { host: target.hostname, port, tls: false });
-      // Inside the same guard as the route itself: reading the credential can
-      // fail on a malformed URL, and this handler is called without a catch.
-      authorization = proxy ? proxyAuthorizationValue(proxy) : undefined;
-    } catch (error) {
-      const reasons = failureReasons(error, { proxied: true, target: target.hostname });
-      this.note(false, target.hostname, port, { reason: reasons.logged });
-      response.writeHead(502, { "content-type": "text/plain" });
-      response.end(`${reasons.sandbox}\n`);
-      return;
+    if (!direct) {
+      try {
+        proxy = egressProxyForTarget(this.proxy, { host: target.hostname, port, tls: false });
+        // Inside the same guard as the route itself: reading the credential can
+        // fail on a malformed URL, and this handler is called without a catch.
+        authorization = proxy ? proxyAuthorizationValue(proxy) : undefined;
+      } catch (error) {
+        const reasons = failureReasons(error, { proxied: true, target: target.hostname });
+        this.note(false, target.hostname, port, { reason: reasons.logged });
+        response.writeHead(502, { "content-type": "text/plain" });
+        response.end(`${reasons.sandbox}\n`);
+        return;
+      }
     }
     this.note(true, target.hostname, port, { ...(proxy ? { proxy: proxyEndpoint(proxy) } : {}) });
     // Through a proxy the request keeps its absolute form and goes to the proxy
@@ -453,6 +507,10 @@ export class EgressGateway {
       response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers);
       upstreamResponse.pipe(response);
     });
+    // A cancelled sandbox closes its downstream response. Piping alone does
+    // not cancel the ClientRequest, so an endless origin would keep its socket
+    // and workload alive after the execution's gateway was released.
+    response.once("close", () => upstream.destroy());
     upstream.on("error", (error) => {
       const reasons = failureReasons(error, { proxied: proxy !== undefined, target: target.hostname });
       this.log?.("denied", {

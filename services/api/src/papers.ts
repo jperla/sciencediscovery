@@ -33,7 +33,8 @@ import { resolveWorkspaceFile, scanWorkspace } from "@sciencediscovery/workspace
 import { CasStore } from "@sciencediscovery/cas";
 import { normalizeUsage } from "@sciencediscovery/model";
 
-import { SessionStore } from "./store.js";
+import { SessionStore, SessionStoreHttpError } from "./store.js";
+import { isInvalidTokenMessage, waitForRenewedToken } from "./auth-renewal.js";
 
 const execFileAsync = promisify(execFile);
 export const MAX_PAPER_PDF_BYTES = 50 * 1024 * 1024;
@@ -240,7 +241,7 @@ export class PaperService {
     this.store.assertSessionWritable(input.sessionId);
     const acquisition = (await this.store.listPaperAcquisitions(input.sessionId))
       .find((paper) => paper.id === input.paperId);
-    if (!acquisition) throw new Error("Paper not found");
+    if (!acquisition) throw new SessionStoreHttpError("Paper not found", 404);
     const model = this.store.getModel(input.modelId);
     if (!model) throw new Error("Vision model not found");
     if (!model.vision) throw new Error("The selected model is not marked as vision capable");
@@ -286,7 +287,9 @@ export class PaperService {
       paperId: acquisition.id,
       prompt,
     }));
-    const response = await completeChatRequest({ ...model, apiToken, proxy: resolveProxyForUrl(this.store.resolveProxy(model.proxyPolicy), model.baseUrl) }, {
+    const requestVision = (token: string) => completeChatRequest(
+      { ...model, apiToken: token, proxy: resolveProxyForUrl(this.store.resolveProxy(model.proxyPolicy), model.baseUrl) },
+      {
         messages: [{
           content: [
             { text: prompt, type: "text" },
@@ -298,7 +301,26 @@ export class PaperService {
           role: "user",
         }],
         temperature: 0,
-    }, AbortSignal.timeout(90_000), this.fetchImpl, MAX_VISION_RESPONSE_BYTES);
+      }, AbortSignal.timeout(90_000), this.fetchImpl, MAX_VISION_RESPONSE_BYTES,
+    );
+    let response = await requestVision(apiToken);
+    if (response.status === 401) {
+      // The credits token is renewed by the client and written back to the
+      // provider. Wait for that write and retry once, so a request that raced
+      // the renewal does not fail the whole analysis. A 401 for any other
+      // reason (a rejected custom key) is reported unchanged.
+      const rejected = await response.text();
+      const renewed = isInvalidTokenMessage(rejected)
+        ? await waitForRenewedToken({
+          rejected: apiToken,
+          resolveToken: () => this.store.getModelApiToken(model.id),
+          // A custom key has no client renewal to wait for.
+          ...(this.store.isManagedCreditsModel(model.id) ? {} : { waitMs: 0 }),
+        })
+        : undefined;
+      if (!renewed) throw new Error(`Vision model failed with HTTP 401: ${rejected.slice(0, 2000)}`);
+      response = await requestVision(renewed);
+    }
     if (!response.ok) throw new Error(`Vision model failed with HTTP ${response.status}: ${(await response.text()).slice(0, 2000)}`);
     const declaredLength = Number(response.headers.get("content-length") || "0");
     if (declaredLength > MAX_VISION_RESPONSE_BYTES) throw new Error("Vision model response exceeds the byte limit");
@@ -309,7 +331,12 @@ export class PaperService {
     const content = responseBody.choices?.[0]?.message?.content?.trim();
     if (!content) throw new Error("Vision model returned no content");
     const usage = normalizeUsage(responseBody.usage, "openai-chat-completions");
-    const modelUsage = usage && { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, reasoningTokens: usage.reasoningTokens ?? null, totalTokens: usage.totalTokens };
+    const modelUsage = usage && {
+      ...(typeof usage.cacheReadTokens === "number" ? { cacheReadTokens: usage.cacheReadTokens } : {}),
+      ...(typeof usage.cacheWriteTokens === "number" ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+      inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+      reasoningTokens: usage.reasoningTokens ?? null, totalTokens: usage.totalTokens,
+    };
 
     const id = randomUUID();
     const resultPath = `${dirname(acquisition.pdfPath)}/vision/${id}.md`;
@@ -374,6 +401,9 @@ export class PaperService {
           this.frozenCommand ? [...this.frozenCommand.args, pdfPath, analysisPath] : [this.workerPath, pdfPath, analysisPath],
           {
           encoding: "utf8",
+          // Force UTF-8 std streams: on Windows the worker otherwise prints in
+          // the OEM code page, which is not the encoding this reader assumes.
+          env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
           maxBuffer: 10 * 1024 * 1024,
           signal: options.signal,
           timeout: 120_000,

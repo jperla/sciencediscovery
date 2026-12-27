@@ -20,6 +20,21 @@ import type { SessionStore } from "../store.js";
 import { sandboxNetworkAccess } from "../store/sandbox-network.js";
 import { runLog } from "../logging.js";
 
+/** Why a one-use network ticket was refused. The message stays unchanged for
+ *  existing readers and tests; the code is the structured half a caller or an
+ *  audit record can branch on without parsing English (#2056). */
+export type SandboxNetworkTicketFailureCode =
+  | "SANDBOX_NETWORK_AUTHORIZATION_UNKNOWN"
+  | "SANDBOX_NETWORK_AUTHORIZATION_FOREIGN"
+  | "SANDBOX_NETWORK_GRANT_REVOKED";
+
+export class SandboxNetworkTicketError extends Error {
+  constructor(readonly code: SandboxNetworkTicketFailureCode, message: string) {
+    super(message);
+    this.name = "SandboxNetworkTicketError";
+  }
+}
+
 const RETRY = "No code was executed by this decision. For a previous execution, reconcile files and remote side effects first. Then explicitly issue a safe NEW run_shell call with network_authorization_id. Never replay a running or unknown execution. Report required retrieval as blocked until it succeeds; do not silently substitute web_search success.";
 
 export interface SandboxNetworkCommandScope {
@@ -34,7 +49,7 @@ export interface SandboxNetworkCommandScope {
  * Always Allow auto-authorization that would survive a switch to Ask mode.
  */
 const reusableShellSource = (source?: PermissionAuthorizationSource) =>
-  source !== undefined && source !== "always_allow";
+  source !== undefined && source !== "always_allow" && source !== "auto";
 
 /** Owned by one binding, never the shared root permission cell or Session epoch. */
 export function createSandboxNetworkConsent(options: {
@@ -58,7 +73,10 @@ export function createSandboxNetworkConsent(options: {
   const ticketFor = async (id: string, runnerId: string, signal?: AbortSignal) => {
     await active(runnerId, signal);
     const ticket = tickets.get(id);
-    if (!ticket || ticket.runnerId !== runnerId) throw new Error("Unknown, consumed or foreign sandbox network authorization");
+    if (!ticket) throw new SandboxNetworkTicketError("SANDBOX_NETWORK_AUTHORIZATION_UNKNOWN",
+      "Unknown, consumed or foreign sandbox network authorization");
+    if (ticket.runnerId !== runnerId) throw new SandboxNetworkTicketError("SANDBOX_NETWORK_AUTHORIZATION_FOREIGN",
+      "Unknown, consumed or foreign sandbox network authorization");
     return ticket;
   };
   const request = async (input: { hosts: string[]; purpose: string; runnerId?: string }, signal?: AbortSignal, toolCallId?: string,
@@ -67,6 +85,11 @@ export function createSandboxNetworkConsent(options: {
     await active(runnerId, signal);
     if (!Array.isArray(input.hosts) || !input.hosts.length || input.hosts.length > 16) throw new Error("Declare 1–16 exact hosts");
     const hosts = normalizeAllowedDomains(input.hosts);
+    // Loopback is admin-owned allowlist territory, not consent territory
+    // (issue #2817): the shared parser accepts it, but this in-conversation
+    // path must keep refusing it so sandboxed code cannot ask its way to the
+    // host's own services.
+    if (hosts.some(host => parseAllowedDomain(host).loopback)) throw new Error("Declare exact non-loopback hosts; authorize 127.0.0.1 or localhost through the sandbox network allowed-domains settings");
     if (hosts.some(host => parseAllowedDomain(host).wildcard) || hosts.join(", ").length > 4200) throw new Error("Declare exact hosts, at most 4200 characters in total; no wildcards");
     const purpose = input.purpose.trim().replace(/\s+/g, " ");
     if (!purpose || purpose.length > 100) throw new Error("Network purpose must be 1–100 characters");
@@ -93,6 +116,7 @@ export function createSandboxNetworkConsent(options: {
     if (authorization.source === "always_allow") {
       try {
         await options.publishRunEvent?.({
+          action: "sandbox_network",
           agentId: options.agentId,
           authorizationId: authorization.id,
           executionId: options.executionId,
@@ -116,6 +140,11 @@ export function createSandboxNetworkConsent(options: {
   };
   return {
     request,
+    /** Model-facing inspection may repeat only a still-owned, unspent ticket. */
+    isAuthorizationActive(id: string): boolean {
+      const ticket = tickets.get(id);
+      return Boolean(ticket && grantActive(ticket.grantId));
+    },
     /**
      * The shell approval a matching token re-run may reuse, or undefined when
      * it must ask again. Reuse requires the exact command/cwd/Runner scope, an
@@ -140,8 +169,13 @@ export function createSandboxNetworkConsent(options: {
       if (!id) return epoch;
       await active(runnerId, signal);
       const ticket = tickets.get(id);
-      if (!ticket || ticket.runnerId !== runnerId) throw new Error("Unknown, consumed or foreign sandbox network authorization");
-      if (ticket.grantId && options.store.getPermissionGrant(ticket.grantId)?.state !== "active") throw new Error("Sandbox network grant was revoked");
+      if (!ticket) throw new SandboxNetworkTicketError("SANDBOX_NETWORK_AUTHORIZATION_UNKNOWN",
+        "Unknown, consumed or foreign sandbox network authorization");
+      if (ticket.runnerId !== runnerId) throw new SandboxNetworkTicketError("SANDBOX_NETWORK_AUTHORIZATION_FOREIGN",
+        "Unknown, consumed or foreign sandbox network authorization");
+      if (ticket.grantId && options.store.getPermissionGrant(ticket.grantId)?.state !== "active") {
+        throw new SandboxNetworkTicketError("SANDBOX_NETWORK_GRANT_REVOKED", "Sandbox network grant was revoked");
+      }
       tickets.delete(id); // Consume before dispatch, including uncertain transport outcomes.
       const base = epochSandboxNetworkAccess(epoch);
       const { revision: _revision, ...settings } = base;
@@ -162,6 +196,10 @@ export function createSandboxNetworkConsent(options: {
         try {
           const entry = parseAllowedDomain(host);
           if (entry.wildcard) throw new Error("Observed targets must be exact hosts, not wildcards");
+          // Loopback denial stays a hard block, not a consent question (issue
+          // #2817): only an allowlist entry can authorize it, so there is
+          // nothing asking could ever grant.
+          if (entry.loopback) throw new Error("Loopback is authorized through the sandbox network allowed-domains settings, not through conversation consent");
           hosts.push(formatAllowedDomain(entry));
         } catch (error) {
           blockedHosts.push({ host, reason: error instanceof Error ? error.message : "Unsupported sandbox host" });

@@ -29,8 +29,11 @@ export function versioningAuthorities(store: SessionStore, scope: AgentAuthority
   return async () => {
     const session = store.getSession(sessionId);
     const executions = await Promise.all((await store.listExecutionRuns(sessionId))
-      .filter((execution) => execution.turnId === executionId).map(async (execution) => ({
+      .filter((execution) => execution.turnId === executionId).map(async ({ workspaceSnapshot, ...execution }) => ({
         ...execution,
+        // Older remote runs may hold a Runner-owned ref that cannot be a dependency of this record.
+        ...(workspaceSnapshot && !execution.remoteHostAlias && (execution.runnerId ?? "local") === "local"
+          ? { workspaceSnapshot } : {}),
         code: await retain(execution.code), stdout: await retain(execution.stdout), stderr: await retain(execution.stderr),
         envSnapshot: execution.envSnapshot ? await retain(execution.envSnapshot) : null,
       })));
@@ -55,7 +58,7 @@ export function versioningAuthorities(store: SessionStore, scope: AgentAuthority
       shellExecutions: store.shellExecutions.snapshot(sessionId, agentId),
       reviews: await store.listReviews(sessionId),
       // The main Agent acts on this snapshot, so it needs the same stale marker as the
-      // Web UI: a review that a newer version superseded must not read as current.
+      // Desktop client: a review that a newer version superseded must not read as current.
       artifactReviews: annotateReviewStaleness(store, sessionId, await store.listArtifactReviews(sessionId)),
       executions,
     };

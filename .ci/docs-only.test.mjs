@@ -1,6 +1,5 @@
 // Copyright (C) 2026 Huawei Technologies Co., Ltd
 // SPDX-License-Identifier: Apache-2.0
-import { webUiStEntries } from './web-ui-st.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,14 +10,18 @@ import { createTest } from '../test/support/tagged/compat.mjs';
 import { changedPaths, documentationOnly } from './changed-paths.mjs';
 import { gate, route } from './tier-policy.mjs';
 
-const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64'] });
+const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64', 'arch:arm64'] });
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const workflow = readFileSync(join(repository, '.github/workflows/ci.yml'), 'utf8').replaceAll('\r\n', '\n');
 const jobs = Object.fromEntries(workflow.split('\njobs:\n')[1].split(/\n(?=  [\w-]+:\n)/).slice(1)
   .map(block => [block.match(/^  ([\w-]+):/)[1], block]));
 const condition = block => block.match(/\bif: (?:>-\s*)?\$\{\{([\s\S]*?)\}\}/)?.[1].trim();
 const dependencies = name => (jobs[name].match(/^    needs: (.+)/m)?.[1] ?? '').replace(/[\[\]]/g, '').split(', ').filter(Boolean);
-const unaffected = ['ut', 'st', 'e2e-plan', 'e2e', 'desktop-mocked', 'coverage', 'binary', 'docker', 'windows-desktop', 'macos-desktop', 'real-merge', 'real-scheduled'];
+const unaffected = ['client-e2e', 'ut', 'st', 'st-legacy', 'st-real', 'desktop-mocked', 'desktop-system', 'coverage', 'binary', 'docker', 'windows-desktop', 'windows-installed-e2e', 'macos-desktop', 'real-merge', 'real-scheduled'];
+const desktopSpecFiles = [
+  'ui-st-smoke.spec.ts', 'workspace.spec.ts', 'system-readiness.spec.ts',
+  'system-git-swarm.spec.ts', 'system-swarm-skill-editor.spec.ts',
+];
 
 function eligible(expression, needs, { event = 'pull_request', draft = false, success = true, inputs = {} } = {}) {
   if (!expression) return success;
@@ -32,7 +35,7 @@ function eligible(expression, needs, { event = 'pull_request', draft = false, su
 }
 
 function selection(event, paths, { draft = false, profile = 'pr', packagePlatform, failures = {} } = {}) {
-  const policy = route(event, profile, 'jiuwenswarm', paths, packagePlatform);
+  const policy = route(event, profile, 'jiuwenswarm', paths, packagePlatform, { desktopSpecFiles });
   const needs = { policy: { result: 'success', outputs: Object.fromEntries(Object.entries(policy).map(([k, v]) => [k, String(v)])) } };
   const pending = new Set(['l1', ...unaffected, 'merge-gate']);
   while (pending.size) {
@@ -81,7 +84,7 @@ test('only allowed documentation paths qualify; skill documentation requires low
     '.agents/skills/foo/SKILL.md', '.agents/skills/foo/references/note.md'];
   assert.equal(documentationOnly(allowed), true);
   for (const path of ['skills/example.md', 'test/README.md', '.github/workflows/ci.yml', '.ci/README.md', 'packages/example.md',
-    'services/README.md', 'apps/web/README.md', 'README.txt', 'docs-other/guide.md', 'Docs/guide.md',
+    'services/README.md', 'README.txt', 'docs-other/guide.md', 'Docs/guide.md',
     '.agents/skills.md', '.agents/skills/foo.json', '.agents/skills/script.mjs', '.agents/skills/foo/note.MD',
     '.agents/Skills/foo/note.md', '.Agents/skills/foo/note.md', '.agents/README.md', '.agents/other/note.md']) {
     assert.equal(documentationOnly(['docs/guide.md', path]), false, path);
@@ -154,12 +157,14 @@ test('renaming between skill Markdown and product paths checks both endpoints', 
   rename('skills/foo/note.md', '.agents/skills/foo/SKILL.md', product, false);
 });
 
-test('unavailable, empty, malformed or truncated diffs retain the full profile', () => {
+test('unavailable or malformed diffs are distinct from a valid empty diff', () => {
   const event = payload('push', 'a'.repeat(40), 'b'.repeat(40));
-  for (const git of [() => { throw new Error('history unavailable'); }, () => '', () => 'docs/guide.md', () => 'docs/guide.md\0\0']) {
+  for (const git of [() => { throw new Error('history unavailable'); }, () => 'docs/guide.md', () => 'docs/guide.md\0\0']) {
     const paths = changedPaths('push', event, { git });
+    assert.equal(paths, null);
     assert.equal(route('push', 'pr', 'jiuwenswarm', paths).docs_only, false);
   }
+  assert.deepEqual(changedPaths('push', event, { git: () => '' }), []);
   for (const invalid of [null, {}, payload('push', '0'.repeat(40), 'b'.repeat(40)), payload('push', '--bad-revision', 'b'.repeat(40))]) {
     assert.equal(changedPaths('push', invalid, { git: () => assert.fail('invalid revisions must not reach git') }), null);
   }
@@ -170,8 +175,8 @@ test('dispatch and reusable calls never inspect diffs or change the requested pr
     assert.equal(changedPaths(event, {}, { git: () => assert.fail('not a diff event') }), null);
     for (const profile of ['pr', 'merge', 'daily', 'release']) {
       for (const paths of [['docs/guide.md'], ['.agents/skills/foo/SKILL.md']]) {
-        const policy = route(event, profile, 'legacy', paths);
-        assert.equal(policy.docs_only, false); assert.equal(policy.profile, profile); assert.equal(policy.backend, 'legacy');
+        const policy = route(event, profile, 'jiuwenswarm', paths);
+        assert.equal(policy.docs_only, false); assert.equal(policy.profile, profile);
       }
     }
   }
@@ -214,8 +219,8 @@ test('documentation-only PR, push and queue run docs and merge-gate without heav
   const docs = l1Steps.find(step => step.includes('pnpm docs:check'));
   assert.ok(full); assert.ok(docs);
   assert.match(docs, /pnpm install --frozen-lockfile/);
-  const artifacts = jobs['merge-gate'].split(/\n      - /).filter(step => /download-artifact|mocked-report|upload-artifact/.test(step));
-  assert.equal(artifacts.length, 5);
+  const artifacts = jobs['merge-gate'].split(/\n      - /).filter(step => /download-artifact|desktop-report|upload-artifact/.test(step));
+  assert.equal(artifacts.length, 3);
   for (const paths of [['docs/en/guide.md'], ['.agents/skills/foo/SKILL.md', '.agents/skills/foo/references/note.md']]) {
     for (const event of ['pull_request', 'push', 'merge_group']) {
       const needs = selection(event, paths);
@@ -246,8 +251,18 @@ test('documentation-only PR, push and queue run docs and merge-gate without heav
   const normal = selection('merge_group', ['services/api/src/main.ts']);
   assert.equal(eligible(condition(upload), normal, { success: false }), true, 'failed tests must still upload evidence');
   for (const step of artifacts.filter(step => step !== upload)) {
-    assert.equal(eligible(condition(step), normal), true, 'normal profiles must retain E2E artifact accounting');
+    assert.equal(eligible(condition(step), normal), true, 'download the expected result artifacts');
   }
+});
+
+test('the merge gate does not request Desktop evidence when L1 prevented the producer from running', () => {
+  const artifactSteps = jobs['merge-gate'].split(/\n      - /)
+    .filter(step => /download-artifact|desktop-report/.test(step));
+  assert.equal(artifactSteps.length, 2);
+  const needs = selection('workflow_dispatch', null, { profile: 'daily', failures: { l1: 'failure' } });
+  assert.equal(needs['desktop-mocked'].result, 'skipped');
+  for (const step of artifactSteps) assert.equal(eligible(condition(step), needs), false);
+  assert.ok(gate('daily', needs).includes('l1: failure'));
 });
 
 test('documentation-only drafts still check docs and keep the heavy jobs and gate skipped', () => {
@@ -277,17 +292,17 @@ test('mixed, non-documentation and unknown diffs preserve all existing profile s
         const needs = selection(event, paths, { profile });
         const selectedProfile = needs.policy.outputs.profile;
         for (const name of ['l1', 'ut', 'st', 'coverage', 'merge-gate']) assert.equal(needs[name].result, 'success', `${event}: ${name}`);
-        for (const name of ['e2e-plan', 'e2e']) assert.equal(needs[name].result, needs.policy.outputs.mocked === 'true' ? 'success' : 'skipped');
+        for (const name of ['desktop-mocked']) assert.equal(needs[name].result, needs.policy.outputs.mocked === 'true' ? 'success' : 'skipped');
         for (const name of ['binary', 'docker']) assert.equal(needs[name].result, selectedProfile === 'merge' ? 'skipped' : 'success');
-        for (const name of ['windows-desktop', 'macos-desktop']) {
+        for (const name of ['windows-desktop', 'windows-installed-e2e', 'macos-desktop']) {
           assert.equal(needs[name].result, ['daily', 'release'].includes(selectedProfile) ? 'success' : 'skipped', name);
         }
         assert.equal(needs['real-merge'].result, selectedProfile === 'merge' ? 'success' : 'skipped');
         assert.equal(needs['real-scheduled'].result, ['daily', 'release'].includes(selectedProfile) ? 'success' : 'skipped');
         assert.deepEqual(gate(selectedProfile, needs), []);
-        const artifacts = jobs['merge-gate'].split(/\n      - /).filter(step => /download-artifact|mocked-report|upload-artifact/.test(step));
-        for (const step of artifacts) assert.equal(eligible(condition(step), needs), step.includes('desktop-mocked-results') ? needs.policy.outputs.desktop_specs !== 'none' : needs.policy.outputs.mocked === 'true', `${selectedProfile}: E2E artifacts`);
-        for (const name of ['ut', 'st', 'e2e-plan', 'e2e']) {
+        const artifacts = jobs['merge-gate'].split(/\n      - /).filter(step => /download-artifact|desktop-report|upload-artifact/.test(step));
+        for (const step of artifacts) assert.equal(eligible(condition(step), needs), needs['desktop-mocked'].result !== 'skipped', `${selectedProfile}: E2E artifacts`);
+        for (const name of ['ut', 'st', 'st-legacy', 'st-real', 'desktop-mocked', 'desktop-system']) {
           const result = needs[name].result === 'skipped' ? 'success' : 'skipped';
           assert.ok(gate(selectedProfile, { ...needs, [name]: { result } }).length, `${event}: ${name}`);
         }
@@ -296,6 +311,31 @@ test('mixed, non-documentation and unknown diffs preserve all existing profile s
   }
 });
 
+
+test('only a dispatch that asks for it turns the signed macOS chain on', () => {
+  const signed = { signMacos: true };
+  const plain = {};
+  // daily is the profile a nightly runs: ad-hoc unless the dispatch says
+  // otherwise, because the signed chain needs the repo's signing secrets.
+  assert.equal(route('workflow_dispatch', 'daily', 'jiuwenswarm', null, undefined, plain).macos_signed, false);
+  assert.equal(route('workflow_dispatch', 'daily', 'jiuwenswarm', null, undefined, signed).macos_signed, true);
+  // Credentials never follow an input: pull_request and merge_group are routed
+  // to profiles with no desktop job, so the flag cannot switch the chain on.
+  assert.equal(route('pull_request', 'daily', 'jiuwenswarm', null, undefined, signed).macos_signed, false);
+  assert.equal(route('merge_group', 'daily', 'jiuwenswarm', null, undefined, signed).macos_signed, false);
+  assert.equal(route('workflow_dispatch', 'pr', 'jiuwenswarm', null, undefined, signed).macos_signed, false);
+  // A release build has the desktop job too, and still only signs on request.
+  assert.equal(route('workflow_dispatch', 'release', 'jiuwenswarm', null, undefined, plain).macos_signed, false);
+  assert.equal(route('workflow_dispatch', 'release', 'jiuwenswarm', null, undefined, signed).macos_signed, true);
+  // Package keeps its platform-driven answer: the flag cannot override it.
+  assert.equal(route('workflow_dispatch', 'package', 'jiuwenswarm', null, 'macos', signed).macos_signed, false);
+  assert.equal(route('workflow_dispatch', 'package', 'jiuwenswarm', null, 'macos-signed', plain).macos_signed, true);
+  // And the flag may move that one bit only: a different job set would change
+  // what the gate expects to have run.
+  const a = route('workflow_dispatch', 'daily', 'jiuwenswarm', null, undefined, plain);
+  const b = route('workflow_dispatch', 'daily', 'jiuwenswarm', null, undefined, signed);
+  assert.deepEqual(Object.keys(a).filter(key => String(a[key]) !== String(b[key])), ['macos_signed']);
+});
 
 test('package policy selects the coupled installers, macOS, or all without test layers', () => {
   const cases = [
@@ -330,7 +370,7 @@ test('package policy selects the coupled installers, macOS, or all without test 
       assert.ok(gate('package', { ...needs, docker: { result: 'success' } }).some(problem => problem.startsWith('docker:')));
     }
   }
-  assert.throws(() => route('workflow_dispatch', 'package', undefined, null, 'windows'), /Unknown package platform/);
+  assert.throws(() => route('workflow_dispatch', 'package', 'jiuwenswarm', null, 'windows'), /Unknown package platform/);
   for (const [event, profile] of [['pull_request', 'pr'], ['merge_group', 'merge']]) {
     const needs = selection(event, ['src/file.ts'], { profile: 'package', packagePlatform: 'all' });
     assert.equal(needs.policy.outputs.profile, profile);
@@ -349,45 +389,41 @@ test('failed Linux binary blocks Windows while macOS can finish in package/all',
   assert.deepEqual(gate('package', needs), ['binary: failure', 'windows-desktop: skipped']);
 });
 
-test('Desktop browser coverage runs once on the merge candidate and remains required for scheduled gates', () => {
+test('Desktop browser coverage uses the same affected specs for the PR and merge candidate', () => {
   const paths = ['apps/desktop/src/views/WorkspacePanel.tsx'];
-  for (const event of ['pull_request', 'push', 'workflow_dispatch']) {
-    const needs = selection(event, paths, { profile: 'pr' });
-    assert.equal(needs.policy.outputs.desktop_specs, 'none');
-    assert.equal(needs['desktop-mocked'].result, 'skipped');
-    assert.deepEqual(gate('pr', needs), []);
-    assert.ok(gate('pr', { ...needs, 'desktop-mocked': { result: 'success' } }).includes('desktop-mocked: expected skipped in pr policy'));
+  for (const [event, profile] of [['pull_request', 'pr'], ['merge_group', 'merge']]) {
+    const needs = selection(event, paths, { profile });
+    const specs = JSON.parse(needs.policy.outputs.desktop_specs);
+    assert.ok(specs.includes('apps/desktop/e2e/workspace.spec.ts'));
+    assert.equal(needs.policy.outputs.desktop_ui_st, String(profile === 'merge'));
+    assert.equal(needs['desktop-mocked'].result, 'success');
+    assert.deepEqual(gate(profile, needs), []);
+    assert.ok(gate(profile, { ...needs, 'desktop-mocked': { result: 'skipped' } }).includes('desktop-mocked: skipped'));
   }
-  for (const [event, profile] of [['merge_group', 'merge'], ['workflow_dispatch', 'merge'], ['schedule', 'daily'], ['push', 'release']]) {
+  for (const [event, profile] of [['workflow_dispatch', 'merge'], ['schedule', 'daily'], ['push', 'release']]) {
     const needs = selection(event, paths, { profile });
     assert.equal(needs.policy.outputs.desktop_specs, 'all');
     assert.equal(needs['desktop-mocked'].result, 'success');
     assert.deepEqual(gate(profile, needs), []);
     assert.ok(gate(profile, { ...needs, 'desktop-mocked': { result: 'skipped' } }).includes('desktop-mocked: skipped'));
   }
+  const manual = selection('workflow_dispatch', null, { profile: 'pr' });
+  assert.equal(manual.policy.outputs.desktop_specs, 'all');
+  assert.equal(manual['desktop-mocked'].result, 'success');
+  assert.deepEqual(gate('pr', manual), []);
 });
 
-test('Web UI-ST uses the frozen mocked matrix and remains required for affected PRs', () => {
-  const oauth = 'test/journey-mcp-oauth.spec.ts';
-  const needs = selection('pull_request', ['apps/web/src/McpInspector.tsx', oauth]);
-  assert.deepEqual(JSON.parse(needs.policy.outputs.web_ui_st_specs), [oauth]);
-  assert.equal(needs['e2e-plan'].result, 'success');
-  assert.equal(needs.e2e.result, 'success');
-  assert.deepEqual(gate('pr', needs), []);
-  assert.ok(gate('pr', { ...needs, e2e: { result: 'skipped' } }).includes('e2e: skipped'));
-  for (const name of ['e2e-plan', 'e2e']) {
-    assert.match(jobs[name], /CI_WEB_UI_ST_SPECS: \$\{\{ needs\.policy\.outputs\.web_ui_st_specs \}\}/u);
-  }
-  const research = 'test/journey-restore-research.spec.ts';
-  for (const path of [research, 'apps/web/src/views/MemoryExplorer.tsx', 'apps/web/src/views/ResearchPackage.tsx']) {
-    assert.deepEqual(JSON.parse(route('pull_request', 'pr', 'jiuwenswarm', [path]).web_ui_st_specs), [research]);
-  }
-  assert.equal(route('pull_request', 'pr', 'jiuwenswarm', ['apps/web/src/App.tsx']).web_ui_st_specs, 'all');
-  assert.equal(route('pull_request', 'pr', 'jiuwenswarm', ['apps/desktop/src/App.tsx']).web_ui_st_specs, 'none');
-  assert.equal(route('workflow_dispatch', 'daily', 'jiuwenswarm', [oauth]).mocked, true);
-  assert.equal(route('workflow_dispatch', 'daily', 'jiuwenswarm', [oauth]).web_ui_st_specs, 'none');
+test('merge candidates without affected Desktop specs still require deterministic UI-ST evidence', () => {
+  const needs = selection('merge_group', ['services/api/src/main.ts']);
+  assert.equal(needs.policy.outputs.desktop_specs, 'none');
+  assert.equal(needs.policy.outputs.desktop_ui_st, 'true');
+  assert.equal(needs['desktop-mocked'].result, 'success');
+  const steps = jobs['desktop-mocked'].split(/\n      - /);
+  assert.equal(eligible(condition(steps.find(step => step.includes('Run deterministic UI-ST'))), needs), true);
+  assert.equal(eligible(condition(steps.find(step => step.includes('Run selected Desktop mocked specs'))), needs), false);
+  assert.deepEqual(gate('merge', needs), []);
+  assert.ok(gate('merge', { ...needs, 'desktop-mocked': { result: 'skipped' } }).includes('desktop-mocked: skipped'));
 });
-
 
 test('merge queue supplies both candidate SHAs to changed-path enforcement', () => {
   assert.match(jobs.l1, /CI_BASE_SHA: \$\{\{ github\.event\.merge_group\.base_sha \|\|/u);
@@ -418,21 +454,6 @@ test('browser-spec-only PRs require their affected mocked job', () => {
   assert.equal(desktopNeeds['desktop-mocked'].result, 'success');
   assert.deepEqual(gate('pr', desktopNeeds), []);
   assert.ok(gate('pr', { ...desktopNeeds, 'desktop-mocked': { result: 'skipped' } }).includes('desktop-mocked: skipped'));
-
-  const web = 'test/journey-ui-critical-gaps.spec.ts';
-  const webNeeds = selection('pull_request', [web, 'test/deleted.spec.ts']);
-  const routeSelection = webNeeds.policy.outputs.web_ui_st_specs;
-  assert.deepEqual(JSON.parse(routeSelection), [web]);
-  assert.equal(webNeeds.e2e.result, 'success');
-  assert.deepEqual(gate('pr', webNeeds), []);
-  const other = { source: 'test/journey-session-capabilities.spec.ts' };
-  assert.deepEqual(webUiStEntries([{ source: web }, other], routeSelection), [{ source: web }]);
-
-  const baseline = ['mcp-oauth', 'idea-tree-fixture', 'evolve-initialization', 'restore-research']
-    .map(name => ({ source: `test/journey-${name}.spec.ts` }));
-  assert.deepEqual(webUiStEntries([...baseline, other], JSON.stringify(['test/real-only.spec.ts'])), baseline);
-  const mixed = route('pull_request', 'pr', 'jiuwenswarm', ['.ci/tier-policy.mjs', web]);
-  assert.deepEqual(webUiStEntries([...baseline, other, { source: web }], mixed.web_ui_st_specs), [...baseline, { source: web }]);
 });
 
 test('CI workflow omits direct branch push trigger while keeping PR, queue, dispatch and call entry points', () => {
@@ -446,6 +467,22 @@ test('CI workflow omits direct branch push trigger while keeping PR, queue, disp
   const releaseNeeds = selection('push', null, { profile: 'release' });
   assert.equal(releaseNeeds.policy.outputs.profile, 'release');
   assert.equal(releaseNeeds.ut.result, 'success');
+  assert.equal(releaseNeeds['real-merge'].result, 'skipped');
   assert.equal(releaseNeeds['real-scheduled'].result, 'success');
   assert.deepEqual(gate('release', releaseNeeds), []);
+});
+
+test('Nightly and release inherit the same real gate and run independently of L1', () => {
+  assert.deepEqual(dependencies('real-scheduled'), ['policy']);
+  assert.deepEqual(dependencies('real-merge'), ['policy', 'l1']);
+  const real = readFileSync(join(repository, '.github/workflows/real-e2e.yml'), 'utf8');
+  assert.ok(real.includes('name: Real E2E (${{ matrix.shard }})'));
+  assert.ok(real.includes("success() && inputs.profile == 'merge'"));
+  for (const profile of ['merge', 'daily', 'release']) {
+    const needs = selection('workflow_dispatch', null, { profile, failures: { l1: 'failure' } });
+    assert.equal(needs['real-merge'].result, 'skipped', profile);
+    assert.equal(needs['real-scheduled'].result, profile === 'merge' ? 'skipped' : 'success', profile);
+  }
+  const release = selection('push', null, { profile: 'release', failures: { 'real-scheduled': 'failure' } });
+  assert.ok(gate('release', release).includes('real-scheduled: failure'), 'a failed real suite blocks release');
 });

@@ -1,6 +1,6 @@
 # 技能渐进式披露
 
-下述技能包放入沙箱并渐进加载的流程描述 **native executor**。JiuwenSwarm 默认把选中技能安装给 `skill_tool`，并在加载失败时回退到 `read_skill` / `read_skill_resource`；见 [Agent 后端](../reference/agent-backends.md)。
+下述技能包放入沙箱并渐进加载的流程描述 **native executor**。Hyperbot 后端不提交产品 `read_skill` / `read_skill_resource`，并在提示词中要求模型只用原生 `read_skill` / `search_skills`、不要用 `read_file` 直读包。JiuwenSwarm 默认把选中技能安装给 `skill_tool`，并在加载失败时回退到 `read_skill` / `read_skill_resource`；见 [Agent 后端](../reference/agent-backends.md)。
 
 本文说明 Agent Skills 在一轮运行中如何被模型发现、读取和审计。本次运行已选的技能会以**完整技能包**在沙箱启动前放入固定目录；系统提示依旧保持轻量，只携带 metadata 和路径，而不是正文。
 
@@ -48,16 +48,18 @@ system prompt 逐个列出 <package_path> 与 <package_hash>
 
 引用技能包时一律走 `$SCIENCEDISCOVERY_SKILLS_DIR`，这也是 Prompt 在 `<package_path>` 中给出的形式。它展开后的值与平台有关：bubblewrap 下是 bind 路径 `/skills`；macOS Seatbelt 没有 mount namespace，变量里是宿主快照目录的真实路径。因此写死 `/skills` 在 Linux 上能跑，在 macOS 上会失败。
 
-两侧都认这种写法。Shell 和 Python 正常展开；Node 侧的工作区工具（`read_file`、`list_files` 以及 `run_shell` 的 `scriptPath`）把 `$SCIENCEDISCOVERY_SKILLS_DIR/...`、`${SCIENCEDISCOVERY_SKILLS_DIR}/...` 和裸 bind 路径当作同一个文件的别名；`run_shell` 还会把脚本路径重新用变量拼回命令，使生成的命令在两种沙箱下都能直接运行。
+两侧都认这种写法。Shell 和 Python 正常展开；Node 侧的工作区工具（`read_file`、`list_files` 以及 `run_shell` 的 `scriptPath`）把 `$SCIENCEDISCOVERY_SKILLS_DIR/...`、`${SCIENCEDISCOVERY_SKILLS_DIR}/...` 和裸 bind 路径当作同一个文件的别名；`run_shell` 还会把脚本路径重新用变量拼回命令，使生成的命令在两种沙箱下都能直接运行。`scriptPath` 仅接受 Bash 脚本；包内非 Bash 脚本须通过 `command` 指定显式解释器执行。
 
 ## 工具职责
 
 | 工具 | 执行位置 | 职责 |
 |------|----------|------|
 | `read_file` | Node 工作区工具 | 像读工作区文件一样，分页读取技能包根目录下任意已放入的包文件 |
-| `run_shell` | Runner 沙箱 | 直接在包路径上用显式 argv 执行捆绑脚本，不复制、不改写 |
+| `run_shell` | Runner 沙箱 | 直接在包路径上用显式 argv 执行捆绑的 Bash 脚本，不复制、不改写 |
 | `read_skill` | Node 工作区工具 | 兼容通道，返回同一份冻结 instructions 以及包路径 |
 | `read_skill_resource` | Node 工作区工具 | 按 path 读取有界 UTF-8 supporting resource；不执行脚本、不安装依赖 |
+
+只有冻结 instructions 确实被完整读取时，才登记持久的 Skill reference：完整的 `read_skill` 结果，或通过包路径、`$SCIENCEDISCOVERY_SKILLS_DIR` 别名、沙箱路径用 `read_file` 完整读取 `<package_path>/SKILL.md`。被裁剪的预览、有界或分页读取、错误结果都不算 instructions 仍可见；这些结果替换正文后，reference 不能声称 Skill 正文还在历史里。
 
 放入沙箱由 `services/api` 的 `prepareSkillSandbox` 完成，挂载由 `services/runner` 施加，工具仍由 `packages/workspace` 的 `createWorkspaceTools` 产出。
 

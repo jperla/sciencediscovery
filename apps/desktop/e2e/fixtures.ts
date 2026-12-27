@@ -27,6 +27,8 @@
  */
 import type { Locator, Page, Route } from "@playwright/test";
 
+import { sessionSettingsDetails } from "./session-settings-fixture.js";
+
 export const TOKEN = "e2e-token";
 export const TOKEN_STORAGE_KEY = "sciencediscovery-token";
 /** `GUIDE_STORAGE_KEY` in `src/state/storage.ts`. Spelled out rather than
@@ -108,6 +110,9 @@ export interface EvolveFixture {
 export interface MockOptions {
   /** Fail the health probe, for the offline screen. */
   healthStatus?: number;
+  /** Extra fields merged into the `/api/health` body, such as the Hyperbot
+   *  backend's `hyperbotConfigured`. */
+  healthExtra?: Record<string, unknown>;
   /** Fail the first authenticated read, for the rejected-credential screen. */
   modelsStatus?: number;
   models?: ModelRecord[];
@@ -123,6 +128,11 @@ export interface MockOptions {
   /** One Session's outputs, for the cases where the panel has to draw more
    *  than one group. Takes precedence over `artifacts` for that Session. */
   artifactsBySession?: Record<string, unknown[]>;
+  /** The Artifact rows behind `GET .../artifacts`, keyed by Session id. Unlike
+   *  `artifactsBySession` these are catalog entries, not turn outputs: an
+   *  uploaded Artifact belongs here even when it has no `turnId` and therefore
+   *  no row in `artifact-outputs`. Its versions come from `artifactVersions`. */
+  sessionArtifacts?: Record<string, unknown[]>;
   /** The recorded executions behind `GET .../execution-runs`, keyed by Session
    *  id. They say which files each execution wrote, which is what a turn's file
    *  list is read from; a Session with no entry ran nothing. */
@@ -160,11 +170,20 @@ export interface MockOptions {
   /** Hold the upload answer for this long, so a spec can exercise a gesture
    *  that arrives while another batch is still on the wire. */
   uploadDelayMs?: number;
+  /** Model what the service does when a file is uploaded: register it as a
+   *  `user_upload` Artifact with no `turnId` (so it is absent from
+   *  `artifact-outputs`) and give it one version. Off by default, because most
+   *  specs upload only to check the card and the workspace tree. */
+  uploadsRegisterArtifacts?: boolean;
   /** The runs each Session already took, keyed by Session id. A Session with no
    *  entry has taken none, which is the fresh workspace every other spec opens
    *  on. The transcript is rebuilt from these alone — the stored messages stay
    *  as they were listed. */
   runsBySession?: Record<string, ReplayRecord[]>;
+  /** Frames of a Session's trajectory index, one per read, the last repeating.
+   *  A spec uses this to watch the board pick up records while a run is live;
+   *  a Session with no entry answers the one static fixture. */
+  trajectoryFramesBySession?: Record<string, unknown[]>;
   /** The catalog behind `GET .../subagents`, keyed by Session id. It is the only
    *  place a replayed child's steps live, so a spec that opens one needs both
    *  the snapshot in the run's log and the row here. */
@@ -182,10 +201,30 @@ export interface MockOptions {
   /** Source bodies behind `GET /api/evolve/runs/:id/candidates/:hash`, keyed by
    *  hash. A hash with no entry reads as an empty program. */
   evolveSources?: Record<string, string>;
+  /** Hashes whose candidate read answers 404 instead of an empty body: the
+   *  pruned-run case the inspector has to name rather than showing a diff
+   *  against nothing. */
+  evolveUnavailableSources?: string[];
+  /** The run a retry of a failed search starts. The server creates a new run
+   *  from the failed record's frozen goal; the fixture appends this one to the
+   *  same Session, leaving the failed record beside it. Without it the failed
+   *  record itself is re-listed as running, which is what the card's own status
+   *  reads when only "back in progress" is under test. */
+  evolveRetryRun?: EvolveFixture;
+  /** Replay only through this sequence on the first subscription, then close
+   *  the stream. The client resumes with `?after=` from the last record it
+   *  folded, so the fixture is a connection that dropped mid-log: the panel
+   *  must still end with every record and no duplicates. */
+  evolveStreamSplit?: number;
   /** The bytes behind `GET .../file?path=`, keyed by workspace path. A path
    *  with no entry reads as the fixture's small CSV. A string is served as
    *  `text/plain`; `FileContent` carries bytes of its own type. */
   fileContents?: Record<string, FileContent | string>;
+  /** External environments offered to the settings pane and the Session row. */
+  externalEnvironments?: JsonRecord[];
+  /** The Session's environment override: absent follows the global default,
+   *  `null` pins the managed environment, a string pins an external record. */
+  sessionEnvironment?: string | null;
   runners?: unknown[];
   connectors?: JsonRecord[];
   skills?: JsonRecord[];
@@ -205,6 +244,13 @@ export interface MockOptions {
    *  with no `sessionSettings` entry reads the product default: automatic
    *  review on, Quick. */
   reviewer?: {
+    /** Keep a manual review outstanding after its `POST`. The real coordinator
+     *  answers 202 and finishes on its own; the default fixture writes the
+     *  finished task and checkpoint at once so a poll settles. A spec that has
+     *  to look at the in-flight card, or stop it, leaves this on: the task stays
+     *  `running`, the checkpoint keeps its progress, and the cancel route
+     *  settles both instead of only answering. */
+    keepRunning?: boolean;
     reviews?: JsonRecord[];
     settings?: JsonRecord;
     sessionSettings?: Record<string, JsonRecord>;
@@ -272,6 +318,11 @@ export interface MockState {
   artifacts: unknown[];
   connectors: JsonRecord[];
   files: unknown[];
+  /** External environments the settings pane and the Session row can offer. */
+  externalEnvironments: JsonRecord[];
+  /** The Session's environment override: absent follows the global default,
+   *  `null` pins the managed environment, a string pins an external record. */
+  sessionEnvironment?: string | null;
   mcpServers: JsonRecord[];
   /** 设置 › 科学记忆 and the state read beside it. */
   memorySettings: {
@@ -300,6 +351,10 @@ export interface MockState {
   sandboxNetwork: { allowedDomains: string[]; mode: string };
   sessions: SessionRecord[];
   skills: JsonRecord[];
+  /** Every version of every artifact, by `${sessionId}|${artifactId}`. Mutable
+   *  so a spec can replace a version and watch the earlier verdict become
+   *  history, the way the service computes it on read. */
+  artifactVersions: Record<string, JsonRecord[]>;
   /** The Reviewer Specialist's mutable half: both settings layers, the saved
    *  reviews, and the audit queue a manual request appends to. */
   reviewer: {
@@ -315,6 +370,11 @@ export interface MockState {
   uploadRejects: string[];
   /** How long the upload route holds its answer. See `MockOptions.uploadDelayMs`. */
   uploadDelayMs: number;
+  /** Artifacts the upload route registered, keyed by Session id, plus their
+   *  versions keyed `<session id>|<artifact id>`. Empty unless
+   *  `MockOptions.uploadsRegisterArtifacts` asked for the service's behavior. */
+  uploadedArtifacts: Record<string, JsonRecord[]>;
+  uploadedVersions: Record<string, JsonRecord[]>;
 }
 
 export interface Mock {
@@ -352,18 +412,31 @@ export const INBOX_PROJECT: ProjectRecord = {
  * The trajectory board's read side for one Session: one request, its prompt,
  * an assistant reply, a tool call and its result. Deterministic so a spec can
  * name the rows it expects.
+ *
+ * The model call has a wall clock: the input was captured at 08:00:00, the
+ * thinking channel's first packet came at 08:00:01, the reply text at 08:00:02
+ * and the call completed at 08:00:03. The reply entry carries no `endTime` of
+ * its own — the completion timestamp is the request's end, as the service
+ * records it — so the board must read the request's span.
  */
 export function trajectoryFixture(sessionId: string) {
   const agentId = `main:${sessionId}`, childId = "subagent:child";
   const base = { agentId, contextId: "context:one", timestamp: CREATED_AT, turn: 1, runId: "run-1" };
+  const thinkAt = "2026-10-01T08:00:01.000Z";
+  const textAt = "2026-10-01T08:00:02.000Z";
+  const replyAt = "2026-10-01T08:00:03.000Z";
+  const toolDoneAt = "2026-10-01T08:00:05.000Z";
+  const captured = { id: "entry-0", kind: "input", eventType: "context.captured", label: "context.captured", ...base };
+  const thinking = { id: "entry-8", kind: "output", eventType: "assistant.thinking.delta", label: "assistant.thinking.delta", ...base, timestamp: thinkAt, endTime: "2026-10-01T08:00:01.500Z" };
+  const text = { id: "entry-9", kind: "output", eventType: "assistant.delta", label: "assistant.delta", ...base, timestamp: textAt, endTime: "2026-10-01T08:00:02.500Z" };
   const answer = {
-    id: "entry-1", kind: "output", eventType: "model.completed", label: "model.completed", ...base,
-    preview: "结构已读取，晶格为立方。", usage: { input: 9216, output: 184, reasoning: 180 },
+    id: "entry-1", kind: "output", eventType: "model.completed", label: "model.completed", ...base, timestamp: replyAt,
+    preview: "结构已读取，晶格为立方。", usage: { input: 104857, output: 1048576, reasoning: 180 },
   };
-  const call = { id: "entry-2", kind: "tool", eventType: "tool.started", label: "run_shell", ...base, preview: 'run_shell {"command":"cat a.cif"}' };
-  const result = { id: "entry-3", kind: "tool", eventType: "tool.completed", label: "run_shell", endTime: UPDATED_AT, ...base };
-  const taskCall = { id: "entry-4", kind: "tool", eventType: "tool.started", label: "task", ...base, runId: "agent-run-1", requestExecutionId: "run-1" };
-  const taskResult = { id: "entry-5", kind: "tool", eventType: "tool.completed", label: "task", endTime: UPDATED_AT, ...base, runId: "agent-run-1", requestExecutionId: "run-1" };
+  const call = { id: "entry-2", kind: "tool", eventType: "tool.started", label: "run_shell", ...base, callId: "call-shell", preview: 'run_shell {"command":"cat a.cif"}' };
+  const result = { id: "entry-3", kind: "tool", eventType: "tool.completed", label: "run_shell", endTime: toolDoneAt, ...base, callId: "call-shell", resultPreview: "lattice" };
+  const taskCall = { id: "entry-4", kind: "tool", eventType: "tool.started", label: "task", ...base, runId: "agent-run-1", requestExecutionId: "run-1", callId: "call-task" };
+  const taskResult = { id: "entry-5", kind: "tool", eventType: "tool.completed", label: "task", endTime: toolDoneAt, ...base, runId: "agent-run-1", requestExecutionId: "run-1", callId: "call-task", resultPreview: "核对完成" };
   const childBase = { agentId: childId, contextId: "context:sub", timestamp: CREATED_AT, turn: 1, runId: "run-1" };
   const childAnswer = { id: "entry-6", kind: "output", eventType: "model.completed", label: "model.completed", ...childBase };
   const childTool = { id: "entry-7", kind: "tool", eventType: "tool.started", label: "read_file", ...childBase };
@@ -374,11 +447,11 @@ export function trajectoryFixture(sessionId: string) {
         { id: agentId, label: "Main Agent" },
         { id: childId, label: "核查结构", parentId: agentId, parentRunId: "run-1" },
       ],
-      entries: [answer, call, result, taskCall, taskResult, childAnswer, childTool], warnings: [],
+      entries: [captured, thinking, text, answer, call, result, taskCall, taskResult, childAnswer, childTool], warnings: [],
     },
     requests: [{
       id: "context:one", agentId, turn: 1, first: true,
-      systemPrompt: "你是科研助手。", toolCount: 1, messageCount: 3,
+      systemPrompt: "你是科研助手。", toolCount: 1, messageCount: 123456,
       rows: [{ kind: "user", text: "读取结构文件", position: 0 }],
     }, {
       id: "context:sub", agentId: childId, turn: 1, first: true,
@@ -386,13 +459,44 @@ export function trajectoryFixture(sessionId: string) {
       rows: [{ kind: "user", text: "检查结构", position: 0 }],
     }],
     details: {
-      "entry-1": {
-        entry: answer,
-        value: { result: "已读取" },
+      // The request boundary and the system-prompt row open this snapshot; it is
+      // the first recorded entry of the context, as `context.captured` is.
+      "entry-0": {
+        entry: captured,
+        value: { assistantMessage: { anthropic_content: [{ type: "text", text: "已读取" }] } },
         context: {
-          input: { systemPrompt: "你是科研助手。", history: [{ role: "user", content: "读取结构文件" }], tools: [] },
+          input: {
+            systemPrompt: "你是科研助手。",
+            history: [{ role: "user", content: "读取结构文件" }],
+            tools: [{ name: "run_shell", description: "Run a shell command." }],
+          },
           blocks: [], assembly: {}, state: {},
         },
+      },
+      "entry-1": {
+        entry: answer,
+        value: { assistantMessage: { anthropic_content: [{ type: "text", text: "已读取" }] } },
+        context: {
+          input: {
+            systemPrompt: "你是科研助手。",
+            history: [{ role: "user", content: "读取结构文件" }],
+            tools: [{ name: "run_shell", description: "Run a shell command." }],
+          },
+          blocks: [], assembly: {}, state: {},
+        },
+      },
+      "entry-2": {
+        entry: call,
+        value: { trace: { id: "call-1", name: "run_shell", args: { command: "cat a.cif" } } },
+        context: {
+          input: { systemPrompt: "", history: [], tools: [{ name: "run_shell", description: "Run a shell command." }] },
+          blocks: [], assembly: {}, state: {},
+        },
+      },
+      "entry-3": {
+        entry: result,
+        value: { trace: { id: "call-1", name: "run_shell", output: "lattice" } },
+        context: { input: { systemPrompt: "", history: [], tools: [] }, blocks: [], assembly: {}, state: {} },
       },
       "entry-4": {
         entry: taskCall,
@@ -421,6 +525,24 @@ export function makeSession(over: Partial<SessionRecord> = {}): SessionRecord {
   };
 }
 
+/**
+ * A Session that has something to read.
+ *
+ * The task header — the title, the panel entry, the 对话/轨迹 switch — belongs to
+ * a conversation with content: an empty Session is the welcome page and draws
+ * none of it (#2217). A spec that drives one of those through the header starts
+ * from this fixture, so the header is there for the reason a user's would be.
+ */
+export function makeSessionWithTranscript(over: Partial<SessionRecord> = {}): SessionRecord {
+  return makeSession({
+    messages: [
+      { content: "看一下这个晶体结构", createdAt: CREATED_AT, id: "message-user", role: "user" },
+      { content: "晶格常数是 5.43 Å。", createdAt: CREATED_AT, id: "message-assistant", role: "assistant" },
+    ],
+    ...over,
+  });
+}
+
 /** The clock every write on a Session moves forward, so a record the fixture
  *  writes reads as newer than the seeded one — and a spec can seed a replay
  *  that is older than the write it must not undo. */
@@ -445,6 +567,43 @@ function json(route: Route, status: number, body: unknown): Promise<void> {
   });
 }
 
+/**
+ * Mark a verdict on a version that has since been replaced as history.
+ *
+ * The service computes this marker on read rather than storing it, so a review
+ * that was current when it was written becomes stale as soon as the artifact
+ * has a newer version. The mock does the same from its mutable version
+ * catalog; an explicit `stale` (the shape the service would answer with) is
+ * kept either way, so a fixture can still describe a stale review directly.
+ */
+function annotateReviewStaleness(
+  reviews: readonly JsonRecord[],
+  versionsByArtifact: Record<string, JsonRecord[]>,
+  sessionId: string,
+): JsonRecord[] {
+  const latestVersionByArtifactId = new Map<string, string>();
+  for (const review of reviews) {
+    const artifactId = String(review.artifactId);
+    if (latestVersionByArtifactId.has(artifactId)) continue;
+    const versions = (versionsByArtifact[`${sessionId}|${artifactId}`] ?? [])
+      .filter((candidate) => candidate.sessionId === sessionId)
+      .toSorted((left, right) => Number(left.version) - Number(right.version));
+    const latest = versions.at(-1);
+    if (latest) latestVersionByArtifactId.set(artifactId, String(latest.id));
+  }
+  return reviews.map((review) => {
+    const latestVersionId = latestVersionByArtifactId.get(String(review.artifactId));
+    const stale = review.stale === true
+      || Boolean(latestVersionId && latestVersionId !== review.artifactVersionId);
+    if (!stale) return review;
+    return {
+      ...review,
+      stale: true,
+      ...(latestVersionId === undefined ? {} : { staleSinceVersionId: latestVersionId }),
+    };
+  });
+}
+
 export async function installMockApi(page: Page, options: MockOptions = {}): Promise<Mock> {
   // Seeded before the app's first script runs, which is the only moment the
   // guide's decision is made. A spec that wants the guide passes `guideSeen:
@@ -459,7 +618,9 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
   const state: MockState = {
     artifacts: [...(options.artifacts ?? [])],
     connectors: [...(options.connectors ?? [])],
+    externalEnvironments: structuredClone(options.externalEnvironments ?? []),
     files: [...(options.files ?? [])],
+    ...(options.sessionEnvironment !== undefined ? { sessionEnvironment: options.sessionEnvironment } : {}),
     mcpServers: [...(options.mcpServers ?? [])],
     memorySettings: {
       backend: "local",
@@ -492,9 +653,12 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
     sandboxNetwork: structuredClone(options.sandboxNetwork ?? { allowedDomains: [], mode: "open" }),
     sessions: [...(options.sessions ?? [])],
     skills: [...(options.skills ?? [])],
+    artifactVersions: structuredClone(options.artifactVersions ?? {}),
     jiuwenSwarmSkills: structuredClone(options.jiuwenSwarmSkills ?? []),
     specialists: [...(options.specialists ?? [])],
     uploadRejects: [...(options.uploadRejects ?? [])],
+    uploadedArtifacts: {},
+    uploadedVersions: {},
     // What a fresh data directory reports: the shipped defaults.
     uploadDelayMs: options.uploadDelayMs ?? 0,
     timeouts: {
@@ -512,11 +676,19 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
   let evolveRuntime: JsonRecord = structuredClone(
     options.evolveStatus ?? { canInitialize: true, state: "ready" },
   );
+  /** The runs each Session took, mutable so a retry can answer with the run its
+   *  route wrote rather than only what the spec seeded. */
+  const evolveRuns: Record<string, EvolveFixture[]> = structuredClone(
+    options.evolveRunsBySession ?? {},
+  );
 
   // One gate for the route `hold` names, resolved by the spec through
   // `release`. Everything else answers immediately.
   let released = false;
   let failOnceUsed = false;
+  // How many times each Session's trajectory index has been read, so a spec
+  // can hand out one frame per read and watch a live board grow.
+  const trajectoryReads = new Map<string, number>();
   let resolveHeld: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     resolveHeld = resolve;
@@ -579,6 +751,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           // reports, so the mock derives the answer from the same state the
           // page writes.
           memoryGraph: state.memorySettings.enabled ? state.memorySettings.memoryGraphStatus : "disabled",
+          ...options.healthExtra,
         });
       }
 
@@ -663,7 +836,7 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
         const profile: ModelRecord = {
           id: `model-${state.models.length + 1}`,
           model: input.model ?? "",
-          name: String(provider?.name ?? "自定义网关"),
+          name: `${provider?.name ?? "自定义网关"} · ${input.model ?? ""}`,
           providerId: providerModel[1],
         };
         state.models.push(profile);
@@ -1010,6 +1183,12 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       if (trajectoryIndex && method === "GET") {
         const session = state.sessions.find((entry) => entry.id === trajectoryIndex[1]);
         if (!session) return json(route, 404, { error: "Session not found" });
+        const frames = options.trajectoryFramesBySession?.[session.id];
+        if (frames !== undefined && frames.length > 0) {
+          const read = trajectoryReads.get(session.id) ?? 0;
+          trajectoryReads.set(session.id, read + 1);
+          return json(route, 200, frames[Math.min(read, frames.length - 1)]);
+        }
         return json(route, 200, trajectoryFixture(session.id).index);
       }
       const trajectoryDetail = /^\/api\/sessions\/([^/]+)\/trajectory\/detail$/.exec(path);
@@ -1028,6 +1207,17 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           schemaVersion: 1, sessionId: trajectoryInputs[1],
           requests: fixture.requests.filter((request) => ids.has(request.id)),
         });
+      }
+
+      const sessionMove = /^\/api\/sessions\/([^/]+)\/move$/.exec(path);
+      if (sessionMove && method === "POST") {
+        const id = sessionMove[1]!;
+        const index = state.sessions.findIndex((entry) => entry.id === id);
+        if (index === -1) return json(route, 404, { error: "session not found" });
+        const input = JSON.parse(body ?? "{}") as { projectId?: string };
+        if (!input.projectId) return json(route, 400, { error: "projectId is required" });
+        state.sessions[index] = { ...state.sessions[index]!, projectId: input.projectId, updatedAt: newUpdatedAt() };
+        return json(route, 200, state.sessions[index]);
       }
 
       const sessionRoute = /^\/api\/sessions\/([^/]+)$/.exec(path);
@@ -1066,9 +1256,18 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       if (messages && method === "POST") {
         const session = state.sessions.find((entry) => entry.id === messages[1]);
         if (!session) return json(route, 404, { error: "session not found" });
-        const prompt = (JSON.parse(body ?? "{}") as { content?: string }).content ?? "";
+        const parsedBody = JSON.parse(body ?? "{}") as { content?: string; references?: unknown[] };
+        const prompt = parsedBody.content ?? "";
         const answer = options.assistantAnswer ?? "晶格常数是 5.43 Å。";
-        const userMessage = { content: prompt, createdAt: CREATED_AT, id: "message-user", role: "user" };
+        const userMessage = {
+          content: prompt,
+          createdAt: CREATED_AT,
+          id: "message-user",
+          role: "user",
+          ...(Array.isArray(parsedBody.references) && parsedBody.references.length > 0
+            ? { references: parsedBody.references }
+            : {}),
+        };
         const assistantMessage = {
           content: answer,
           createdAt: CREATED_AT,
@@ -1152,25 +1351,36 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
       if (path === "/api/evolve/runs" && method === "GET") {
         const sessionId = url.searchParams.get("sessionId") ?? "";
-        return json(route, 200, (options.evolveRunsBySession?.[sessionId] ?? []).map((entry) => entry.run));
+        return json(route, 200, (evolveRuns[sessionId] ?? []).map((entry) => entry.run));
       }
 
       const evolveEvents = /^\/api\/evolve\/runs\/([^/]+)\/events$/.exec(path);
       if (evolveEvents && method === "GET") {
         const runId = evolveEvents[1]!;
-        const entry = Object.values(options.evolveRunsBySession ?? {})
+        const entry = Object.values(evolveRuns)
           .flat()
           .find((candidate) => candidate.run.id === runId);
         // The wire carries whole records — sequence and event — because the
         // client resumes from `sequence`; a bare event body would be read as a
-        // record with no event and counted as a torn frame.
-        return route.fulfill({
-          body: sse((entry?.events ?? []).map((event, index) => ({
+        // record with no event and counted as a torn frame. `after` is the
+        // cursor the client folded, so a resume replays only what it missed.
+        const after = Number(url.searchParams.get("after") ?? 0);
+        const split = options.evolveStreamSplit;
+        const records = (entry?.events ?? [])
+          .map((event, index) => ({
             createdAt: String(entry?.run.createdAt ?? CREATED_AT),
             event,
             runId,
             sequence: index + 1,
-          }))),
+          }))
+          .filter((record) => record.sequence > after)
+          // A connection that drops mid-log: the first subscription stops at
+          // the split, and the next one (`after=split`) carries the rest.
+          .filter((record) => split === undefined || after >= split || record.sequence <= split);
+        return route.fulfill({
+          body: records
+            .map((record) => `id: ${record.sequence}\ndata: ${JSON.stringify(record)}\n\n`)
+            .join(""),
           contentType: "text/event-stream",
           status: 200,
         });
@@ -1183,9 +1393,42 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
         return json(route, 200, { runId: evolveStop[1], stopping: true });
       }
 
+      const evolveRetry = /^\/api\/evolve\/runs\/([^/]+)\/retry$/.exec(path);
+      if (evolveRetry && method === "POST") {
+        const runId = evolveRetry[1]!;
+        const entry = Object.values(evolveRuns)
+          .flat()
+          .find((candidate) => candidate.run.id === runId);
+        if (entry === undefined) return json(route, 404, { error: "Run not found" });
+        // The server only re-creates a failed search; anything else is a
+        // refusal the card shows as "retry failed".
+        if (entry.run.status !== "failed") {
+          return json(route, 409, { error: "Only a failed search can be retried." });
+        }
+        if (options.evolveRetryRun !== undefined) {
+          const sessionId = String(entry.run.sessionId);
+          const retry = structuredClone(options.evolveRetryRun);
+          evolveRuns[sessionId] = [...(evolveRuns[sessionId] ?? []), retry];
+          return json(route, 201, retry.run);
+        }
+        entry.run = {
+          ...entry.run,
+          error: undefined,
+          failure: undefined,
+          finishedAt: undefined,
+          status: "running",
+        };
+        return json(route, 201, entry.run);
+      }
+
       const evolveCandidate = /^\/api\/evolve\/runs\/([^/]+)\/candidates\/(.+)$/.exec(path);
       if (evolveCandidate && method === "GET") {
         const hash = evolveCandidate[2]!;
+        if (options.evolveUnavailableSources?.includes(hash)) {
+          return json(route, 404, {
+            detail: { code: "candidate_source_unavailable", message: "the candidate source is no longer retained" },
+          });
+        }
         return json(route, 200, { hash, source: options.evolveSources?.[hash] ?? "" });
       }
 
@@ -1206,7 +1449,10 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       const artifacts = /^\/api\/sessions\/([^/]+)\/artifacts$/.exec(path);
-      if (artifacts && method === "GET") return json(route, 200, []);
+      if (artifacts && method === "GET") {
+        const registered = state.uploadedArtifacts[artifacts[1]!] ?? [];
+        return json(route, 200, [...(options.sessionArtifacts?.[artifacts[1]!] ?? []), ...registered]);
+      }
 
       const outputs = /^\/api\/sessions\/([^/]+)\/artifact-outputs$/.exec(path);
       if (outputs && method === "GET") {
@@ -1287,7 +1533,9 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
 
       const versions = /^\/api\/sessions\/([^/]+)\/artifacts\/([^/]+)\/versions$/.exec(path);
       if (versions && method === "GET") {
-        return json(route, 200, options.artifactVersions?.[`${versions[1]}|${versions[2]}`] ?? []);
+        return json(route, 200, state.uploadedVersions[`${versions[1]}|${versions[2]}`]
+          ?? options.artifactVersions?.[`${versions[1]}|${versions[2]}`]
+          ?? []);
       }
 
       const provenance = /^\/api\/sessions\/([^/]+)\/artifact-versions\/([^/]+)\/provenance$/.exec(path);
@@ -1332,6 +1580,46 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
           }
           const file = { modifiedAt: CREATED_AT, path: name, size: 16 };
           state.files.push(file);
+          if (options.uploadsRegisterArtifacts === true) {
+            // The service registers the upload as an Artifact when it lands. It
+            // has no turn, so `/artifacts` is the only list that holds it —
+            // which is exactly what Issue #1659 is about.
+            const sessionId = upload[1]!;
+            const registered = state.uploadedArtifacts[sessionId]
+              ?? (state.uploadedArtifacts[sessionId] = []);
+            const artifactId = `uploaded-artifact-${registered.length + 1}`;
+            const stamp = newUpdatedAt();
+            const projectId = state.sessions.find((session) => session.id === sessionId)?.projectId
+              ?? DEFAULT_PROJECT.id;
+            const artifact: JsonRecord = {
+              createdAt: stamp,
+              createdInSessionId: sessionId,
+              currentVersion: 1,
+              id: artifactId,
+              kind: name.toLowerCase().endsWith(".csv") ? "dataset" : "file",
+              logicalName: name,
+              name,
+              origin: "user_upload",
+              projectId,
+              sessionId,
+              updatedAt: stamp,
+            };
+            const version: JsonRecord = {
+              artifactId,
+              content: { hash: `sha256:${artifactId}`, size: file.size },
+              createdAt: stamp,
+              executionRunIds: [],
+              id: `${artifactId}-v1`,
+              inputArtifactVersionIds: [],
+              mediaType: name.toLowerCase().endsWith(".csv") ? "text/csv" : "application/octet-stream",
+              projectId,
+              sessionId,
+              sourcePath: name,
+              version: 1,
+            };
+            registered.push(artifact);
+            state.uploadedVersions[`${sessionId}|${artifactId}`] = [version];
+          }
           return { originalName: name, path: name, status: "stored" as const };
         });
         return json(route, 200, { errors, uploaded });
@@ -1383,7 +1671,13 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       const reviews = /^\/api\/sessions\/([^/]+)\/artifact-reviews$/.exec(path);
-      if (reviews && method === "GET") return json(route, 200, state.reviewer.reviews);
+      if (reviews && method === "GET") {
+        return json(route, 200, annotateReviewStaleness(
+          state.reviewer.reviews,
+          state.artifactVersions,
+          reviews[1]!,
+        ));
+      }
 
       const auditTasks = /^\/api\/sessions\/([^/]+)\/reviewer-audit-tasks$/.exec(path);
       if (auditTasks && method === "GET") return json(route, 200, state.reviewer.tasks);
@@ -1417,8 +1711,15 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
         };
         // The queue answers 202 with the task still queued; the review it
         // produces arrives on a later read, so the next listing carries a
-        // finished record and the dialog's poll settles.
-        state.reviewer.tasks = [...state.reviewer.tasks, { ...task, finishedAt: UPDATED_AT, status: "completed" }];
+        // finished record and the dialog's poll settles. A spec that needs the
+        // in-flight state asks for it instead: the task stays running, and the
+        // checkpoint it writes keeps the coordinator's progress so a reopened
+        // session draws the same stage line.
+        const keepRunning = options.reviewer?.keepRunning === true;
+        state.reviewer.tasks = [
+          ...state.reviewer.tasks,
+          keepRunning ? task : { ...task, finishedAt: UPDATED_AT, status: "completed" },
+        ];
         // The coordinator writes the checkpoint message the request named, so
         // the transcript the app reads back carries a card under that id.
         const session = state.sessions.find((entry) => entry.id === requestReview[1]);
@@ -1428,7 +1729,22 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
             createdAt: UPDATED_AT,
             id: messageId,
             kind: "reviewer_checkpoint",
-            reviewerCheckpoint: { status: "completed", toolCallId: task.toolCallId },
+            reviewerCheckpoint: keepRunning
+              ? {
+                progress: {
+                  artifactCompleted: 0,
+                  artifactLogicalName: "report.md",
+                  artifactTotal: 1,
+                  completed: 0,
+                  failed: 0,
+                  phase: "preparing",
+                  queued: 2,
+                  total: 0,
+                },
+                status: "running",
+                toolCallId: task.toolCallId,
+              }
+              : { status: "completed", toolCallId: task.toolCallId },
             role: "assistant",
           }];
         }
@@ -1436,7 +1752,33 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
       }
 
       const cancelReview = /^\/api\/sessions\/([^/]+)\/reviewer-specialist\/cancel$/.exec(path);
-      if (cancelReview && method === "POST") return json(route, 200, { cancelled: true });
+      if (cancelReview && method === "POST") {
+        // The service settles what it stops: the task becomes cancelled and the
+        // checkpoint it was feeding becomes a failed card. Only a spec holding
+        // a review open needs that state, so the default keeps the route inert.
+        if (options.reviewer?.keepRunning === true) {
+          const sessionId = cancelReview[1]!;
+          state.reviewer.tasks = state.reviewer.tasks.map((entry) => (
+            entry.sessionId === sessionId && (entry.status === "queued" || entry.status === "running")
+              ? { ...entry, errorSummary: "Review cancelled by user", finishedAt: UPDATED_AT, status: "cancelled" }
+              : entry
+          ));
+          const session = state.sessions.find((entry) => entry.id === sessionId);
+          if (session !== undefined) {
+            session.messages = (session.messages ?? []).map((message) => {
+              const record = message as JsonRecord;
+              const checkpoint = record.reviewerCheckpoint as JsonRecord | undefined;
+              return record.kind === "reviewer_checkpoint" && checkpoint?.status === "running"
+                ? {
+                  ...record,
+                  reviewerCheckpoint: { ...checkpoint, error: "Review cancelled by user", status: "failed" },
+                }
+                : message;
+            });
+          }
+        }
+        return json(route, 200, { cancelled: true });
+      }
 
       /* -- 远程机器 -------------------------------------------------------- */
 
@@ -1444,6 +1786,31 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
 
       if (path === "/api/environment-source-settings" && method === "GET") {
         return json(route, 200, { condaSource: "upstream", pipSource: "upstream" });
+      }
+      if (path === "/api/environments/default" && method === "GET") {
+        return json(route, 200, { environmentId: null });
+      }
+      if (path === "/api/environments" && method === "GET") {
+        return json(route, 200, state.externalEnvironments);
+      }
+      const sessionSettings = /^\/api\/sessions\/([^/]+)\/settings$/.exec(path);
+      if (sessionSettings && method === "GET") {
+        return json(route, 200, sessionSettingsDetails({
+          effective: { externalEnvironmentId: state.sessionEnvironment },
+          overrides: state.sessionEnvironment === undefined ? {} : { externalEnvironmentId: state.sessionEnvironment },
+        }));
+      }
+      const sessionEnvironment = /^\/api\/sessions\/([^/]+)\/environment$/.exec(path);
+      if (sessionEnvironment && method === "PUT") {
+        const input = await route.request().postDataJSON() as { mode?: string; environmentId?: string };
+        state.sessionEnvironment = input.mode === "inherit"
+          ? undefined
+          : input.mode === "managed" ? null : input.environmentId;
+        return json(route, 200, {
+          effective: { externalEnvironmentId: state.sessionEnvironment },
+          overrides: state.sessionEnvironment === undefined ? {} : { externalEnvironmentId: state.sessionEnvironment },
+          sources: {},
+        });
       }
       const environmentRead = /^\/api\/runners\/([^/]+)\/(environment-setup|environments|environment-revisions)$/.exec(path);
       if (environmentRead && method === "GET") {
@@ -1670,6 +2037,23 @@ export async function installMockApi(page: Page, options: MockOptions = {}): Pro
  * workaround: it is what a reader does before pressing either control, and the
  * row that reveals a control is the one that contains it.
  */
+/**
+ * The paired answer `?defaults=1` returns: one measurement per profile on the same
+ * revision. A spec mocking `/research-package/preview` answers that shape for the
+ * dialog's paired request; a custom file selection keeps a single profile.
+ */
+export function previewPair(preview: JsonRecord): JsonRecord {
+  return { revision: preview.revision,
+    necessary: preview, complete: preview,
+    completeWithTrajectory: preview, completeWithMemoryGraph: preview,
+    completeWithTrajectoryAndMemoryGraph: preview };
+}
+
+/** True for the export dialog's paired default-scope preview request. */
+export function isPairedPreview(url: URL): boolean {
+  return url.pathname.endsWith("/preview") && url.searchParams.get("defaults") === "1";
+}
+
 export async function revealAndClick(page: Page, control: Locator): Promise<void> {
   await page.locator(".side-row, .side-label-row").filter({ has: control }).first().hover();
   await control.click();

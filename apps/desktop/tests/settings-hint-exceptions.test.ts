@@ -129,32 +129,71 @@ describe("the settings rows that keep their explanation painted", () => {
     assert.equal(prerequisite.length, 1, "the missing-key prerequisite is no longer visible");
     assert.match(prerequisite[0].tag, /\bhintVisible\b/u, "the missing-key prerequisite lost its explicit flag");
 
-    // The idea-tree override card exists to show what is inherited: `全局：5` /
-    // `已覆盖` are its content, so all five order rows stay visible.
-    const inherited = visible.filter((row) => row.tag.includes("withGlobal("));
-    assert.equal(inherited.length, 5, "an inherited-state row was hidden");
+    // 设置 › 科学记忆 (#2688): the user asked for the switch's explanation to be
+    // the same always-visible grey subtitle that 设置 › 研究思路树 rows use,
+    // instead of hiding behind the "!" mark. This row is deliberately added to
+    // the always-visible allowance with an explicit flag.
+    const memory = visible.filter((row) => row.file.endsWith("/MemorySettings.tsx")
+      && row.tag.includes("hint={text.enabledHint}") && row.tag.includes("title={text.enabled}"));
+    assert.equal(memory.length, 1, "the science-memory switch hint is no longer always visible");
+    assert.match(memory[0].tag, /\bhintVisible\b/u, "the science-memory switch hint lost its explicit flag");
+
+    // IdeaTreeOverrideDialog now renders its custom stacked form layout rather
+    // than `<Row>` elements, and IdeaTreeSettings renders unified panel rows
+    // directly with always-visible subtitles per the Idea Tree design handoff.
     assert.equal(byFile("IdeaTreeSettings.tsx").length, 0, "a plain settings row became an exception");
     assert.equal(byFile("NetworkSettings.tsx").length, 0, "a plain settings row became an exception");
 
     // The whole allowance, per file: four status rows plus the restart clause in
-    // the sandbox block, the prerequisite, and the five inherited rows.
+    // the sandbox block, and the two web-search visible rows.
     assert.equal(byFile("SandboxDirectSettings.tsx").length, 5, "the sandbox block's visible rows changed");
-    assert.equal(byFile("WebSearchSettings.tsx").length, 1, "the web-search block's visible rows changed");
-    assert.equal(byFile("IdeaTreeOverrideDialog.tsx").length, 5, "the override card's visible rows changed");
-    assert.equal(visible.length, 11, `the always-visible allowance changed: ${visible.map((row) => row.tag).join(" ; ")}`);
+    assert.equal(byFile("WebSearchSettings.tsx").length, 2, "the web-search block's visible rows changed");
+    assert.equal(byFile("IdeaTreeOverrideDialog.tsx").length, 0, "the override dialog no longer uses <Row>");
+    // 运行配额 (#2690): all five quota rows deliberately paint their existing
+    // hint under the title instead of behind the "!" affordance. The source
+    // has two `<Row hint=... hintVisible>` tags: one direct subagents row and
+    // one mapped tag that renders the four byte-limit rows.
+    assert.equal(byFile("QuotaSettings.tsx").length, 2, "the quota page's visible hints changed");
+    // 设置 › 关于 › 当前版本 is not on the list. It used to be, twice over: the
+    // sentence for a browser with no shell, and the result of a check, were
+    // both handed to the Row as a visible hint. Both now go on the row's own
+    // outcome line (a note under the row), which carries neither `hint=` nor
+    // `hintVisible`, so the row is no longer part of this allowance at all.
+    assert.equal(byFile("UpdateCheckRow.tsx").length, 0, "the update-check row went back to a visible hint");
+    // Net for the network-proxy page (#2425): the merge base already had all
+    // three of these rows hinted, so this page only flips them from behind the
+    // mark to painted — the default policy row (`hint={extra.scope}`), the
+    // bypass row (`hint={text.noProxyHint}`) and each module row (`hint={id}`).
+    // The merge base's 7 always-visible rows become 10; no row was added or
+    // removed here. The quota page (#2690) adds two source Row tags (rendering
+    // five rows): 12 always-visible source tags. #2688 deliberately adds
+    // 设置 › 科学记忆「启用科学记忆」 to the allowance so its existing
+    // explanation reads as a normal subtitle under the title, and 设置 › 超时
+    // (#2689) flips its single looped `<Row>` (rendering five timeout rows) into
+    // the allowance: 14 always-visible source tags in total.
+    assert.equal(byFile("Timeouts.tsx").length, 1, "the timeout page's visible row tag changed");
+    assert.equal(visible.length, 14, `the always-visible allowance changed: ${visible.map((row) => row.tag).join(" ; ")}`);
   });
 
   it("leaves every other hinted row behind the mark", () => {
     const rows = allRowTags().filter((row) => WITH_HINT(row.tag));
-    // 34 row hints in the settings pages plus 5 in the idea-tree override card.
-    // (The 33rd `hint=` the issue counted is `SettingsModal`'s title subtitle in
-    // ModelSettings, which is a dialog's one-line purpose, not a row control's
-    // explanation — it is not a Row and stays where it is.) 设置 › 关于 adds
-    // two hidden `<Row>` tags: the shared value-row helper used by version,
-    // build time and platform, plus the commit row with its link. The 11 above
-    // stay painted; the rest must not.
-    assert.equal(rows.length, 39, "a Row gained or lost a hint");
+    // 设置 › 关于 has no row with an explanation at all any more (design D4):
+    // its only row is the version line, whose outcomes go on a note, not a hint.
+    // The build-identity group that held the two it used to have is gone.
+    assert.equal(rows.filter((row) => row.file.endsWith("/AboutSettings.tsx")).length, 0,
+      "the About page drew a row with a hint again");
+    // IdeaTreeOverrideDialog (5 rows) and IdeaTreeSettings (7 rows) moved to the
+    // dedicated Idea Tree form layout in #1688, leaving 37 `<Row hint=...>` tags:
+    // 7 always-visible above and 30 behind the "!" affordance.
+    // The network-proxy page (#2425) paints three rows the merge base already
+    // hinted and drops the proxy-server row's hint: 37 − 1 = 36 rows, and
+    // 30 − 3 painted − 1 dropped = 26 hidden. The quota page (#2690) paints
+    // two more source tags (five rows): 12 painted, 24 hidden, still 36 tags.
+    // 设置 › 科学记忆 (#2688) keeps its one hinted row and marks it visible:
+    // 13 painted, 23 hidden. 设置 › 超时 (#2689) paints its single looped
+    // `<Row>` tag (five rows): 14 painted, 22 hidden, still 36 tags.
+    assert.equal(rows.length, 36, "a Row gained or lost a hint");
     const hidden = rows.filter((row) => !VISIBLE(row.tag));
-    assert.equal(hidden.length, 28, "a hint escaped the mark without joining the allowance");
+    assert.equal(hidden.length, 22, "a hint escaped the mark without joining the allowance");
   });
 });

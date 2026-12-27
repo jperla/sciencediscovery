@@ -13,13 +13,13 @@
 // limitations under the License.
 
 import react from "@vitejs/plugin-react";
-import { defineConfig, loadEnv, type Plugin } from "vite";
+import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 /** Release version + build hash, stamped into feedback metadata the same way
- *  apps/web does it so a report from either front end names its build. */
+ *  the desktop build stamps feedback metadata with the release identity. */
 const version = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version as string;
 let build = "source";
 try { build = execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { /* Release archives may omit .git. */ }
@@ -30,6 +30,20 @@ try { build = execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { encodin
  *  already using 4310 for something else can point elsewhere without editing
  *  the file. */
 const controlPlane = process.env.SCIENCE_AGENT_API_URL ?? "http://127.0.0.1:4310";
+
+// A broken upstream SSE response must also end the browser-facing response.
+// Otherwise the dev/preview proxy can leave its reader waiting forever and the
+// product never gets the disconnect that starts its bounded recovery policy.
+const apiProxy: ProxyOptions = {
+  target: controlPlane,
+  configure(proxy) {
+    proxy.on("proxyRes", (upstream, _request, downstream) => {
+      upstream.once("aborted", () => {
+        if (!downstream.writableEnded) downstream.destroy();
+      });
+    });
+  },
+};
 
 /** Account service a desktop build talks to when nothing else names one.
  *
@@ -70,8 +84,7 @@ function accountsApiDefault(): Plugin {
 export default defineConfig({
   ...(process.env.E2E_DESKTOP_VITE_CACHE_DIR ? { cacheDir: process.env.E2E_DESKTOP_VITE_CACHE_DIR } : {}),
   define: { __SCIENCE_DISCOVERY_BUILD__: JSON.stringify(`${process.env.SCIENCE_DISCOVERY_VERSION ?? version} (${build})`) },
-  // Deliberately no `base`: this app is meant to live at "/" so that swapping
-  // it in for apps/web is a change of the static directory alone.
+  // Deliberately no `base`: this app is served from the root path.
   plugins: [react(), accountsApiDefault()],
   // Pre-bundle the Mol* entry points the structure viewer imports. They are
   // reached through a lazy import, so the dev server would otherwise discover
@@ -90,22 +103,21 @@ export default defineConfig({
   // The built output needs the same two proxies as the dev server: the app has
   // no absolute API origin, so without them `vite preview` would show the
   // offline screen. Reviewing the real bundle against a live stack is the point
-  // of this block — swapping `SCIENCE_AGENT_WEB_DIR` needs a service restart,
-  // which is a much heavier thing to ask of a machine already in use.
+  // of this block.
   preview: {
     host: "127.0.0.1",
     port: 4174,
     proxy: {
-      "/api": controlPlane,
+      "/api": apiProxy,
       "/health": controlPlane,
     },
   },
   server: {
     host: "127.0.0.1",
-    // 5173 belongs to apps/web; the two front ends run side by side in dev.
+    // Keep the desktop development server on its dedicated port.
     port: 5174,
     proxy: {
-      "/api": controlPlane,
+      "/api": apiProxy,
       "/health": controlPlane,
     },
   },

@@ -53,9 +53,14 @@ export async function runIdeaResearchProtocolJourney({ pythonExecutable = resolv
     let raw = ''; for await (const b of req) raw += b;
     const body = JSON.parse(raw), protocol = req.url === '/v1/messages' ? 'anthropic-messages' : req.url === '/v1/responses' ? 'openai-responses' : 'openai-chat-completions';
     assert.equal(req.headers[protocol === 'anthropic-messages' ? 'x-api-key' : 'authorization'], protocol === 'anthropic-messages' ? providerKey : `Bearer ${providerKey}`);
-    requests.push({ protocol, path: req.url, model: body.model, stream: body.stream, responseFormat });
-    if (gate) { const held = gate; gate = undefined; await held; }
-    const system = protocol === 'anthropic-messages' ? body.system : protocol === 'openai-responses' ? body.instructions : body.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    // A finished background research wakes the idle Agent with its completion
+    // notice; that Agent turn is not a research-provider request and must not
+    // consume the hold gate used by the research protocol steps.
+    const agentTurn = Array.isArray(body.tools) && body.tools.length > 0;
+    if (!agentTurn) requests.push({ protocol, path: req.url, model: body.model, stream: body.stream, responseFormat });
+    if (!agentTurn && gate) { const held = gate; gate = undefined; await held; }
+    const rawSystem = protocol === 'anthropic-messages' ? body.system : protocol === 'openai-responses' ? body.instructions : body.messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    const system = typeof rawSystem === 'string' ? rawSystem : JSON.stringify(rawSystem ?? '');
     const value = system.includes('matching: {"candidates"') ? { candidates: [{ parentId: 'ROOT', hypothesis: 'Synthetic hypothesis' }], reason: 'One bounded synthetic comparison' }
       : system.includes('"score":1.0') ? { text: 'Synthetic independent assessment', score: 8 }
       : system.includes('"strengths":[]') ? { text: 'Synthetic aggregation', strengths: [], failureModes: [], uncertainties: [], evidenceGaps: [], recommendedNextMoves: [], constraintFlags: [], confidence: 0.5 }
@@ -145,8 +150,14 @@ export async function runIdeaResearchProtocolJourney({ pythonExecutable = resolv
           assert.equal(pausing.body.research.stopPollMs, 250);
           // `end` queued behind the pause must not be lost to an intermediate paused state.
           const ending = await api(`/api/sessions/${session.id}/idea-tree/research`, { operation: 'end', researchId: held.id });
-          assert.equal(ending.body.research.status, 'pausing');
-          assert.equal(ending.body.research.pendingStop, 'end');
+          // Over HTTP the two commands are separate requests, so the engine's
+          // 250 ms stop poll can settle the pause before `end` arrives. The
+          // cross-process path deliberately does not pin that intermediate
+          // answer: it is either `pausing` with the end still queued, or the end
+          // already won and answered `ended`. Any other answer (a lost end
+          // leaving `paused`, for example) still fails below.
+          assert.ok(['pausing', 'ended'].includes(ending.body.research.status), `unexpected end answer: ${JSON.stringify(ending.body.research)}`);
+          if (ending.body.research.status === 'pausing') assert.equal(ending.body.research.pendingStop, 'end');
           const settled = await until(async () => {
             const r = await api(`/api/sessions/${session.id}/idea-tree/research`, { operation: 'get', researchId: held.id });
             return r.body.research.status === 'ended' ? r.body.research : null;

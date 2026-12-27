@@ -117,7 +117,9 @@ test("input rows align each request against the previous one of its Agent", asyn
   const request = async (trajectoryId: string, turn: number, attempt: number, history: unknown[], legacyTrace = false) => {
     const state = await version.putRecord("AgentStateSnapshot", { agentId, trajectoryId, turn, phase: "before" });
     const modelContext = await version.putRecord("ModelContextSnapshot", {
-      boundary: "ProviderModelClient.invoke", input: { systemPrompt: "rules", history, tools: [] },
+      boundary: "ProviderModelClient.invoke",
+      config: { model: "test-model", thinkingEffort: "high" },
+      input: { systemPrompt: "rules", history, tools: [] },
     });
     const compaction = legacyTrace
       ? { summarizedMessages: 3, prunedToolResults: 1, reason: "message-count" }
@@ -149,6 +151,7 @@ test("input rows align each request against the previous one of its Agent", asyn
   assert.equal(initial.requests[0]!.systemPrompt, "rules");
   assert.equal(initial.requests[0]!.toolCount, 0);
   assert.equal(initial.requests[0]!.messageCount, 1);
+  assert.deepEqual(initial.requests[0]!.requestConfig, { model: "test-model", thinkingEffort: "high" });
   assert.deepEqual(initial.requests[0]!.rows, [{ kind: "user", text: "q1", position: 0 }]);
   const next = await view.inputRows([ids[1]!]);
   assert.equal(next.requests[0]!.first, undefined);
@@ -279,4 +282,178 @@ test("an unreadable predecessor is not reported as a first request", async (cont
   assert.equal(card.total, 0);
   assert.equal(card.messageCount, 3);
   assert.equal(card.toolCount, 0);
+});
+/** One recorded model request in the producer's shape: the state names a
+ *  per-Agent trajectory, and an AgentRevision joins that trajectory to the
+ *  Session Run it executed (`requestExecutionId`). The two ids are distinct —
+ *  the request's `runId` is never the Session Run id. */
+async function recordRequest(input: {
+  agentId: string;
+  history: unknown[];
+  refs: RefStore;
+  runId: string;
+  trajectoryId: string;
+  turn: number;
+  version: VersionStore;
+}): Promise<void> {
+  const { agentId, history, refs, runId, trajectoryId, turn, version } = input;
+  const harness = await version.putRecord("HarnessBuild", { runtime: process.version });
+  const manifest = await version.putRecord("AgentManifest", { behavior: {}, harness });
+  const revision = await version.putRecord("AgentRevision", {
+    agentId, trajectoryId, requestExecutionId: runId, manifest, parentRevision: null,
+  });
+  const state = await version.putRecord("AgentStateSnapshot", { agentId, trajectoryId, turn, phase: "before", agentRevision: revision });
+  const modelContext = await version.putRecord("ModelContextSnapshot", {
+    boundary: "ProviderModelClient.invoke", input: { systemPrompt: "rules", history, tools: [] },
+  });
+  const assembly = await version.putRecord("ContextAssemblyRecord", {
+    turn, state, modelContext, trace: { renderedContext: { compaction: { summarizedMessages: 0, prunedToolResults: 0, reason: "none" } } },
+  });
+  await refs.commit(version, `agents/${encodeURIComponent(agentId)}/trajectories/${encodeURIComponent(trajectoryId)}`, null, assembly);
+  await refs.commit(version, `attempts/${encodeURIComponent(trajectoryId)}/0`, null, assembly);
+}
+
+test("a client-sent turn's input row carries its origin, and a typed turn's does not", async (context) => {
+  // The transcript keeps a client continuation's text unchanged on purpose (the
+  // model must keep advancing the design). The ledger therefore cannot tell it
+  // from a person's turn by reading the text: the Run's own origin, joined
+  // through the revision's requestExecutionId, is what labels the row.
+  const { store, session } = await sessionWithRuns(context, 0, 0);
+  const agentId = `main:${session.id}`;
+  const settings = store.resolveRuntimeSettings(session.id).effective;
+  const typed = await store.createSessionRun({ prompt: "q1", sessionId: session.id, settingsSnapshot: settings });
+  const continuation = await store.createSessionRun({
+    prompt: "继续步骤 1/4。", sessionId: session.id, settingsSnapshot: settings, clientOrigin: "auto_continue",
+  });
+  const version = new VersionStore(store.dataDir);
+  const refs = await RefStore.open(version);
+  const user = (content: string) => ({ role: "user", content });
+  await recordRequest({ agentId, history: [user("q1")], refs, runId: typed.id, trajectoryId: "agent-run-1", turn: 0, version });
+  await recordRequest({
+    agentId,
+    history: [user("q1"), { role: "assistant", content: "a1" }, user("继续步骤 1/4。")],
+    refs,
+    runId: continuation.id,
+    trajectoryId: "agent-run-2",
+    turn: 1,
+    version,
+  });
+  refs.close();
+
+  const view = await sessionTrajectory(store, session.id, signal());
+  const typedRequest = view.requests.find((entry) => entry.requestExecutionId === typed.id);
+  const continuationRequest = view.requests.find((entry) => entry.requestExecutionId === continuation.id);
+  assert.ok(typedRequest, "the person's request names its Session Run");
+  assert.ok(continuationRequest, "the client's request names its Session Run");
+  assert.notEqual(continuationRequest.runId, continuation.id, "the request's runId is the per-Agent trajectory, not the Session Run");
+  assert.deepEqual((await view.inputRows([typedRequest.id])).requests[0]!.rows,
+    [{ kind: "user", text: "q1", position: 0 }]);
+  assert.deepEqual((await view.inputRows([continuationRequest.id])).requests[0]!.rows,
+    [{ clientOrigin: "auto_continue", kind: "user", text: "继续步骤 1/4。", position: 2 }]);
+});
+
+test("only the turn a first client request added carries the origin, not the whole history", async (context) => {
+  // With no readable predecessor `alignModelInput` reads the request's entire
+  // body as added, so a first request's delta can hold the reader's earlier
+  // messages too. Marking all of them would relabel typed words as the client's
+  // own — the same misclassification, in the other direction.
+  const { store, session } = await sessionWithRuns(context, 0, 0);
+  const agentId = `main:${session.id}`;
+  const settings = store.resolveRuntimeSettings(session.id).effective;
+  const continuation = await store.createSessionRun({
+    prompt: "继续步骤 1/4。", sessionId: session.id, settingsSnapshot: settings, clientOrigin: "auto_continue",
+  });
+  const version = new VersionStore(store.dataDir);
+  const refs = await RefStore.open(version);
+  await recordRequest({
+    agentId,
+    history: [
+      { role: "user", content: "q1" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "继续步骤 1/4。" },
+    ],
+    refs,
+    runId: continuation.id,
+    trajectoryId: "agent-run-only",
+    turn: 0,
+    version,
+  });
+  refs.close();
+
+  const view = await sessionTrajectory(store, session.id, signal());
+  const request = view.requests.find((entry) => entry.requestExecutionId === continuation.id);
+  assert.ok(request, "the client's request names its Session Run");
+  const card = (await view.inputRows([request.id])).requests[0]!;
+  assert.equal(card.first, true, "the request has no readable predecessor");
+  assert.deepEqual(card.rows, [
+    { kind: "user", text: "q1", position: 0 },
+    { clientOrigin: "auto_continue", kind: "user", text: "继续步骤 1/4。", position: 2 },
+  ]);
+});
+
+test("nested PTC MCP invocations attribute to their owning subagent via parentToolCallId", async (context) => {
+  const { store, session, runIds } = await sessionWithRuns(context, 1, 1);
+  const runId = runIds[0]!;
+  const now = new Date().toISOString();
+  const child = await store.createSubagent(session.id, runId, {
+    description: "Run a PTC batch",
+    prompt: "Batch query arXiv via PTC",
+  });
+  child.steps.push({
+    content: "run_shell",
+    createdAt: now,
+    id: "step-shell-1",
+    kind: "tool",
+    status: "completed",
+    toolCallId: "shell-call-parent",
+  });
+  await store.updateSubagent(child);
+  const baseInvocation = {
+    adapterVersion: "1.0.0",
+    attempts: [],
+    attribution: "arXiv",
+    cache: { hit: false, key: "k1", scope: "global-public" },
+    finishedAt: now,
+    license: "arXiv",
+    projectId: session.projectId,
+    request: { size: 2, hash: "sha256:00" },
+    resultCount: 1,
+    sessionId: session.id,
+    sourceId: "arxiv",
+    startedAt: now,
+    status: "succeeded" as const,
+    toolId: "search",
+    transport: "mcp" as const,
+    turnId: runId,
+  };
+  await store.appendMcpInvocation({
+    ...baseInvocation,
+    id: "inv-ptc-subagent",
+    parentToolCallId: "shell-call-parent",
+    ptcExecutionId: "ptc-exec-sub",
+    toolCallId: "ptc-child-call-1",
+  });
+  await store.appendMcpInvocation({
+    ...baseInvocation,
+    id: "inv-ptc-main",
+    parentToolCallId: "main-shell-call",
+    ptcExecutionId: "ptc-exec-main",
+    toolCallId: "ptc-main-call-1",
+  });
+
+  const view = await sessionTrajectory(store, session.id, signal());
+  const subagentEntry = view.index.entries.find((entry) => entry.id === "event:mcp:inv-ptc-subagent");
+  const mainEntry = view.index.entries.find((entry) => entry.id === "event:mcp:inv-ptc-main");
+  assert.ok(subagentEntry, `nested PTC call under a subagent must appear in trajectory: ${JSON.stringify(view.index.entries.map((entry) => entry.id))}`);
+  assert.equal(subagentEntry.agentId, `subagent:${child.id}`);
+  assert.ok(mainEntry, "nested PTC call under main agent must appear in trajectory");
+  assert.equal(mainEntry.agentId, `main:${session.id}`);
+  assert.equal(
+    view.index.entries.some((entry) => entry.id.includes("ptc-child-call-1")),
+    false,
+    "must not synthesize fake model tool steps",
+  );
+  const subagentDetail = await view.detail("event:mcp:inv-ptc-subagent");
+  assert.equal((subagentDetail?.value as { parentToolCallId?: string })?.parentToolCallId, "shell-call-parent");
+  assert.equal((subagentDetail?.value as { ptcExecutionId?: string })?.ptcExecutionId, "ptc-exec-sub");
 });

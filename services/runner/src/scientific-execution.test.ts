@@ -33,6 +33,7 @@ import {
 
 import { EnvironmentStore, type EnvironmentRuntime } from "./environment-store.js";
 import { executePython, executeShell } from "./executor.js";
+import { currentCpuCapacity, formatCpuIdList } from "./cpu-affinity.js";
 import { KernelManager } from "./kernel-manager.js";
 
 const execFileAsync = promisify(execFile);
@@ -273,6 +274,51 @@ test("persistent Python kernels retain variables and restart across epoch or rev
     kernelMode: "persistent", language: "python", permissionEpoch: { ...epoch(), executeGrantScope: "once" },
     workspaceRoot,
   }), /once-scoped/);
+});
+
+test("persistent Python kernels apply CPU affinity and restart when the limit changes", async (context) => {
+  const { dataDir, store, workspaceRoot } = await fixture(context);
+  const manager = new KernelManager({ bwrapPath: BWRAP_PATH, dataDir, execTimeoutMs: 60_000, idleTimeoutMs: 5_000, maxCpuCores: 2 }, store);
+  context.after(() => manager.close());
+  const capacity = await currentCpuCapacity();
+  const firstTwo = capacity.allowedCpuIds.slice(0, 2);
+  const chosen = capacity.allowedCpuIds[capacity.allowedCpuIds.length - 1]!;
+  const code = "import os\nprint(len(os.sched_getaffinity(0)))\nprint(','.join(map(str, sorted(os.sched_getaffinity(0)))))";
+  const first = await manager.execute({
+    agentId: "main",
+    code: "x = 7\n" + code,
+    environmentRevisionId: "rev-python",
+    executionId: "kernel-cpu-count",
+    kernelMode: "persistent",
+    language: "python",
+    permissionEpoch: epoch(),
+    workspaceRoot,
+  });
+  assert.equal(first.exitCode, 0, first.stderr);
+  assert.equal(first.assignedCpuCores, 2);
+  assert.equal(first.cpuAffinity, formatCpuIdList(firstTwo));
+  assert.match(first.stdout, /^2$/m);
+  assert.match(first.stdout, new RegExp(`^${firstTwo.join(",")}$`, "m"));
+
+  const changed = await manager.execute({
+    agentId: "main",
+    code: "print('x' in globals())\n" + code,
+    environmentRevisionId: "rev-python",
+    executionId: "kernel-cpu-list",
+    kernelMode: "persistent",
+    language: "python",
+    cpuCoreIds: [chosen],
+    permissionEpoch: epoch(),
+    workspaceRoot,
+  });
+  assert.equal(changed.exitCode, 0, changed.stderr);
+  assert.notEqual(changed.kernelId, first.kernelId);
+  assert.equal(changed.assignedCpuCores, 1);
+  assert.equal(changed.cpuAffinity, String(chosen));
+  assert.match(changed.stdout, /^False$/m);
+  assert.match(changed.stdout, /^1$/m);
+  assert.match(changed.stdout, new RegExp(`^${chosen}$`, "m"));
+  assert.match(changed.memoryStateLost ?? "", /Permission Epoch or Environment Revision changed/);
 });
 
 test("a persistent Kernel rejects writable and read-only mount changes for one Session-Agent", async (context) => {

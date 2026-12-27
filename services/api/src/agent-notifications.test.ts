@@ -226,7 +226,11 @@ test("SessionStore archive closes the gate; restoring the Session retains record
   const session = await store.createSession(project.id, "Archive lifecycle", {}, {}, { allowUnconfiguredModel: true });
   const owner = { ...main, sessionId: session.id };
   store.notifications.createTimer(owner, { dueAt: Date.now() + 60_000, message: "Reminder" });
+  store.recordIdeaBackgroundTarget(session.id, "research-archived");
   await store.archiveSession(session.id);
+  assert.equal(store.isIdeaBackgroundTarget(session.id, "research-archived"), false, "archiving drops the Idea Tree completion target");
+  store.notifications.background(owner, "run-archived", "Background task finished in an archived Session");
+  assert.equal(store.notifications.unread(owner).length, 0, "an archived Session records no background notice");
   store.notifications.complete(owner, "one", "Background result retained");
   await store.restoreSession(session.id);
   assert.equal(store.notifications.prepareDelivery(owner), undefined);
@@ -242,4 +246,15 @@ test("SessionStore archive closes the gate; restoring the Session retains record
   await store.deleteSession(session.id, session.id);
   assert.equal(store.notifications.unread(owner).length, 0);
   assert.equal(store.notifications.timers(owner).length, 0);
+});
+
+test("a background completion is one notice per target and wakes its owner once", (context) => {
+  const { inbox } = fixture(context);
+  inbox.background(main, "evolve-run-1", "evolve run finished");
+  inbox.background(main, "evolve-run-1", "duplicate terminal notice");
+  assert.equal(inbox.unread(main).length, 1);
+  const batch = inbox.prepareDelivery(main)!;
+  assert.equal(batch.notifications[0]!.kind, "background");
+  assert.match(batch.notifications[0]!.message, /finished/);
+  assert.equal(inbox.acknowledge(batch), true);
 });

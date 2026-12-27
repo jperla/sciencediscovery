@@ -129,7 +129,13 @@ async function openSettings(page: Page, group: string, settingsLabel = "设置")
   await page.getByRole("button", { name: settingsLabel, exact: true }).click();
   const dialog = page.getByRole("dialog", { name: settingsLabel });
   await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: group, exact: true }).click();
+  const capability = group === "MCP 服务器" || group === "MCP servers" ? "MCP"
+    : group === "技能" || group === "Skills" || group === "专家" || group === "Specialists" ? group : null;
+  if (capability !== null) {
+    await page.locator(".rail").getByRole("button", { name: capability, exact: true }).click();
+  } else {
+    await dialog.getByRole("button", { name: group, exact: true }).click();
+  }
   return dialog;
 }
 
@@ -454,7 +460,7 @@ for (const locale of [
     await page.setViewportSize({ width: 1600, height: 900 });
     const dialog = await openSettings(page, locale.skills, locale.settings);
     for (const group of [locale.skills, locale.specialists, locale.mcp]) {
-      await dialog.getByRole("button", { name: group, exact: true }).click();
+      await page.locator(".rail").getByRole("button", { name: group === "MCP 服务器" || group === "MCP servers" ? "MCP" : group, exact: true }).click();
       const toolbar = dialog.locator(".settings-catalog-toolbar");
       await expect(toolbar).toBeVisible();
 
@@ -854,19 +860,50 @@ test.describe("a row's explanation opens where it can be read", () => {
     return { selected, sentence };
   }
 
+  const HYPERBOT_FIXTURE = {
+    enabled: true,
+    configured: true,
+    missing: [],
+    source: "file",
+    hasToken: true,
+    hasGatewayToken: false,
+    url: "http://127.0.0.1:8787",
+    modelRoute: "science-text",
+    model: "deepseek-chat",
+    botId: "bot-1",
+    unlimitedModelTurns: false,
+  };
+
+  async function mockHyperbotPage(page: Page) {
+    await installMockApi(page, { healthExtra: { hyperbotConfigured: true }, models: MODELS });
+    await page.route("**/api/hyperbot/connection", (route) =>
+      route.fulfill({ contentType: "application/json", json: HYPERBOT_FIXTURE, status: 200 }));
+  }
+
   test("a mark at the bottom of the pane flips its text above the mark", async ({ page }) => {
-    // #1646 review F1/F3: at 1280x720 the 超时 pane is not scrollable and its
-    // last mark still has room below, so the flip branch was never executed.
-    // At 1280x520 it is: the lowest mark (执行超时) opens its text above itself.
+    // #1646 review F1/F3: exercise the flip branch on a page with multiple
+    // hinted rows (Hyperbot 连接) where shrinking the viewport leaves no room
+    // below the lowest mark so it opens above itself.
     await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, "zh-CN"]);
-    await installMockApi(page, { models: MODELS });
+    await mockHyperbotPage(page);
     await page.setViewportSize({ width: 1280, height: 520 });
-    const dialog = await openSettings(page, "超时");
+    const dialog = await openSettings(page, "Hyperbot 连接");
 
     const marks = dialog.locator(".row-hint-affordance");
     const count = await marks.count();
     expect(count, "the page carries hinted rows").toBeGreaterThan(0);
     const last = marks.nth(count - 1);
+    const pane = dialog.locator(".settings-group-detail");
+    // Put the lowest mark right against the bottom edge of the scroll container
+    // so there is no room below it (the Hyperbot page has trailing controls
+    // below the last mark, so scrollIntoView leaves room unless positioned).
+    await last.scrollIntoViewIfNeeded();
+    await pane.evaluate((el, target) => {
+      const paneRect = el.getBoundingClientRect();
+      const markRect = target.getBoundingClientRect();
+      const room = paneRect.bottom - markRect.bottom;
+      if (room > 8) el.scrollTop = Math.max(0, el.scrollTop - (room - 4));
+    }, await last.elementHandle());
     const markBox = await last.boundingBox();
     if (markBox === null) throw new Error("the mark has no box");
 
@@ -878,7 +915,6 @@ test.describe("a row's explanation opens where it can be read", () => {
     if (tipBox === null) throw new Error("the tooltip has no box");
     expect(tipBox.y + tipBox.height, "the text ends above the mark").toBeLessThanOrEqual(markBox.y);
 
-    const pane = dialog.locator(".settings-group-detail");
     const paneBox = await pane.boundingBox();
     if (paneBox === null) throw new Error("the pane has no box");
     expect(tipBox.y, "and it starts inside the pane").toBeGreaterThanOrEqual(paneBox.y);
@@ -893,7 +929,7 @@ test.describe("a row's explanation opens where it can be read", () => {
     // the middle or the far side of the text, which is why all three are walked
     // here, with the text below the mark and with it flipped above.
     await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, "zh-CN"]);
-    await installMockApi(page, { models: MODELS });
+    await mockHyperbotPage(page);
 
     type Box = { height: number; width: number; x: number; y: number };
     const aims: { at: (text: Box) => number; name: string }[] = [
@@ -904,10 +940,11 @@ test.describe("a row's explanation opens where it can be read", () => {
 
     for (const viewport of [{ width: 1280, height: 720 }, { width: 1280, height: 520 }]) {
       await page.setViewportSize(viewport);
-      const dialog = await openSettings(page, "超时");
+      const dialog = await openSettings(page, "Hyperbot 连接");
       const marks = dialog.locator(".row-hint-affordance");
       for (const aim of aims) {
         const last = marks.nth((await marks.count()) - 1);
+        await last.scrollIntoViewIfNeeded();
         await last.hover();
         const tip = dialog.getByRole("tooltip");
         await expect(tip).toHaveCount(1);
@@ -937,10 +974,11 @@ test.describe("a row's explanation opens where it can be read", () => {
     // box takes the press that starts the selection, which is why the drag
     // starts at the padding edge and not further in.
     await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, "zh-CN"]);
-    await installMockApi(page, { models: MODELS });
-    const dialog = await openSettings(page, "超时");
+    await mockHyperbotPage(page);
+    const dialog = await openSettings(page, "Hyperbot 连接");
     const marks = dialog.locator(".row-hint-affordance");
     const last = marks.nth((await marks.count()) - 1);
+    await last.scrollIntoViewIfNeeded();
     await last.hover();
     const tip = dialog.getByRole("tooltip");
     await expect(tip).toHaveCount(1);
@@ -957,10 +995,11 @@ test.describe("a row's explanation opens where it can be read", () => {
     // blurs it; a blur that closes the text deletes the sentence under the
     // pointer (#1646 review F2).
     await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, "zh-CN"]);
-    await installMockApi(page, { models: MODELS });
-    const dialog = await openSettings(page, "超时");
+    await mockHyperbotPage(page);
+    const dialog = await openSettings(page, "Hyperbot 连接");
     const marks = dialog.locator(".row-hint-affordance");
     const last = marks.nth((await marks.count()) - 1);
+    await last.scrollIntoViewIfNeeded();
     await last.click();
     const tip = dialog.getByRole("tooltip");
     await expect(tip, "the click did not open the text").toHaveCount(1);
@@ -984,15 +1023,12 @@ test.describe("超时", () => {
   test("states the ordering rule and writes a value in milliseconds when its field is left", async ({ page }) => {
     const { dialog, mock } = await openTimeouts(page);
 
-    // The rule the service enforces is on the field the reader edits, so a
-    // refused pair is not the first time they hear about it — but since #1638
-    // it is the row's explanation, opened from the "!" mark, not a line painted
-    // under the field.
-    await dialog.locator(".settings-row").filter({ hasText: "单轮超时" })
-      .locator(".row-hint-affordance").hover();
-    await expect(dialog.getByRole("tooltip")).toContainText(/两者都设置时，单轮时限不短于网关空闲时限/u);
-    await page.mouse.move(4, 4);
-    await expect(dialog.getByRole("tooltip")).toHaveCount(0);
+    // #2689: timeout row explanations stay visible directly under each title
+    // instead of behind a "!" mark.
+    await expect(dialog.locator(".row-hint-affordance")).toHaveCount(0);
+    await expect(
+      dialog.locator(".settings-row").filter({ hasText: "单轮超时" }).locator(".row-title small"),
+    ).toContainText(/两者都设置时，单轮时限不短于网关空闲时限/u);
 
     const idle = dialog.getByRole("spinbutton", { name: "网关空闲超时" });
     // The shipped default (#1821: fifteen minutes), as the fixture reports it
@@ -1118,8 +1154,27 @@ test.describe("超时", () => {
   });
 
   test("a click or Space keeps the explanation focus or hover opened (review 2026-11-30)", async ({ page }) => {
-    const { dialog } = await openTimeouts(page);
-    const row = dialog.locator(".settings-row").filter({ hasText: "单轮超时" });
+    await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, "zh-CN"]);
+    await installMockApi(page, { healthExtra: { hyperbotConfigured: true }, models: MODELS });
+    await page.route("**/api/hyperbot/connection", (route) => route.fulfill({
+      contentType: "application/json",
+      json: {
+        enabled: true,
+        configured: true,
+        missing: [],
+        source: "file",
+        hasToken: true,
+        hasGatewayToken: false,
+        url: "http://127.0.0.1:8787",
+        modelRoute: "science-text",
+        model: "deepseek-chat",
+        botId: "bot-1",
+        unlimitedModelTurns: false,
+      },
+      status: 200,
+    }));
+    const dialog = await openSettings(page, "Hyperbot 连接");
+    const row = dialog.locator(".settings-row").filter({ hasText: "服务地址" });
     const mark = row.locator(".row-hint-affordance");
     const tooltip = dialog.getByRole("tooltip");
 
@@ -1152,7 +1207,7 @@ test.describe("超时", () => {
     { id: "zh-CN", group: "超时", idle: "网关空闲超时", rule: "两者都设置时，单轮时限不短于网关空闲时限", saved: "已保存", settings: "设置", turn: "单轮超时", unlimited: "不限" },
     { id: "en", group: "Timeouts", idle: "Gateway idle timeout", rule: "When both are set, the turn limit is at least the idle limit", saved: "Saved", settings: "Settings", turn: "Turn timeout", unlimited: "Unlimited" },
   ] as const) {
-    test(`the ordering note keeps its own line, and the rule opens from the row's mark (${locale.id})`, async ({ page }) => {
+    test(`the ordering note keeps its own line, and the rule stays visible under the row title (${locale.id})`, async ({ page }) => {
       await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [LOCALE_STORAGE_KEY, locale.id]);
       const mock = await installMockApi(page, {
         models: MODELS,
@@ -1160,17 +1215,13 @@ test.describe("超时", () => {
       });
       await page.setViewportSize({ width: 1280, height: 900 });
       const dialog = await openSettings(page, locale.group, locale.settings);
-      // #1638: the rule is the row's explanation, not an always-visible line.
-      // It opens from the "!" beside the label, and closes again.
+      // #2689: timeout row explanations stay visible directly under each title
+      // without a "!" mark.
+      await expect(dialog.locator(".row-hint-affordance")).toHaveCount(0);
       const labelledRow = dialog.locator(".settings-row").filter({ hasText: locale.turn });
-      await expect(labelledRow.locator(".row-title small")).toHaveCount(0);
-      const mark = labelledRow.locator(".row-hint-affordance");
-      await expect(mark).toHaveCount(1);
-      await expect(dialog.getByText(locale.rule)).toHaveCount(0);
-      await mark.hover();
-      await expect(dialog.getByRole("tooltip")).toContainText(locale.rule);
-      await page.mouse.move(4, 4);
-      await expect(dialog.getByRole("tooltip")).toHaveCount(0);
+      const subtitle = labelledRow.locator(".row-title small");
+      await expect(subtitle).toBeVisible();
+      await expect(subtitle).toContainText(locale.rule);
 
       // The turn limit starts unlimited; turning it off seeds the idle limit,
       // and a shorter value produces the note under the row.
@@ -1457,7 +1508,7 @@ test.describe("技能", () => {
     await page.reload();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const reopened = page.getByRole("dialog", { name: "设置" });
-    await reopened.getByRole("button", { name: "技能", exact: true }).click();
+    await page.locator(".rail").getByRole("button", { name: "技能", exact: true }).click();
     await expect(reopened.getByRole("switch", { name: "启用或停用「分子绘图」" })).toHaveAttribute("aria-checked", "false");
   });
 
@@ -1524,8 +1575,8 @@ test.describe("技能", () => {
       await route.fallback();
     });
 
-    await dialog.getByRole("button", { name: "专家", exact: true }).click();
-    await dialog.getByRole("button", { name: "技能", exact: true }).click();
+    await page.locator(".rail").getByRole("button", { name: "专家", exact: true }).click();
+    await page.locator(".rail").getByRole("button", { name: "技能", exact: true }).click();
 
     // The last answer is painted at once; the loading frame a returning user
     // used to read as "the app is slow" is not drawn.
@@ -1555,8 +1606,8 @@ test.describe("技能", () => {
     await page.route("**/api/skills", (route) =>
       route.fulfill({ body: JSON.stringify({ error: "service unavailable" }), contentType: "application/json", status: 503 }));
 
-    await dialog.getByRole("button", { name: "专家", exact: true }).click();
-    await dialog.getByRole("button", { name: "技能", exact: true }).click();
+    await page.locator(".rail").getByRole("button", { name: "专家", exact: true }).click();
+    await page.locator(".rail").getByRole("button", { name: "技能", exact: true }).click();
 
     await expect(dialog.getByRole("button", { name: "重试" })).toBeVisible();
     await expect(card).toBeVisible();
@@ -1631,7 +1682,7 @@ test.describe("模型", () => {
     await modal.getByLabel("API key").fill("sk-test");
     await modal.getByPlaceholder("例如 deepseek-chat").fill("deepseek-chat");
     await modal.getByRole("button", { name: "测试连接" }).click();
-    await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过（12 ms）");
+    await expect(modal.locator(".test-result")).toContainText("✓ 连接成功（12 ms）");
 
     // The passing probe tested the draft, not a saved profile: it wrote
     // nothing, and it carried the values typed into the form.
@@ -1679,7 +1730,7 @@ test.describe("模型", () => {
     await modal.getByLabel("API key").fill("sk-test");
     await modal.getByPlaceholder("例如 deepseek-chat").fill("proxy-model");
     await modal.getByRole("button", { name: "测试连接" }).click();
-    await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过");
+    await expect(modal.locator(".test-result")).toContainText("✓ 连接成功");
 
     // The probe must resolve the route the reused provider already saves. The
     // form's body used to omit proxyPolicy, so the probe resolved "inherit"
@@ -1719,7 +1770,21 @@ test.describe("模型", () => {
     // The failed probe still carried the typed values, which is the only
     // reason this journey proves anything: a button that did nothing would
     // also produce no write.
+    //
+    // 取消 is a close, and the form now holds edits, so it asks first (#1837).
+    // 继续编辑 has to hand the draft back exactly as it was typed, and only
+    // 放弃 may throw it away.
     await modal.getByRole("button", { name: "取消", exact: true }).click();
+    const question = page.getByRole("dialog", { name: "放弃未保存的修改？" });
+    await expect(question).toBeVisible();
+    await expect(modal).toBeVisible();
+    await question.locator(".confirm-footer").getByRole("button", { name: "继续编辑", exact: true }).click();
+    await expect(question).toBeHidden();
+    await expect(modal.getByPlaceholder("例如 deepseek-chat")).toHaveValue("probe-cancel");
+    await expect(modal.getByLabel("基础URL")).toHaveValue("http://127.0.0.1:9/v1");
+
+    await modal.getByRole("button", { name: "取消", exact: true }).click();
+    await question.locator(".confirm-footer").getByRole("button", { name: "放弃", exact: true }).click();
     await expect(modal).toBeHidden();
     expect(providerOrModelWrites(mock)).toEqual([]);
     expect(writeCall(mock, "POST", "/api/providers/test-connection")).toMatchObject({
@@ -1742,17 +1807,32 @@ test.describe("模型", () => {
       await modal.getByLabel("API key").fill("sk-ghost");
       await modal.getByPlaceholder("例如 deepseek-chat").fill(model);
       await modal.getByRole("button", { name: "测试连接" }).click();
-      await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过");
+      await expect(modal.locator(".test-result")).toContainText("✓ 连接成功");
       return modal;
     };
 
+    // The × is the same close, so it asks too, and 放弃 is what closes.
+    const question = page.getByRole("dialog", { name: "放弃未保存的修改？" });
     const withX = await openAndProbe("probe-x");
     await withX.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(question).toBeVisible();
+    await question.locator(".confirm-footer").getByRole("button", { name: "放弃", exact: true }).click();
     await expect(withX).toBeHidden();
     expect(providerOrModelWrites(mock)).toEqual([]);
 
+    // Escape with the form in front asks the question; a second Escape answers
+    // the question and leaves the form, and its draft, where they were.
     const withEscape = await openAndProbe("probe-escape");
     await page.keyboard.press("Escape");
+    await expect(question).toBeVisible();
+    await expect(withEscape).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(question).toBeHidden();
+    await expect(withEscape).toBeVisible();
+    await expect(withEscape.getByPlaceholder("例如 deepseek-chat")).toHaveValue("probe-escape");
+    await page.keyboard.press("Escape");
+    await expect(question).toBeVisible();
+    await question.locator(".confirm-footer").getByRole("button", { name: "放弃", exact: true }).click();
     await expect(withEscape).toBeHidden();
     expect(providerOrModelWrites(mock)).toEqual([]);
 
@@ -1776,7 +1856,7 @@ test.describe("模型", () => {
     await modal.getByLabel("API key").fill("sk-test");
     await modal.getByPlaceholder("例如 deepseek-chat").fill("deepseek-chat");
     await modal.getByRole("button", { name: "测试连接" }).click();
-    await expect(modal.locator(".test-result")).toContainText("✓ 基础检查通过");
+    await expect(modal.locator(".test-result")).toContainText("✓ 连接成功");
 
     await modal.getByRole("button", { name: "保存", exact: true }).click();
 

@@ -95,19 +95,26 @@ describe("retry on a failed run (#1844)", () => {
     assert.doesNotMatch(html, /run-failure-retry/u);
   });
 
+  it("offers a retry once a rejected credential has been refreshed", () => {
+    // The card's own sentence sends the reader to the model registry first;
+    // re-sending is what they come back for, so the control is there too.
+    const html = render({ error: { code: "unauthorized", message: "401" }, status: "failed", terminal: true }, { onRetry: () => {} });
+    assert.match(html, /class="run-failure-retry"/u);
+    assert.ok(html.includes(TEXT.runFailure.retry));
+  });
+
   it("leaves the control off a failure a second send cannot clear", () => {
-    // A rejected credential and a missing key are settings, not a transient
-    // failure: the card explains them and offers no button (#1844).
-    for (const code of ["unauthorized", "model-credential-missing", "invalid-tool-call"]) {
+    // A missing key and a deleted model are settings, not a transient failure:
+    // the card explains them and offers no button (#1844).
+    for (const code of ["model-credential-missing", "SESSION_MODEL_UNAVAILABLE"]) {
       const html = render({ error: { code, message: "refused" }, status: "failed", terminal: true }, { onRetry: () => {} });
-      if (code === "invalid-tool-call") {
-        // The model can write a valid call on the next attempt, so this one is
-        // offered.
-        assert.match(html, /class="run-failure-retry"/u, code);
-      } else {
-        assert.doesNotMatch(html, /class="run-failure-retry"/u, code);
-      }
+      assert.doesNotMatch(html, /class="run-failure-retry"/u, code);
     }
+    // A malformed tool call can be written correctly on the next attempt.
+    assert.match(
+      render({ error: { code: "invalid-tool-call", message: "bad call" }, status: "failed", terminal: true }, { onRetry: () => {} }),
+      /class="run-failure-retry"/u,
+    );
   });
 
   it("keeps the control but explains why a read-only transcript cannot use it", () => {
@@ -131,11 +138,29 @@ describe("retry on a failed run (#1844)", () => {
     assert.doesNotMatch(cancelled, /status-divider-retry/u);
   });
 
+  it("names the control for what it repeats, in both languages", () => {
+    // Literal labels on purpose: the labels are the change this PR carries,
+    // and a reading through the dictionary would keep passing if the copy were
+    // reverted.
+    const before = getLanguage();
+    try {
+      for (const [locale, label] of [["zh-CN", "重试本轮"], ["en", "Retry this turn"]] as const) {
+        setLanguage(locale);
+        const failed = render({ error: { code: "timeout", message: "opaque" }, status: "failed", terminal: true }, { onRetry: () => {} });
+        assert.match(failed, new RegExp(`class="run-failure-retry"[^>]*>${label}<`, "u"), locale);
+        const interrupted = render({ status: "interrupted", terminal: true }, { onRetry: () => {} });
+        assert.match(interrupted, new RegExp(`status-divider-retry"[^>]*>${label}<`, "u"), locale);
+      }
+    } finally {
+      setLanguage(before);
+    }
+  });
+
   it("sorts the codes a retry can clear from the ones that need a setting first", () => {
     // Every class whose own copy advises a retry must also offer the control:
     // a card that says "retry" while withholding the button contradicts itself.
     const retryable = ["timeout", "rate-limited", "semantic-error", "server-error",
-      "stream-dropped", "stream-unreadable", "transport-error", "invalid-tool-call"];
+      "stream-dropped", "stream-unreadable", "transport-error", "invalid-tool-call", "unauthorized"];
     for (const code of retryable) {
       assert.equal(isRetryableRunFailure(code), true, code);
     }
@@ -154,7 +179,7 @@ describe("retry on a failed run (#1844)", () => {
         setLanguage(before);
       }
     }
-    for (const code of ["SESSION_MODEL_UNAVAILABLE", "unauthorized", "model-credential-missing", undefined, "unknown-code"]) {
+    for (const code of ["SESSION_MODEL_UNAVAILABLE", "model-credential-missing", "content-policy", "context-window-exceeded", undefined, "unknown-code"]) {
       assert.equal(isRetryableRunFailure(code), false, String(code));
     }
   });
@@ -178,6 +203,85 @@ describe("retry on a failed run (#1844)", () => {
     const notice: ChatMessage = { content: "continued automatically", createdAt: "2026-01-01T00:03:00.000Z", id: "notice", kind: "configuration_notice", role: "user" };
     assert.equal(retryAnchorContent(replay("wake"), [wake]), undefined);
     assert.equal(retryAnchorContent(replay("notice"), [notice]), undefined);
+
+    // A client auto-continuation is a real instruction the design still owes:
+    // its text is re-sent, but only through the client's own channel (the
+    // caller reads the run's clientOrigin), never as the reader's message.
+    const continuation: ChatMessage = { content: "继续步骤 1/4。", createdAt: "2026-01-01T00:04:00.000Z",
+      id: "auto", kind: "auto_continue_notice", role: "user" };
+    assert.equal(retryAnchorContent(replay("auto"), [continuation]), "继续步骤 1/4。");
+  });
+
+  it("retries a client-sent turn on the client's channel, and a typed turn on the reader's", async () => {
+    const continuation: ChatMessage = { content: "继续步骤 1/4。", createdAt: "2026-01-01T00:04:00.000Z",
+      id: "auto", kind: "auto_continue_notice", role: "user" };
+    const question: ChatMessage = { content: "把三次测量做成一张图", createdAt: "2026-01-01T00:00:00.000Z", id: "q1", role: "user" };
+    const failed = (clientOrigin?: "auto_continue") => ({
+      ...emptyRunStream(), clientOrigin, error: { code: "timeout" as const, message: "gateway stalled" },
+      modelName: "m", runId: "r1", status: "failed" as const, terminal: true,
+    });
+    const sent: Array<{ content: string; origin?: string }> = [];
+    const props = (messages: ChatMessage[], replay: RunReplay) => ({
+      client,
+      detail: { id: "session-1", messages } as unknown as SessionDetail,
+      loading: false,
+      onDecidePermission: () => Promise.resolve(),
+      onRetryMessage: (content: string, origin?: string) => { sent.push({ content, origin }); },
+      replays: [replay],
+      run: emptyRunStream(),
+      workspaceFiles: [],
+    });
+    const press = async (element: ReturnType<typeof props>): Promise<void> => {
+      let renderer: ReactTestRenderer | undefined;
+      await act(async () => { renderer = create(<Conversation {...element} />); });
+      assert.ok(renderer !== undefined);
+      const control = renderer.root.findAll((node) => node.type === "button" && node.props.className === "run-failure-retry")[0];
+      assert.ok(control, "the failed client turn keeps its retry control");
+      await act(async () => { control.props.onClick(); });
+    };
+
+    // The run's own origin is read, not the anchor's text: the retry goes back
+    // out on the client's channel and stays a marked turn.
+    await press(props([continuation], { runId: "r1", state: failed("auto_continue"), userMessageId: "auto" }));
+    // A typed turn has no origin and keeps the reader's channel.
+    await press(props([question], { runId: "r1", state: failed(), userMessageId: "q1" }));
+    assert.deepEqual(sent, [
+      { content: "继续步骤 1/4。", origin: "auto_continue" },
+      { content: "把三次测量做成一张图", origin: undefined },
+    ]);
+  });
+
+  it("withholds the live pending fallback for a client-sent turn", () => {
+    // Before the run's message is persisted there is no anchor, only the
+    // optimistic echo. For a client's own turn that echo must not become the
+    // fallback: the retry would leave on the reader's channel unmarked, which
+    // is the impersonation this fix removes. A typed echo still falls back.
+    const question: ChatMessage = { content: "把三次测量做成一张图", createdAt: "2026-01-01T00:00:00.000Z", id: "q1", role: "user" };
+    const failed = { ...emptyRunStream(), clientOrigin: "auto_continue" as const,
+      error: { code: "timeout" as const, message: "gateway stalled" }, modelName: "m", runId: "r1",
+      status: "failed" as const, terminal: true };
+    const base = {
+      client,
+      detail: { id: "session-1", messages: [question] } as unknown as SessionDetail,
+      loading: false,
+      onDecidePermission: () => Promise.resolve(),
+      onRetryMessage: () => undefined,
+      replays: [],
+      workspaceFiles: [],
+    };
+    const savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", {
+      configurable: true, value: { setTimeout: (fn: () => void) => { fn(); return 0; }, clearTimeout: () => {} },
+    });
+    try {
+      const auto = renderToStaticMarkup(<Conversation {...base} pending={{ content: "继续步骤 1/4。", kind: "auto_continue_notice" }} run={failed} />);
+      assert.doesNotMatch(auto, /run-failure-retry/u, "an unpersisted client turn gets no retry on the reader's channel");
+      const typed = renderToStaticMarkup(<Conversation {...base} pending={{ content: "把三次测量做成一张图" }} run={{ ...failed, clientOrigin: undefined }} />);
+      assert.match(typed, /run-failure-retry/u, "a typed pending message still falls back to its own text");
+    } finally {
+      if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+    }
   });
 
   it("refuses what the composer refuses, in the composer's order", () => {

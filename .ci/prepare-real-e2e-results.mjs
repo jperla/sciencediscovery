@@ -17,11 +17,16 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { projectMetrics } from "./biomni-gate.mjs";
 import { executionMeasurements } from "./case-execution.mjs";
+import { compactSubagentMetrics } from "../test/helpers/case-measurements.mjs";
 
 // case-metrics.json carries only plan identity and shared counts for a real
 // case without benchmark, team or evolve metrics of its own.
 const metrics = new Set(["benchmark-metrics.json", "team-metrics.json", "evolve-metrics.json", "case-metrics.json"]);
 const planFiles = new Set(["plan.json", "summary.json", "preflight.json"]);
+const attemptDirectories = new Set(["real-standard", "real-standard-retry"]);
+const checkpointName = "playwright-tagged-results.json";
+const projectedResult = result => pick(result, ["key", "outcome", "actualTarget", "actualBackend", "providerFault",
+  "desktopUiPrerequisite", "managedEnvironmentDisabled", "retriedAfterProviderFault", "retriedAfterRetry", "passed_after_retry", "firstAttempt"]);
 
 // Metrics embed prompts, delivery text and judge transcripts in the diagnostic
 // copy. Project only the fields consumed by the dashboard, in the same shape.
@@ -32,9 +37,10 @@ function scoreFields(doc) {
   if (typeof doc?.status === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(doc.status)) out.status = doc.status;
   if (typeof doc?.gating === "boolean") out.gating = doc.gating;
   for (const key of ["score", "total_score", "baseline_gate_score", "best_gate_score", "overall_score",
-    "citation_accuracy", "verification_coverage", "effective_citations"]) {
+    "citation_accuracy", "verification_coverage", "effective_citations", "duration_seconds"]) {
     if (doc?.[key] === null || (typeof doc?.[key] === "number" && Number.isFinite(doc[key]))) out[key] = doc[key];
   }
+  if (Number.isSafeInteger(doc?.fact_workers) && doc.fact_workers >= 1 && doc.fact_workers <= 8) out.fact_workers = doc.fact_workers;
   for (const key of ["race", "fact"]) if (doc?.[key] && typeof doc[key] === "object") out[key] = scoreFields(doc[key]);
   return out;
 }
@@ -74,15 +80,22 @@ function scoreDocument(doc, name) {
     for (const key of ["evaluation", "llm_evaluation"]) {
       if (doc[key] && typeof doc[key] === "object") out[key] = scoreFields(doc[key]);
     }
+    const children = compactSubagentMetrics(doc.children);
+    if (children?.length) out.children = children;
     return out;
   }
   if (name === "summary.json") {
-    const out = pick(doc, ["status", "exitCode", "planDigest", "planned", "reported", "executed", "passed", "failed", "skipped",
+    const out = pick(doc, ["status", "exitCode", "planDigest", "planned", "reported", "executed", "passed", "failed", "skipped", "interrupted",
       "providerFaults", "providerFaultRetries", "retriedCases", "recoveredAfterRetry", "passed_after_retry", "retryHistory"]);
     // The provider fault is published as its classification, never as the
     // provider's own words: those may carry model output or credentials.
-    if (Array.isArray(doc.results)) out.results = doc.results.map(result => pick(result, ["key", "outcome", "actualTarget", "actualBackend", "providerFault", "retriedAfterProviderFault", "retriedAfterRetry", "passed_after_retry", "firstAttempt"]));
+    if (Array.isArray(doc.results)) out.results = doc.results.map(projectedResult);
     return out; // Assertion errors/problems may contain model output or credentials.
+  }
+  if (name === checkpointName) {
+    return { ...pick(doc, ["planDigest", "complete", "started"]),
+      results: Array.isArray(doc.results) ? doc.results.map(projectedResult) : null,
+      errorCount: Array.isArray(doc.errors) ? doc.errors.length : null };
   }
   // Frozen plan and structured preflight contain source identities/requirements,
   // not model calls; retain the plan fields so its digest stays valid.
@@ -113,7 +126,8 @@ export async function prepareRealE2EResults(root = process.cwd(), { summaryPath 
       if (entry.isDirectory()) {
         await visit(path);
       } else if (entry.isFile() && (metrics.has(basename(path))
-          || (relative === "e2e-real/tagged" && planFiles.has(entry.name)))) {
+          || (relative === "e2e-real/tagged" && planFiles.has(entry.name))
+          || (attemptDirectories.has(relative) && entry.name === checkpointName))) {
         let doc;
         try {
           doc = scoreDocument(JSON.parse(await readFile(join(source, path), "utf8")), entry.name);

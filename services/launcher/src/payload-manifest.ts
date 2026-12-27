@@ -41,6 +41,20 @@ export interface PayloadManifest {
   product: string;
   /** Release version stamped by the packaging script. */
   version: string;
+  /**
+   * The application release version (`application/package.json`), which is
+   * what the release channel's `latest_version` is compared against. Kept
+   * separate from `version`: that field is the packaging label and may carry
+   * a git description, while this one is the semver the updater understands.
+   */
+  appVersion?: string;
+  /** UTC ISO timestamp of the payload build, used by the daily channel. */
+  builtAt?: string;
+  /**
+   * `builtAt` in Asia/Shanghai as `YYYYMMDD`. Storing the date directly keeps
+   * daily-channel comparisons independent of the build host's timezone.
+   */
+  buildDate?: string;
   /** Package architecture label: `x86_64` or `aarch64`. */
   architecture: string;
   /** `process.arch` value the payload runs on: `x64` or `arm64`. */
@@ -62,6 +76,8 @@ export interface PayloadManifest {
   };
   /** Present from format version 2 on; absent in embedded-dependency payloads. */
   bootstrap?: PayloadBootstrap;
+  /** Omitted by older payloads, which default to JiuwenSwarm. */
+  agentBackend?: "jiuwenswarm" | "hyperbot";
   /**
    * Present when the packaging script embedded JiuwenSwarm and its adapter
    * (see scripts/binary-release/build-payload.sh). Both are flat, PYTHONPATH
@@ -69,6 +85,11 @@ export interface PayloadManifest {
    * these are directories to put on PYTHONPATH, not executables.
    */
   jiuwenswarm?: { tag: string; sitePackages: string; adapterSitePackages: string };
+  /**
+   * Present when the packaging script embedded a full Hyperbot headless runtime
+   * (Linux binary Hyperbot builds; mirrors Windows/macOS desktop installers).
+   */
+  hyperbot?: { home: string; profile?: string; identityScript?: string };
   /** Optional for compatibility with older payloads; embedded sidecar dependencies. */
   memoryGraph?: { sitePackages: string };
 }
@@ -92,6 +113,13 @@ export function parsePayloadManifest(raw: string, source: string): PayloadManife
       throw new Error(`${source} is missing the ${field} field.`);
     }
   }
+  // Optional so payloads built before the Linux self-updater existed remain
+  // loadable; the updater falls back to `version`/`builtAt` when absent.
+  for (const field of ["appVersion", "builtAt", "buildDate"] as const) {
+    if (manifest[field] !== undefined && (typeof manifest[field] !== "string" || !manifest[field].trim())) {
+      throw new Error(`${source} has an invalid ${field} field.`);
+    }
+  }
   if (!manifest.node?.path || !manifest.python?.path || !manifest.app?.apiEntry) {
     throw new Error(`${source} is missing a runtime path entry.`);
   }
@@ -102,6 +130,21 @@ export function parsePayloadManifest(raw: string, source: string): PayloadManife
     }
     if (!bootstrap.requirementsPath || !bootstrap.gatewayWheelPath) {
       throw new Error(`${source} is missing a bootstrap artifact path entry.`);
+    }
+  }
+  if (manifest.agentBackend !== undefined && manifest.agentBackend !== "hyperbot"
+    && manifest.agentBackend !== "jiuwenswarm") {
+    throw new Error(`${source} has an unsupported agent backend.`);
+  }
+  if (manifest.agentBackend === "hyperbot" && manifest.jiuwenswarm) {
+    throw new Error(`${source} includes JiuwenSwarm in a Hyperbot payload.`);
+  }
+  if (manifest.hyperbot) {
+    if (typeof manifest.hyperbot.home !== "string" || !manifest.hyperbot.home) {
+      throw new Error(`${source} is missing the hyperbot home path.`);
+    }
+    if (manifest.agentBackend !== "hyperbot") {
+      throw new Error(`${source} embeds Hyperbot without agentBackend=hyperbot.`);
     }
   }
   if (manifest.memoryGraph && (typeof manifest.memoryGraph.sitePackages !== "string" || !manifest.memoryGraph.sitePackages)) {

@@ -62,6 +62,10 @@ MCP 连接外部工具和数据，Skill 提供可复用研究方法。
 
 通过 `science-research-team` 组织专业角色，依次完成调研、分析、复核和报告。
 
+### [手写与草图](handwriting.md)
+
+在输入框中手写或画草图，或附加一张照片，由能读取图像的模型转成带 LaTeX 的文字放入消息。
+
 这些能力回答的是：
 
 > Agent 如何完成科研任务。
@@ -73,5 +77,5 @@ MCP 连接外部工具和数据，Skill 提供可复用研究方法。
 ## 从哪里开始
 
 - 想理解完整科研流程：[领域指南](../domains/literature-research.md)
-- 想扩展能力：[进阶设置](../advanced-setup/)
-- 想了解实现：[开发者文档](../developer-docs/)
+- 想扩展能力：[创建与使用自定义 Specialist](../advanced-setup/configure-specialists.md)、[导入与管理科研 Skill](../advanced-setup/configure-skills.md) 或 [配置自定义 MCP](../advanced-setup/configure-custom-mcp.md)
+- 想了解实现：[开发者文档](../developer-docs/README.md)

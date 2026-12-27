@@ -1,4 +1,4 @@
-// Pins the perf-size-gate CLI contract (D4, metric 1): the unified row
+// Pins the perf-1-installer-size CLI contract (D4, metric 1): the unified row
 // shape (D3), the two-layer verdict, the platform table selection, and the
 // F1 shape — a manifest without piecesMB must never read as green.
 import test from "node:test";
@@ -14,7 +14,7 @@ const here = dirname(dirname(fileURLToPath(import.meta.url))); // test/ -> appli
 function runGate(installer, manifest, env = {}) {
   return spawnSync(
     process.execPath,
-    [join(here, "scripts", "perf-size-gate.mjs"), installer, manifest, "--json"],
+    [join(here, "scripts", "perf-1-installer-size.mjs"), installer, manifest, "--json"],
     { encoding: "utf8", env: { ...process.env, SD_PERF_MACHINE: "ci-test", ...env } },
   );
 }
@@ -178,12 +178,16 @@ test("a partial piecesMB map is not-judged for the missing component and exits 3
 // shipped with hangMB=800 < round(578*1.4)=809.
 test("every component's hang line sits above its regression line (no empty warn band)", () => {
   // re-read the budget table through the same module under test
-  const src = readFileSync(join(here, "scripts", "perf-size-gate.mjs"), "utf8");
+  const src = readFileSync(join(here, "scripts", "perf-1-installer-size.mjs"), "utf8");
   const tableMatch = src.match(/const SIZE_BUDGETS = (\{[\s\S]*?\n\});/);
   assert.ok(tableMatch, "SIZE_BUDGETS found in the source");
   const SIZE_BUDGETS = eval(`(${tableMatch[1]})`); // eslint-disable-line no-eval
   for (const [platform, table] of Object.entries(SIZE_BUDGETS)) {
     for (const [name, line] of Object.entries(table.components)) {
+      // [SD-PERF] G10: the observation-only entry (phase 1 Hyperbot runtime)
+      // has no line yet by construction, so the warn-band invariant does not
+      // apply to it — it is judged on nothing until phase 2 sets a baseline.
+      if (line.observeOnly) continue;
       const regressionLine = Math.round(line.baselineMB * table.toleranceRatio);
       assert.ok(
         line.hangMB > regressionLine,
@@ -208,11 +212,87 @@ test("an unknown flag is a usage error (exit 2), never a silent no-op", () => {
     assert.equal(res.status, 0, `gate passes without the flag, stderr: ${res.stderr}`);
     const res2 = spawnSync(
       process.execPath,
-      [join(here, "scripts", "perf-size-gate.mjs"), installer, manifest, "--json", "--hang-only"],
+      [join(here, "scripts", "perf-1-installer-size.mjs"), installer, manifest, "--json", "--hang-only"],
       { encoding: "utf8", env: { ...process.env, SD_PERF_MACHINE: "ci-test" } },
     );
     assert.equal(res2.status, 2, "a timing-gate flag forwarded here must exit 2, not be dropped");
     assert.match(res2.stderr, /unknown flag: --hang-only/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// [SD-PERF] G10 (2026-12-16): the embedded Hyperbot runtime is recorded as
+// its own piece (version.json piecesMB.hyperbot) and shown as an
+// observation row — measured, no line yet. It must NOT be judged ok/hang and
+// must NOT make a complete manifest look partial (exit 3).
+test("G10: piecesMB.hyperbot is an observation row, never a verdict and never a missing piece", () => {
+  const dir = tmp();
+  try {
+    const installer = join(dir, "ScienceDiscovery.dmg");
+    writeFileSync(installer, Buffer.alloc(554 * 1024 * 1024));
+    const manifest = join(dir, "version.json");
+    writeFileSync(manifest, JSON.stringify({
+      platform: "darwin-arm64",
+      piecesMB: { backend: 948, "envs-template": 350, python: 62, micromamba: 14, hyperbot: 402.1 },
+    }));
+    const res = runGate(installer, manifest);
+    assert.equal(res.status, 0, `an observation row must not change the exit code, stderr: ${res.stderr}`);
+    const doc = JSON.parse(res.stdout);
+    const hb = doc.rows.find((r) => r.component === "hyperbot");
+    assert.ok(hb, "the hyperbot row appears when the manifest carries it");
+    assert.equal(hb.verdict, "observed");
+    assert.equal(hb.durationMs, 402.1);
+    assert.equal(hb.budget, null, "no line yet");
+    assert.match(hb.note, /阶段 1 观测/);
+    assert.equal(doc.summary.observed, 1);
+    assert.equal(doc.summary.hang, 0);
+    assert.equal(doc.summary["not-judged"], 0, "an observation row is not a missing piece");
+
+    // No hyperbot key (JiuwenSwarm build): the row is simply absent, and the
+    // manifest is still complete — not a gap.
+    writeFileSync(manifest, JSON.stringify({ platform: "darwin-arm64", piecesMB: MANIFEST_OK.piecesMB }));
+    const res2 = runGate(installer, manifest);
+    assert.equal(res2.status, 0, "a JiuwenSwarm manifest keeps judging ok");
+    const doc2 = JSON.parse(res2.stdout);
+    assert.equal(doc2.rows.find((r) => r.component === "hyperbot"), undefined, "no row without the key");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// [SD-PERF] G7 (2026-12-16): the size doc carries the backend the package was
+// assembled with (version.json agentBackend, written by assemble-backend), so
+// the report can show which backend a run measured. Sources, in order:
+// manifest.agentBackend -> SD_PACKAGE_BACKEND env -> null (never a guess).
+test("G7: the size doc records agentBackend from the manifest, falls back to SD_PACKAGE_BACKEND, else null", () => {
+  const dir = tmp();
+  try {
+    const installer = join(dir, "setup.exe");
+    writeFileSync(installer, Buffer.alloc(587 * 1024 * 1024));
+    const manifest = join(dir, "version.json");
+
+    // 1. manifest.agentBackend wins (assemble-backend stamps it into version.json).
+    writeFileSync(manifest, JSON.stringify({ ...MANIFEST_OK, platform: "win32-x64", agentBackend: "hyperbot" }));
+    const res = runGate(installer, manifest);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    assert.equal(JSON.parse(res.stdout).agentBackend, "hyperbot",
+      "the size doc records the manifest's agentBackend");
+
+    // 2. A pre-G7 manifest (no agentBackend key) with the build-time env var
+    //    set records the env value.
+    writeFileSync(manifest, JSON.stringify({ platform: "win32-x64", piecesMB: MANIFEST_OK.piecesMB }));
+    const res2 = runGate(installer, manifest, { SD_PACKAGE_BACKEND: "hyperbot" });
+    assert.equal(res2.status, 0, `stderr: ${res2.stderr}`);
+    assert.equal(JSON.parse(res2.stdout).agentBackend, "hyperbot",
+      "SD_PACKAGE_BACKEND is the fallback when the manifest predates the field");
+
+    // 3. No manifest field + an empty/blank env var: null — an empty string is
+    //    "not recorded", never a backend called "".
+    const res3 = runGate(installer, manifest, { SD_PACKAGE_BACKEND: "" });
+    assert.equal(res3.status, 0, `stderr: ${res3.stderr}`);
+    assert.equal(JSON.parse(res3.stdout).agentBackend, null,
+      "a manifest without the field and an unset env var records null, never a guessed backend");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

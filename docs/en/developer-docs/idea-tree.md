@@ -2,13 +2,13 @@
 
 Idea Tree runs inside the existing evolve Python service through an ASGI worker. The
 API handles session authentication, model proxying, and usage recording; Python runs
-the research loop; and the existing Web tree panel starts, observes, and controls it.
+the research loop; and the Desktop tree panel starts, observes, and controls it.
 The chat Agent does not run the tree workflow, create an execution plan, or dispatch
 Subagents.
 
 ## Use
 
-In **System settings** → **Idea Tree**, configure the default budget and role prompts.
+In **Settings → Idea Tree**, configure the default budget and role prompts.
 Then enter `/idea-tree <research task>` or `/idea-tree-team <research task>` in a
 session to start it. The frontend has no separate form for an objective, source text,
 or files. `objective` and `materials` remain backend inputs for creating research.
@@ -24,7 +24,7 @@ existing insights to explore new directions or improve existing candidates. At t
 depth limit, the engine can create a sibling improvement.
 
 You can replace the design, three assessment, aggregation, and propagation role prompts
-in **System settings**. Changes apply to new research. The backend manages ideation
+in **Settings → Idea Tree**. Changes apply to new research. The backend manages ideation
 prompts and does not expose an additional editor for them. Default scoring retains
 activity, stability, and sustainability dimensions, and Python calculates the weighted
 score.
@@ -56,7 +56,7 @@ results, and cannot be reversed by resuming.
   ensures that each session runs at most one research job in a process.
 - `services/api/src/idea-tree/research.ts`: research HTTP client and temporary model
   proxy credentials.
-- `apps/web/src/IdeaResearchPanel.tsx`: research controls in the existing tree panel.
+- `apps/desktop/src/IdeaResearchPanel.tsx`: research controls in the existing tree panel.
 
 The only persistent state is
 `$SCIENCE_AGENT_DATA_DIR/idea-research/<projectId>/<sessionId>/<researchId>.json` in

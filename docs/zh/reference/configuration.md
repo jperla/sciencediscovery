@@ -20,8 +20,8 @@ set -a && source .env && set +a
 | `SCIENCE_AGENT_LOG_DIR` | `<数据目录>/logs` | 可选日志目录覆盖；通常保持默认以随数据目录持久化 |
 | `SCIENCE_AGENT_LOG_MAX_BYTES` | `10485760` | 单个类别日志滚动前的最大字节数 |
 | `SCIENCE_AGENT_LOG_BACKUP_COUNT` | `5` | 每个类别保留的滚动历史文件数 |
-| `SCIENCE_AGENT_EXECUTOR` | 启动器默认为 `jiuwenswarm` | 可选 `jiuwenswarm` 或 `native`；绕过启动器直接启动 API 且未设置时默认 native。详见 [Agent 后端](agent-backends.md)。 |
-| `SCIENCE_AGENT_JIUWENSWARM_PROMPT` | `prepend` | JiuwenSwarm 提示词模式；`replace` 改用产品提示词。 |
+| `SCIENCE_AGENT_EXECUTOR` | 未设置时由启动方式决定：`start-stack.sh`、Docker 与官方安装包默认 `hyperbot`，直接启动 API 默认 `native` | 可选 `hyperbot`、`jiuwenswarm` 或 `native`。详见 [Agent 后端](agent-backends.md)。 |
+| `SCIENCE_AGENT_JIUWENSWARM_PROMPT` | `replace` | JiuwenSwarm 提示词模式；默认用产品提示词替换，`prepend` 将产品提示词放在 Swarm 提示词之前。 |
 | `SCIENCE_AGENT_JIUWENSWARM_TOOLS` | `jiuwenswarm` | JiuwenSwarm 工具与产品工具；`ours` 改用产品工具集。 |
 | `SCIENCE_AGENT_JIUWENSWARM_WEB_TOOLS` | `ours` | Swarm 下模型使用哪套网页工具；`ours` 保留产品 `web_search`/`web_fetch` 并隐藏 Swarm 的，`jiuwenswarm` 改回 Swarm 自己的。 |
 | `SCIENCE_AGENT_JIUWENSWARM_PLANNING` | `todo` | JiuwenSwarm todo；`update_plan` 改用产品规划工具。 |
@@ -42,18 +42,23 @@ set -a && source .env && set +a
 | `SCIENCE_AGENT_NPU_SMOKE_SCRIPT` | 空 | 可选管理员自定义 Ascend smoke probe；留空时使用仓内 `services/runner/workloads/npu-smoke-test.py` |
 | `SCIENCE_AGENT_NPU_PROTENIX_SCRIPT` | 空 | Protenix 抗体 pipeline 的宿主 manager 入口；通常指向已部署 skill 的 `scripts/antibody_pipeline_manager.py`。该 manager 由 ScienceDiscovery scientific environment revision 解析出的 Python 启动 |
 | `SCIENCE_AGENT_NPM_REGISTRY` | 空（官方 registry） | 构建步骤的 npm 镜像，仅作用于 `start-stack.sh` 内的 `pnpm install --registry`，不改用户/全局 npm 配置；如华为云 `https://mirrors.huaweicloud.com/repository/npm/` |
-| `SCIENCE_AGENT_PYPI_INDEX` | 空（PyPI 官方） | 构建步骤的 PyPI 镜像，仅作用于 `start-stack.sh` 内 `uv sync` 的 `UV_DEFAULT_INDEX`，不改用户/全局 uv 配置；如华为云 `https://mirrors.huaweicloud.com/repository/pypi/simple`。注意：`uv.lock` 记录 index 来源，设置镜像后 uv 会按镜像重新 resolve（版本仍受 `pyproject.toml` 约束但可能偏离 lock），脚本会自动备份并恢复 lockfile，工作区不会被改动 |
+| `SCIENCE_AGENT_PYPI_INDEX` | 空（PyPI 官方） | Runner 在线 pip 安装的默认源，也用于构建时 `uv sync` 的 `UV_DEFAULT_INDEX`，不改用户/全局 uv 配置；如华为云 `https://mirrors.huaweicloud.com/repository/pypi/simple`。注意：`uv.lock` 记录 index 来源，设置镜像后 uv 会按镜像重新 resolve（版本仍受 `pyproject.toml` 约束但可能偏离 lock），脚本会自动备份并恢复 lockfile，工作区不会被改动 |
 | `SCIENCE_AGENT_MEMORY_GRAPH_HOST` | `127.0.0.1` | memory-graph 监听地址（服务进程使用） |
 | `SCIENCE_AGENT_MEMORY_GRAPH_AVAILABLE` | 自带服务时为 `1`；不含服务的旧单文件 payload 为 `0` | API 是否在新数据目录开放 ScienceMemory；`0` 跳过内置 sidecar，单文件 sidecar 启动失败时本次运行设为 `0`。 |
 | `SCIENCE_AGENT_MEMORY_GRAPH_PORT` | `17674` | memory-graph 监听端口（服务进程使用） |
 | `SCIENCE_AGENT_MEMORY_GRAPH_URL` | `http://127.0.0.1:17674` | memory-graph 端点（API 客户端） |
 | `SCIENCE_AGENT_MEMORY_GRAPH_INTERNAL_TOKEN` | `sciencediscovery-memory-graph-local` | API→memory-graph token |
 | `SCIENCE_AGENT_MEMORY_GRAPH_LOG_LEVEL` | `INFO` | memory-graph 日志级别 |
-| `SCIENCE_AGENT_MEMORY_GRAPH_BACKEND` | `local` | memory-graph 启动时的存储后端（`local` 或 `neo4j`）；API 会按“系统配置 → 记忆”里的设置覆盖它 |
+| `SCIENCE_AGENT_MEMORY_GRAPH_BACKEND` | `local` | memory-graph 启动时的存储后端（`local` 或 `neo4j`）；API 会用已保存的记忆设置覆盖它（`PUT /api/memory/settings`） |
+| `SCIENCE_AGENT_MEMORY_GRAPH_NEO4J_HTTP` | `http://127.0.0.1:7474` | `neo4j` 后端的 Neo4j HTTP 地址（不是 Bolt） |
+| `SCIENCE_AGENT_MEMORY_GRAPH_NEO4J_USER` | `neo4j` | `neo4j` 后端的 Neo4j 用户名 |
+| `SCIENCE_AGENT_MEMORY_GRAPH_NEO4J_PASSWORD` | — | 新数据目录的 Neo4j 密码种子；API 会加密保存，后续 `PUT /api/memory/settings` 的值优先 |
 | `SCIENCE_AGENT_MEMORY_GRAPH_DATA_DIR` | `scripts/start-stack.mjs` 与单文件启动器为 `<数据目录>/memory-graph`；`scripts/start-stack.sh` 或直接启动的服务为 `~/.science-agent/memory-graph` | 本地后端存放 `nodes.jsonl` 和 `edges.jsonl` 的目录；显式设置的值原样生效，已有图谱不会自动迁移 |
 | `SCIENCE_AGENT_EXEC_TIMEOUT_MS` | `0` | 初始单次沙箱执行墙钟上限（`0` = 无限） |
-| `SCIENCE_AGENT_MAX_WORKSPACE_BYTES` | `10737418240`（10 GiB） | Runner 工作区总量上限（`0` = 无限）；亦播种系统设置 |
+| `SCIENCE_AGENT_MAX_WORKSPACE_BYTES` | `10737418240`（10 GiB） | Runner 工作区总量上限（`0` = 无限）；亦作为设置初始值 |
 | `SCIENCE_AGENT_MAX_OUTPUT_BYTES` | `1073741824`（1 GiB） | 单次执行 stdout+stderr 保留上限（超限截断；`0` = 不截断） |
+| `SCIENCE_AGENT_MAX_CPU_CORES` | `0` | Runner CPU 核数限制（按数量取前 N 个允许核）；`0` = 未设置；与 `SCIENCE_AGENT_CPU_CORE_IDS` 互斥 |
+| `SCIENCE_AGENT_CPU_CORE_IDS` | 空 | Runner CPU 核号列表（如 `0-1,4`）；空 = 未设置；与 `SCIENCE_AGENT_MAX_CPU_CORES > 0` 互斥 |
 | `SCIENCE_AGENT_WORKSPACE_MAX_BYTES` | `10737418240`（10 GiB） | API 上传累计工作区上限（`0` = 无限） |
 | `SCIENCE_AGENT_WORKSPACE_UPLOAD_MAX_FILE_BYTES` | `1073741824`（1 GiB） | API 上传单文件上限（与 runner 无关；`0` = 无限） |
 | `SCIENCE_AGENT_WORKSPACE_UPLOAD_MAX_REQUEST_BYTES` | `10737418240`（10 GiB） | 单个 multipart 请求体上限（`0` = 无限） |
@@ -65,7 +70,7 @@ set -a && source .env && set +a
 | `SCIENCE_AGENT_PACKAGE_CACHE_DIR` | — | 可选预置缓存；设置后 provision 离线运行，不再拉取允许渠道。pip `indexUrl` 与 conda channel 仍执行安全校验，但安装时不访问这些网络源（见 [sandbox-execution.md](../developer-docs/sandbox-execution.md) §6 受控软件源）；同时是唯一能改变包缓存位置的设置：Windows 上缓存不跟随数据目录，因为包内成员路径必须留在 259 个字符以内 |
 | `SCIENCE_AGENT_SCIENTIFIC_CHANNELS` | `conda-forge` | 逗号分隔的包渠道白名单；内置镜像预设（TUNA/USTC）对应的频道 URL 始终被 Runner 接受，自定义频道仍须显式列入 |
 | `SCIENCE_AGENT_KERNEL_IDLE_MS` | `0` | 初始持久内核空闲超时（`0` = 无限） |
-| `SCIENCE_AGENT_WEB_DIR` | `apps/desktop/dist` | 静态 UI 资源；指向 `apps/web/dist` 可继续使用旧浏览器界面 |
+| `SCIENCE_AGENT_WEB_DIR` | `apps/desktop/dist` | 由 API 提供的 Desktop 静态资源 |
 | `SCIENCE_AGENT_SKILL_HUB_URL` | 未设置 | 技能广场读取目录的 Skill hub 地址。桌面壳和 Docker 镜像默认使用公开 hub；其他部署未设置或留空时不显示技能广场 |
 | `SCIENCE_AGENT_SAMPLE_SESSION` | `1` | 在没有任何会话的数据目录中写入一个示例项目与示例会话（一次已完成的分析，含过程、运行记录与工作区）。数据目录中的标记文件保证删除示例后不会再次写入；已有会话的数据目录不受影响。设为 `0` 则首次启动为空 |
 | `SCIENCE_AGENT_PAPER_PYTHON_PATH` | `<data dir>/envs/paper/bin/python` | PDF worker Python |
@@ -114,8 +119,8 @@ Compose 读取仓库根目录 `.env`（模板为 `.env.docker.example`），把�
 | `SCIENCE_AGENT_LOG_DIR` | `/app/data/logs` | 日志目录；保持默认即随数据目录持久化 |
 | `SCIENCE_AGENT_LOG_MAX_BYTES` | `10485760` | 单个类别日志滚动前的最大字节数 |
 | `SCIENCE_AGENT_LOG_BACKUP_COUNT` | `5` | 每个类别保留的滚动历史文件数 |
-| `SCIENCE_AGENT_EXECUTOR` | `jiuwenswarm` | 启动器选择的后端；`native` 可切回原生循环。 |
-| `SCIENCE_AGENT_JIUWENSWARM_PROMPT` / `SCIENCE_AGENT_JIUWENSWARM_TOOLS` / `SCIENCE_AGENT_JIUWENSWARM_WEB_TOOLS` / `SCIENCE_AGENT_JIUWENSWARM_PLANNING` / `SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS` / `SCIENCE_AGENT_JIUWENSWARM_SKILLS` | `prepend` / `jiuwenswarm` / `ours` / `todo` / `task` / `jiuwenswarm` | JiuwenSwarm 专属行为；详见 [Agent 后端](agent-backends.md)。Compose 会从 `.env` 转发这些变量。 |
+| `SCIENCE_AGENT_EXECUTOR` | `hyperbot` | 启动内置 Hyperbot。设为 `jiuwenswarm` 可使用 adapter，设为 `native` 可切换到 Node 原生循环。 |
+| `SCIENCE_AGENT_JIUWENSWARM_PROMPT` / `SCIENCE_AGENT_JIUWENSWARM_TOOLS` / `SCIENCE_AGENT_JIUWENSWARM_WEB_TOOLS` / `SCIENCE_AGENT_JIUWENSWARM_PLANNING` / `SCIENCE_AGENT_JIUWENSWARM_SUBAGENTS` / `SCIENCE_AGENT_JIUWENSWARM_SKILLS` | `replace` / `jiuwenswarm` / `ours` / `todo` / `task` / `jiuwenswarm` | JiuwenSwarm 专属行为；详见 [Agent 后端](agent-backends.md)。Compose 会从 `.env` 转发这些变量。 |
 | `SCIENCE_AGENT_CONTEXT_MODE` | `dynamic` | 仅 native loop 的上下文装配模式；`legacy` 与 `shadow` 仅用于调试和回归对比。JiuwenSwarm 自行管理模型上下文。 |
 | `SCIENCE_AGENT_CONTEXT_PROMPT_BUDGET_CHARS`、`…_SECTION_MAX_CHARS`、`…_DATA_BUDGET_CHARS`、`…_ATTACHMENT_MAX_CHARS`、`…_CONTRIBUTED_MESSAGE_BUDGET_CHARS`、`…_MAX_CONTRIBUTED_MESSAGES`、`…_WINDOW_MESSAGES`、`…_WINDOW_ROUNDS`、`…_WINDOW_TOKENS` | 见 `.env.docker.example` | 仅 native loop 的上下文装配预算与窗口，含义见[上下文装配](../developer-docs/context-assembly.md) |
 | `SCIENCE_AGENT_CONTEXT_TRACE` / `SCIENCE_AGENT_CONTEXT_TRACE_DIR` | `0` / `/app/data/context-traces` | 上下文装配追踪开关与输出目录 |
@@ -133,7 +138,7 @@ Compose 读取仓库根目录 `.env`（模板为 `.env.docker.example`），把�
 | `SCIENCE_AGENT_USAGE_EXCHANGE_RATE_TTL_MS` | `21600000` | 用量看板汇率缓存 TTL，默认 6 小时 |
 | `SCIENCE_AGENT_USAGE_EXCHANGE_RATE_TIMEOUT_MS` | `2500` | 用量看板汇率请求超时 |
 
-镜像内固定的值不经 `.env` 修改：`SCIENCE_AGENT_DATA_DIR=/app/data`、`SCIENCE_AGENT_HOST=0.0.0.0`、`SCIENCE_AGENT_PORT=4310`、`SCIENCE_AGENT_RUNNER_HOST=127.0.0.1`、`SCIENCE_AGENT_RUNNER_PORT=4311`、`SCIENCE_AGENT_RUNNER_URL`，以及镜像内 Python 环境、模型目录快照与 micromamba 种子的路径。默认 JiuwenSwarm 模式下，adapter 在容器内监听 `0.0.0.0:4310`，API 移至容器内 `:4410`；native 模式下 API 直接监听 `:4310`。Runner `4311` 保持在容器回环，对外只发布 `4310`。本地模式的 `SCIENCE_AGENT_MICROMAMBA_BASE_URL` 在 Docker 中不需要：镜像已内置并播种固定版本的 micromamba，运行时不再下载。其余本地模式变量（如 `HTTP_PROXY`）未被转发，需要时通过 `docker-compose.override.yml` 追加到服务的 `environment` 块。
+镜像内固定的值不经 `.env` 修改：`SCIENCE_AGENT_DATA_DIR=/app/data`、`SCIENCE_AGENT_HOST=0.0.0.0`、`SCIENCE_AGENT_PORT=4310`、`SCIENCE_AGENT_RUNNER_HOST=127.0.0.1`、`SCIENCE_AGENT_RUNNER_PORT=4311`、`SCIENCE_AGENT_RUNNER_URL`，以及镜像内 Python 环境、模型目录快照与 micromamba 种子的路径。默认 Hyperbot 模式和 native 模式下，API 直接监听 `0.0.0.0:4310`。选择 JiuwenSwarm 时，adapter 使用该地址，API 移至容器内 `:4410`。Runner `4311` 保持在容器回环，对外只发布 `4310`。本地模式的 `SCIENCE_AGENT_MICROMAMBA_BASE_URL` 在 Docker 中不需要：镜像已内置并播种固定版本的 micromamba，运行时不再下载。其余本地模式变量（如 `HTTP_PROXY`）未被转发，需要时通过 `docker-compose.override.yml` 追加到服务的 `environment` 块。
 
 ## 存储布局
 

@@ -30,6 +30,7 @@
 @import "./boot.css";
 @import "./login.css";
 @import "./account.css";
+@import "./automation.css";
 @import "./shell.css";
 @import "./conversation.css";
 @import "./composer.css";
@@ -43,10 +44,13 @@
 @import "./system-settings.css";
 @import "./mcp-settings.css";
 @import "./feedback.css";
+@import "./sketchpad.css";
 @import "./specialists.css";
 @import "./evolve.css";
 @import "./memory.css";
 @import "./idea-tree.css";
+@import "./background-tasks.css";
 
 @import "./configuration.css";
 @import "./reviewer.css";
+@import "./proxy-settings.css";

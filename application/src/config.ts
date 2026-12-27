@@ -35,16 +35,24 @@ export function tokenFilePath(dataDir: string): string {
 }
 
 /**
- * UI base URL the shell loads. Fixed by the stack's adapter: web UI on 4310.
+ * UI base URL the shell loads. Fixed by the stack's adapter: Desktop client on 4310.
  * Overridable for dev against a remote box.
  */
 export function uiUrl(env: NodeJS.ProcessEnv): string {
   return (env.SD_SHELL_UI_URL ?? "http://127.0.0.1:4310").replace(/\/+$/, "");
 }
 
-/** Control API health endpoint (start-stack.mjs public port). */
-export function healthUrl(env: NodeJS.ProcessEnv): string {
-  return (env.SD_SHELL_HEALTH_URL ?? "http://127.0.0.1:4410/api/health").replace(/\/+$/, "");
+/** Match the executor selected by start-stack and the packaged environment. */
+export function usesJiuwenAdapter(env: NodeJS.ProcessEnv, packagedBackend?: "jiuwenswarm" | "hyperbot"): boolean {
+  const executor = env.SCIENCE_AGENT_EXECUTOR?.trim();
+  if (packagedBackend === "hyperbot") return false;
+  return (executor || packagedBackend) === "jiuwenswarm";
+}
+
+/** Control API health endpoint for the selected backend. */
+export function healthUrl(env: NodeJS.ProcessEnv, useAdapter = true): string {
+  const fallback = useAdapter ? "http://127.0.0.1:4410/api/health" : `${uiUrl(env)}/api/health`;
+  return (env.SD_SHELL_HEALTH_URL ?? fallback).replace(/\/+$/, "");
 }
 
 /**

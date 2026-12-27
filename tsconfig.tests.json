@@ -10,7 +10,7 @@
     "context — which is the failure this arrangement removes.",
     "",
     "The `.test.tsx` patterns match nothing today; they mirror the base config's",
-    "exclude so a first one cannot land unchecked. `apps/web` is not here: its",
+    "exclude so a first one cannot land unchecked. the desktop application has its own test configuration: its",
     "tests sit in `tests/`, which its own `include` (`src/**`) never reached,",
     "so the base exclude takes nothing away from it."
   ],
@@ -25,6 +25,7 @@
     "packages/*/src/**/*.test.ts",
     "packages/*/src/**/*.test.tsx",
     "services/*/src/**/*.test.ts",
-    "services/*/src/**/*.test.tsx"
+    "services/*/src/**/*.test.tsx",
+    "test/api/ssh-system.test.ts"
   ]
 }

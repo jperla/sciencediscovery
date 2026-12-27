@@ -22,16 +22,19 @@ import { commitsOnEnter } from "../app/ime-enter.js";
 import { TEXT } from "../text.js";
 import { claimsEscape } from "./dialog-escape.js";
 import { useDialogFocusTrap } from "./use-dialog-focus-trap.js";
+import { NavigationGlyph } from "./NavigationGlyph.js";
 import { SidebarToggle } from "./SidebarToggle.js";
 import { AboutSettings } from "./settings/AboutSettings.js";
 import { GeneralSettings } from "./settings/GeneralSettings.js";
 import { filterSettingsGroups, filteredSettingsGroups } from "./settings/nav-filter.js";
 import { ModelSettings } from "./settings/ModelSettings.js";
 import { ModelUsageSettings } from "./settings/ModelUsageSettings.js";
+import { GithubAccessSettings } from "./settings/GithubAccessSettings.js";
 import { NetworkSettings } from "./settings/NetworkSettings.js";
 import { RuntimeSettings } from "./settings/RuntimeSettings.js";
 import { QuotaSettings } from "./settings/QuotaSettings.js";
 import { WebSearchSettings } from "./settings/WebSearchSettings.js";
+import { HyperbotSettings } from "./settings/HyperbotSettings.js";
 import { ProxySettings } from "./settings/ProxySettings.js";
 import { SkillsSettings } from "./settings/SkillsSettings.js";
 import { McpServers } from "./settings/system/McpServers.js";
@@ -54,25 +57,35 @@ export type SettingsGroup =
   | "specialists"
   | "idea-tree"
   | "sandbox-network"
+  | "github-access"
   | "remote"
   | "quotas"
   | "web"
+  | "hyperbot"
   | "proxies"
   | "timeouts"
   | "session-management"
   | "export-history";
 
-type CategoryId = "system" | "intelligence" | "connection" | "workspace";
+type CategoryId = "system" | "intelligence" | "connection" | "workspace" | "about";
 
 const CATEGORIES: { groups: SettingsGroup[]; id: CategoryId }[] = [
-  { groups: ["general", "about"], id: "system" },
-  // 科学记忆 is how the agent remembers what it read and made, so it sits with
-  // the intelligence settings and after 专家, the last thing that is given to
-  // the agent rather than the environment it runs in.
-  { groups: ["models", "usage", "skills", "mcp", "specialists", "idea-tree", "memory", "web"], id: "intelligence" },
-  { groups: ["sandbox-network", "proxies", "remote"], id: "connection" },
+  { groups: ["general"], id: "system" },
+  { groups: ["models", "usage", "idea-tree", "memory", "web"], id: "intelligence" },
+  { groups: ["sandbox-network", "github-access", "hyperbot", "proxies", "remote"], id: "connection" },
   { groups: ["timeouts", "quotas", "session-management", "export-history"], id: "workspace" },
+  // 关于 is a page the reader opens once, not one they work in, so it stands
+  // alone at the bottom of the menu. Its category has no name of its own: the
+  // page already is called 关于, and a heading saying the same word above it
+  // would write it twice (design D4). The menu draws the page's line alone.
+  { groups: ["about"], id: "about" },
 ];
+
+/** The name of a category, or undefined for one that is drawn without a
+ *  heading — a category whose single page already carries the word. */
+function categoryName(id: CategoryId): string | undefined {
+  return (TEXT.settings.system.categories as Partial<Record<CategoryId, string>>)[id];
+}
 
 function categoryOf(group: SettingsGroup): CategoryId {
   return CATEGORIES.find((category) => category.groups.includes(group))?.id ?? "system";
@@ -97,6 +110,15 @@ interface Props {
   onShowGuide: () => void;
   /** See `ModelSettings.signedIn`: the credits model is unavailable without it. */
   signedIn: boolean;
+  /** The credits models the gateway has retired; see `ModelSettings.staleModelIds`. */
+  staleModelIds?: ReadonlySet<string>;
+  /** Bumped when an outside entry (the rail's 设置) asks the directory to be
+   *  on screen again after it was folded away (#2188). */
+  directoryEpoch?: number;
+  /** A one-shot request from another surface to run About's update check. */
+  aboutAutoCheck?: boolean;
+  /** Clears that request once About has handled it. */
+  onAboutAutoCheck?: () => void;
   state: WorkspaceState;
 }
 
@@ -110,6 +132,9 @@ interface Props {
  * its own fields as they are left.
  */
 export function SystemSettingsDialog({
+  directoryEpoch,
+  aboutAutoCheck,
+  onAboutAutoCheck,
   onTrySpecialist,
   actions,
   client,
@@ -118,8 +143,10 @@ export function SystemSettingsDialog({
   onGroupChange,
   onShowGuide,
   signedIn,
+  staleModelIds,
   state,
 }: Props) {
+  const capabilityPage = group === "skills" || group === "mcp" || group === "specialists";
   const [collapsed, setCollapsed] = useState<Partial<Record<CategoryId, boolean>>>({});
   /** The directory folds away like the session sidebar it sits where of; the
    *  pane keeps the width rather than reflowing around a zero column. */
@@ -141,11 +168,27 @@ export function SystemSettingsDialog({
     setCollapsed((current) => ({ ...current, [categoryOf(group)]: false }));
   }, [group]);
 
+  // Selecting the rail's 设置 entry while the directory is folded away is the
+  // settings counterpart of selecting 会话 with the session column folded:
+  // the entry named after the surface brings its column back (#2188).
+  useEffect(() => {
+    if (directoryEpoch === undefined) return;
+    setNavOpen(true);
+  }, [directoryEpoch]);
+
   // Switching panes closes whatever form the previous one had open; the form
   // state lives in the pane and unmounts here.
   useEffect(() => {
     setAddingModel(false);
     setSpecialistSubpage(false);
+  }, [group]);
+
+  // Entering a capability page from the rail keeps this panel mounted, so the
+  // trap's mount-time focus does not run again and the keyboard stays on the
+  // rail button (then walks the page behind the backdrop). Pull focus back into
+  // the panel when a capability page replaces another group (#2404 review F2).
+  useEffect(() => {
+    if (capabilityPage) panel.current?.focus();
   }, [group]);
 
   useEffect(() => {
@@ -173,11 +216,11 @@ export function SystemSettingsDialog({
     if (!navOpen || !focusAfterOpen.current) return;
     focusAfterOpen.current = false;
     navSearch.current?.focus();
-  }, [navOpen]);
+  }, [navOpen, capabilityPage]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (capabilityPage || event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
       // A handler that already took the key owns it (#1814 review F3).
       if (event.defaultPrevented) return;
       const target = event.target as HTMLElement | null;
@@ -200,7 +243,7 @@ export function SystemSettingsDialog({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navOpen]);
+  }, [navOpen, capabilityPage]);
 
   // The backdrop makes this surface modal for the pointer; until #1485 it was
   // modal for the pointer only. The focus stayed on the rail's 设置, #1485
@@ -214,8 +257,18 @@ export function SystemSettingsDialog({
   // drawer that traps first can call preventDefault and this one stands down.
   useDialogFocusTrap(panel, { initial: "panel" });
 
-  const navCategories = filterSettingsGroups(navQuery, TEXT.settings.system.groups, CATEGORIES);
-  const navMatches = filteredSettingsGroups(navQuery, TEXT.settings.system.groups, CATEGORIES);
+  // The Hyperbot page is only useful on a build whose executor is Hyperbot;
+  // `/api/health` reports `hyperbotConfigured` only on those builds, which
+  // `state.hyperbot` mirrors. Listing it on every other build opens a page
+  // that can only say its settings do not apply here (#2580).
+  const categories = state.hyperbot === undefined
+    ? CATEGORIES.map((category) => ({
+      ...category,
+      groups: category.groups.filter((item) => item !== "hyperbot"),
+    }))
+    : CATEGORIES;
+  const navCategories = filterSettingsGroups(navQuery, TEXT.settings.system.groups, categories);
+  const navMatches = filteredSettingsGroups(navQuery, TEXT.settings.system.groups, categories);
   const filtering = navQuery.trim() !== "";
   const meta = TEXT.settings.system.groups[group];
 
@@ -224,7 +277,7 @@ export function SystemSettingsDialog({
       case "general":
         return <GeneralSettings onShowGuide={onShowGuide} />;
       case "about":
-        return <AboutSettings client={client} />;
+        return <AboutSettings autoCheck={aboutAutoCheck} client={client} onAutoCheck={onAboutAutoCheck} />;
       case "memory":
         return <MemorySettings client={client} />;
       case "models":
@@ -235,6 +288,7 @@ export function SystemSettingsDialog({
             client={client}
             onAddingChange={setAddingModel}
             signedIn={signedIn}
+            staleModelIds={staleModelIds}
             state={state}
           />
         );
@@ -279,6 +333,15 @@ export function SystemSettingsDialog({
             toast={(message, tone) => actions.toast(message, tone)}
           />
         );
+      case "github-access":
+        return (
+          <GithubAccessSettings
+            client={client}
+            onConfirm={actions.confirmAction}
+            onOpenSandboxNetwork={() => onGroupChange("sandbox-network")}
+            toast={(message, tone) => actions.toast(message, tone)}
+          />
+        );
       case "remote":
         return (
           <RuntimeSettings
@@ -290,6 +353,8 @@ export function SystemSettingsDialog({
         return <QuotaSettings client={client} onSaved={actions.applyQuotaSettings} />;
       case "web":
         return <WebSearchSettings client={client} onConfirm={actions.confirmAction} />;
+      case "hyperbot":
+        return <HyperbotSettings client={client} />;
       case "proxies":
         return <ProxySettings client={client} onConfirm={actions.confirmAction} />;
       case "timeouts":
@@ -319,7 +384,7 @@ export function SystemSettingsDialog({
       <section
         aria-label={TEXT.settings.system.title}
         aria-modal="true"
-        className={`config-panel${navOpen ? "" : " is-nav-collapsed"}${group === "specialists" && specialistSubpage ? " is-specialist-subpage" : ""}`}
+        className={`config-panel${navOpen && !capabilityPage ? "" : " is-nav-collapsed"}${group === "specialists" && specialistSubpage ? " is-specialist-subpage" : ""}`}
         ref={panel}
         role="dialog"
         tabIndex={-1}
@@ -406,42 +471,52 @@ export function SystemSettingsDialog({
               // A hit opens its own category: a collapsed one would hide the
               // page the query just found.
               const open = filtering ? true : collapsed[entry.id] !== true;
+              // A category without a name has nothing to fold around, so it
+              // gets neither the heading nor the fold button: only its pages.
+              const name = categoryName(entry.id);
               return (
                 <section className="settings-tree-category" key={entry.id}>
-                  <div className="settings-tree-heading">
-                    <button
-                      aria-controls={`settings-category-${entry.id}`}
-                      aria-expanded={open}
-                      onClick={() => {
-                        // While filtering, `open` is forced true for the
-                        // category's matches: writing it back would fold a
-                        // category the reader never saw unfold (#1814 review F1).
-                        if (filtering) return;
-                        setCollapsed((current) => ({ ...current, [entry.id]: open }));
-                      }}
-                      type="button"
-                    >
-                      <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-                      <strong>{TEXT.settings.system.categories[entry.id]}</strong>
-                    </button>
-                  </div>
+                  {name === undefined ? null : (
+                    <div className="settings-tree-heading">
+                      <button
+                        aria-controls={`settings-category-${entry.id}`}
+                        aria-expanded={open}
+                        onClick={() => {
+                          // While filtering, `open` is forced true for the
+                          // category's matches: writing it back would fold a
+                          // category the reader never saw unfold (#1814 review F1).
+                          if (filtering) return;
+                          setCollapsed((current) => ({ ...current, [entry.id]: open }));
+                        }}
+                        type="button"
+                      >
+                        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+                        <strong>{name}</strong>
+                      </button>
+                    </div>
+                  )}
                   <ul hidden={!open} id={`settings-category-${entry.id}`}>
-                    {entry.groups.map((item) => (
-                      <li key={item}>
-                        <button
-                          aria-current={group === item ? "page" : undefined}
-                          aria-selected={filtering ? navMatches[navActive] === item : undefined}
-                          className={[group === item ? "active" : "", navMatches[navActive] === item ? "is-nav-active" : ""].filter(Boolean).join(" ") || undefined}
-                          id={`settings-nav-option-${item}`}
-                          onClick={() => onGroupChange(item)}
-                          role={filtering ? "option" : undefined}
-                          title={TEXT.settings.system.groups[item].description}
-                          type="button"
-                        >
-                          <strong>{TEXT.settings.system.groups[item].label}</strong>
-                        </button>
-                      </li>
-                    ))}
+                    {entry.groups.map((item) => {
+                      // The entry's sentence is its tooltip. An entry without
+                      // one has nothing to say on hover, and no empty tooltip.
+                      const description = TEXT.settings.system.groups[item].description;
+                      return (
+                        <li key={item}>
+                          <button
+                            aria-current={group === item ? "page" : undefined}
+                            aria-selected={filtering ? navMatches[navActive] === item : undefined}
+                            className={[group === item ? "active" : "", navMatches[navActive] === item ? "is-nav-active" : ""].filter(Boolean).join(" ") || undefined}
+                            id={`settings-nav-option-${item}`}
+                            onClick={() => onGroupChange(item)}
+                            role={filtering ? "option" : undefined}
+                            title={description === "" ? undefined : description}
+                            type="button"
+                          >
+                            <NavigationGlyph group={item} /><strong>{TEXT.settings.system.groups[item].label}</strong>
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </section>
               );
@@ -453,17 +528,20 @@ export function SystemSettingsDialog({
           {/* Folded, the directory's folder moves to the pane's top-left,
               where the session bar keeps its own: outside the scrolling
               detail, so a long page cannot carry it away. */}
-          {navOpen ? null : (
+          {navOpen || capabilityPage ? null : (
             <div className="settings-main-fold">
               <SidebarToggle onClick={() => setNavOpen(true)} open={false} />
             </div>
           )}
           {group === "skills" || group === "mcp" ? pane : (
-            <div className="settings-group-detail" key={group}>
+            <div className={`settings-group-detail${group === "proxies" ? " is-proxy-page" : ""}`} key={group}>
               <header className="settings-detail-header">
                 <div>
                   <h3>{meta.label}</h3>
-                  <p>{meta.description}</p>
+                  {/* A page whose entry has no sentence (关于, design D4) has
+                      nothing to write under its title, and draws no empty
+                      line there. */}
+                  {meta.description === "" ? null : <p>{meta.description}</p>}
                 </div>
                 {group === "models" ? (
                   <button className="pill-button is-dark" onClick={() => setAddingModel(true)} type="button">

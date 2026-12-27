@@ -17,6 +17,7 @@ const { test } = createTest(import.meta.url, { tags: ["category:ut", "os:linux",
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
+import { Agent, EnvHttpProxyAgent, ProxyAgent } from "undici";
 
 
 import {
@@ -31,6 +32,7 @@ import { installTestModelCatalog } from "./models-dev.fixture.js";
 import {
   classifyModelWireError,
   EmptyModelTurnError,
+  isContentPolicyRejection,
   isModelInputTooLargeError,
   modelEndpointIdentity,
   modelWireDiagnosticsOf,
@@ -1282,14 +1284,32 @@ test("model client policy env parsing validates values", () => {
   assert.throws(() => resolveModelClientPolicy({ SCIENCE_AGENT_LLM_MAX_RETRIES: "-1" }));
 });
 
-test("model proxy policy selects the right dispatcher", () => {
-  // "environment" keeps the process default (undefined dispatcher); the other
-  // modes pin one, and an incomplete url policy fails loudly.
-  assert.equal(proxyDispatcher(undefined), undefined);
-  assert.equal(proxyDispatcher({ mode: "environment" }), undefined);
-  assert.notEqual(proxyDispatcher({ mode: "direct" }), undefined);
-  assert.notEqual(proxyDispatcher({ mode: "url", url: "http://pinned.test:3128" }), undefined);
+test("model proxy policy selects an HTTP/1.1 dispatching agent for every mode", () => {
+  // Every mode now pins an HTTP/1.1-only dispatcher (#2772): leaving
+  // "environment" on the process default would keep undici's HTTP/2 ALPN on,
+  // and an idle HTTP/2 socket raises an unowned UND_ERR_INFO error. An
+  // incomplete url policy still fails loudly.
+  for (const policy of [undefined, { mode: "environment" } as ResolvedProxy, { mode: "direct" } as ResolvedProxy,
+    { mode: "url", url: "http://pinned.test:3128" } as ResolvedProxy]) {
+    const dispatcher = proxyDispatcher(policy);
+    assert.notEqual(dispatcher, undefined);
+    assert.equal(typeof dispatcher.close, "function");
+  }
   assert.throws(() => proxyDispatcher({ mode: "url" } as ResolvedProxy), /requires a proxy URL/);
+});
+
+test("a known target applies environment bypass rules even when the endpoint omits its proxy policy", () => {
+  // Loopback and profile noProxy targets must resolve to a direct Agent, not
+  // an EnvHttpProxyAgent that only inspects NO_PROXY and ignores the target's
+  // bypass rules. An unknown target keeps the environment dispatcher.
+  const loopback = proxyDispatcher(undefined, "http://127.0.0.1:4310/v1");
+  assert.ok(loopback instanceof Agent, `loopback target built ${loopback.constructor.name}`);
+  assert.ok(!(loopback instanceof ProxyAgent));
+  assert.ok(!(loopback instanceof EnvHttpProxyAgent));
+  const bypassed = proxyDispatcher({ mode: "environment", noProxy: "bypass.invalid" } as ResolvedProxy, "http://bypass.invalid/v1");
+  assert.ok(bypassed instanceof Agent, `noProxy target built ${bypassed.constructor.name}`);
+  assert.ok(!(bypassed instanceof EnvHttpProxyAgent));
+  assert.ok(proxyDispatcher(undefined) instanceof EnvHttpProxyAgent);
 });
 
 
@@ -1299,6 +1319,40 @@ test("OpenAI usage aliases with zero placeholders do not erase reported token co
       aliasConflict: { prompt_tokens: 15, completion_tokens: 64, input_tokens: 0, output_tokens: 0 } });
 });
 
+
+
+test("HTTP/2 stream resets classify as network for model-stream retry", () => {
+  // Release CI #6894 research-33/34: deepseek-flash SSE died with
+  // NGHTTP2_INTERNAL_ERROR after httpStatus 200; classifyModelWireError used to
+  // leave that as "unknown", so the gateway skipped its network replay path.
+  const message = "Stream closed with error code NGHTTP2_INTERNAL_ERROR";
+  assert.equal(classifyModelWireError(new Error(message)), "network");
+  assert.equal(
+    classifyModelWireError(Object.assign(new Error(message), { code: "ERR_HTTP2_STREAM_ERROR" })),
+    "network",
+  );
+  assert.equal(
+    classifyModelWireError(Object.assign(new Error("http2 reset"), { code: "NGHTTP2_REFUSED_STREAM" })),
+    "network",
+  );
+  const wrapped = new TypeError("terminated");
+  (wrapped as Error & { cause?: unknown }).cause = Object.assign(new Error(message), { code: "ERR_HTTP2_STREAM_ERROR" });
+  assert.equal(classifyModelWireError(wrapped), "network");
+  // Existing socket classes stay network; unrelated product errors stay unknown.
+  assert.equal(classifyModelWireError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), "network");
+  assert.equal(classifyModelWireError(new Error("assistant refused the tool")), "unknown");
+});
+
+test("a 403 content-policy refusal is recognized without relabelling ordinary 403s", () => {
+  const sensitiveImage = 'Model request failed with status 403: {"error":{"message":"Input image may contain sensitive information. Modify the request and try again.","type":"permission_error","code":"403"}}';
+  assert.equal(isContentPolicyRejection(sensitiveImage), true);
+  assert.equal(isContentPolicyRejection("Model request failed with status 403: content_filter"), true);
+  // An ordinary 403 is still an auth/forbidden failure; a moderation phrase
+  // without a 403 status is not enough on its own.
+  assert.equal(isContentPolicyRejection("Model request failed with status 403: forbidden"), false);
+  assert.equal(isContentPolicyRejection("Model request failed with status 401: sensitive information"), false);
+  assert.equal(isContentPolicyRejection("content policy violation"), false);
+});
 
 test("Retry-After accepts delay-seconds and HTTP dates without interpreting other numeric inputs as dates", () => {
   const now = Date.UTC(2026, 10, 25, 7, 35, 20, 500);

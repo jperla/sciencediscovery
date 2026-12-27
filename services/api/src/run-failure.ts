@@ -22,6 +22,7 @@
  * so a failing run stays diagnosable.
  */
 
+import { isContentPolicyRejection, isModelInputTooLargeError } from "@sciencediscovery/model";
 import { RUN_FAILURE_CODES, type RunFailureCode } from "@sciencediscovery/schema";
 
 /** The gateway's own classification of a failed model stream, as it appears in a
@@ -94,6 +95,18 @@ export function classifyRunFailure(error: unknown): RunFailureCode {
   if (error instanceof Error && "code" in error && error.code === "model-credential-missing") {
     return "model-credential-missing";
   }
+  // Hyperbot is selected but has no usable connection settings. The factory sets
+  // the code so the card can point at Settings › Hyperbot connection instead of
+  // falling into the "unexpected run error" catch-all (#2173).
+  if (error instanceof Error && "code" in error && error.code === "hyperbot-unconfigured") {
+    return "hyperbot-unconfigured";
+  }
+  // The gateway refused the request locally before sending it (or another
+  // executor reported the typed limit): the conversation is over the model's
+  // context window, not an ordinary service failure.
+  if (error instanceof Error && "code" in error && error.code === "context-window-exceeded") {
+    return "context-window-exceeded";
+  }
   // Read from the message as written: a code is an identifier, and one of them
   // (`SESSION_MODEL_UNAVAILABLE`) is upper snake, so lowercasing before this would make
   // it unrecognisable. Everything below reads the lowered copy it always has.
@@ -108,6 +121,20 @@ export function classifyRunFailure(error: unknown): RunFailureCode {
   // means those retries were exhausted, so it is a model-service failure rather than the generic
   // semantic-error catch-all.
   if (message.includes("empty terminal turn")) return "server-error";
+  // A content-safety refusal arrives as HTTP 403, the same status a rejected
+  // credential uses. The provider's content-policy wording is what separates
+  // the two, so it is read before the generic 403 marker: a sensitive-image
+  // rejection is not an authentication failure and must not send the reader to
+  // re-sign in.
+  if (isContentPolicyRejection(raw)) return "content-policy";
+  // Provider context-window 400/413/422 rejections and the gateway's appended
+  // evidence for them (or for its own pre-flight rejection) are a typed outcome
+  // of their own, not a generic server error.
+  if (isModelInputTooLargeError(error)
+    || message.includes("context window exceeded")
+    || message.includes("context-window-exceeded")) {
+    return "context-window-exceeded";
+  }
   // A fixed upstream string the run appended the gateway's classification to. Read before the
   // prose markers below: the appended class is a fact about the request that failed, while the
   // markers would read the surrounding sentence and land on the catch-all.

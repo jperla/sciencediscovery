@@ -55,6 +55,7 @@ function launch(options: {
     pathEnv: "/usr/bin",
     procMode: options.procMode,
     workspaceBindArgs: ["--bind", "/data/workspace", "/workspace"],
+    workspaceMount: "/workspace",
   });
 }
 
@@ -76,6 +77,24 @@ function assertBaselineIsolation(args: string[]): void {
 }
 
 describe("sandbox launch arguments", () => {
+  test("reports the bubblewrap writable roots: the workspace mount and /tmp", () => {
+    const built = launch({ disableUserns: true, procMode: "new" });
+    assert.deepEqual(built.writableRoots, ["/workspace", "/tmp"]);
+    const nested = buildSandboxLaunch({
+      chdir: "/workspace/sub",
+      disableUserns: true,
+      environmentBinds: [],
+      hostInterpreterMasks: [],
+      hostRuntimeSupport: { bindArgs: [], env: {} },
+      language: "shell",
+      pathEnv: "/usr/bin",
+      procMode: "new",
+      workspaceBindArgs: ["--ro-bind", "/data", "/workspace", "--bind", "/data/sub", "/workspace/sub"],
+      workspaceMount: "/workspace/sub",
+    });
+    assert.deepEqual(nested.writableRoots, ["/workspace/sub", "/tmp"]);
+  });
+
   test("mounts a fresh /proc and adds --disable-userns in the full profile", () => {
     const args = launchArguments({ disableUserns: true, procMode: "new" });
     assert.ok(args.includes("--disable-userns"));
@@ -336,5 +355,16 @@ describe("host interpreter masks", () => {
     const args = await hostInterpreterMaskArguments(join(root, "bin"));
 
     assert.ok(!args.some((arg) => arg.includes("Rscript")));
+  });
+
+  test("an exception keeps the selected external venv target runnable", async () => {
+    const args = await hostInterpreterMaskArguments(join(root, "bin"));
+    const masks = args.flatMap((argument, index) => argument === "--ro-bind" ? [args[index + 2]!] : []);
+    const exception = masks[0]!;
+    const excepted = await hostInterpreterMaskArguments(join(root, "bin"), new Set([exception]));
+    const exceptedMasks = excepted.flatMap((argument, index) => argument === "--ro-bind" ? [excepted[index + 2]!] : []);
+
+    assert.ok(masks.includes(exception));
+    assert.ok(!exceptedMasks.includes(exception), "the external venv's base interpreter must stay executable");
   });
 });

@@ -11,11 +11,11 @@ import { createPlan, fileDigest, subplan, verifyResults } from '../test/support/
 import { hostPlatform, hostArch } from '../test/support/tagged/environment.mjs';
 import { realShards } from '../test/support/tagged/execution.mjs';
 import { PROVIDER_FAULT, detectProviderFault, detectProviderFaultFromErrors, isProviderFaultOnlyWorkerFailure } from '../test/support/tagged/provider-fault.mjs';
-import { retryableCaseFailures, retryFailed, retryProblem, retryReportMissing, shouldRetryFailedCases } from '../test/support/tagged/retry.mjs';
+import { MANAGED_ENVIRONMENT_DISABLED, retryableCaseFailures, retryFailed, retryProblem, retryReportMissing, shouldRetryFailedCases } from '../test/support/tagged/retry.mjs';
 import TaggedReporter from '../test/support/tagged/playwright-reporter.mjs';
 import { reconcile } from './real-report.mjs';
 
-const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64'] });
+const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64', 'arch:arm64'] });
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const target = { os: hostPlatform(process.platform), arch: hostArch(process.arch) };
 
@@ -37,10 +37,13 @@ const directory = t => {
   return path;
 };
 
+const source = 'apps/desktop/e2e-real/journey-basic-real-api.real.spec.ts';
+const historicalFile = 'journey-basic-real-api.spec.ts';
+
 /** One browser identity, as the tagged plan records it. */
 const identity = (id, tags) => ({
-  id, source: 'test/journey-basic-real-api.spec.ts',
-  sourceHash: fileDigest(readFileSync(join(root, 'test/journey-basic-real-api.spec.ts'))),
+  id, source,
+  sourceHash: fileDigest(readFileSync(join(root, source))),
   runner: 'playwright', requirements: [], tags,
 });
 const realTags = ['category:e2e', `os:${target.os}`, `arch:${target.arch}`, 'model:real', 'tier:l4'];
@@ -50,18 +53,21 @@ const mockedCaseTags = mockedTags.map(tag => `@${tag}`);
 
 /** A Playwright test case, as the reporter sees it. */
 const browserCase = (title, tags) => ({
-  location: { file: join(root, 'test/journey-basic-real-api.spec.ts') },
-  titlePath: () => ['real', title],
+  location: { file: join(root, source) },
+  titlePath: () => ['desktop-real', 'journey-basic-real-api.real.spec.ts', title],
   annotations: [],
   tags,
 });
 
 /** The identity the reporter derives from one browser case. */
-const browserId = title => `playwright:test/journey-basic-real-api.spec.ts::real/${encodeURIComponent(title)}`;
+const browserId = title => `playwright:test/${historicalFile}::real/${historicalFile}/${encodeURIComponent(title)}`;
 
 /** Run the tagged reporter over one browser result and return what it wrote. */
 function report(t, { title, tags, status, errors, duration }) {
-  const plan = createPlan([identity(browserId(title), tags.map(tag => tag.slice(1)))], {
+  const testCase = browserCase(title, tags);
+  const plan = createPlan([{
+    ...identity(browserId(title), tags.map(tag => tag.slice(1))), desktopTitle: testCase.titlePath(),
+  }], {
     revision: 'candidate', targets: [target], execution: { backend: 'jiuwenswarm', model: 'generator', judge: null },
   });
   const home = directory(t);
@@ -73,7 +79,6 @@ function report(t, { title, tags, status, errors, duration }) {
   process.env.SCIENCE_TAG_PW_REPORT = reportPath;
   try {
     const reporter = new TaggedReporter();
-    const testCase = browserCase(title, tags);
     reporter.onBegin({ workers: 1, fullyParallel: false }, { allTests: () => [testCase] });
     reporter.onTestEnd(testCase, { status, errors: errors.map(message => ({ message })), duration });
     reporter.onEnd();
@@ -92,6 +97,16 @@ test('a gateway 500 with the gateway own codes is a provider fault, not a produc
   assert.equal(detectProviderFault(GATEWAY_503).status, 503);
   assert.equal(detectProviderFault(GATEWAY_503).code, 'provider-server-error');
   assert.equal(detectProviderFault('No available channel for model deepseek-v4-flash').code, 'provider-unavailable');
+});
+
+test('a missing model route requires gateway evidence', () => {
+  const unavailable = { code: 'provider-unavailable', status: null };
+  assert.deepEqual(detectProviderFault('Model request failed with status 422: {"error":{"message":"model not found: deepseek-flash"}}'), unavailable);
+  assert.deepEqual(detectProviderFault('[181001] model call failed: model not found: deepseek-flash'), unavailable);
+  assert.deepEqual(detectProviderFault('Model HTTP 422: {"error":{"type":"invalid_model_error"}}'), unavailable);
+  assert.equal(detectProviderFault('GET /api/models/saved-model -> 404: {"error":"Model not found"}'), null);
+  assert.equal(detectProviderFault('Model request failed with status 422: {"error":"Invalid model message history"}'), null);
+  assert.equal(detectProviderFault('Expected: "Model request failed with status 422: invalid_model_error"\nReceived: "ready"'), null);
 });
 
 test('an unauthorized, rate-limited or semantic failure is never a transient gateway fault', () => {
@@ -117,6 +132,16 @@ test('an assertion beside a gateway outage does not hide the outage', () => {
   // gateway text recorded beside it.
   assert.equal(detectProviderFaultFromErrors([GATEWAY_500, DELIVERY_MISS]), null);
   assert.equal(detectProviderFaultFromErrors([]), null);
+});
+
+
+test('an NGHTTP2 mid-stream reset classifies as provider-transport', () => {
+  // Same class as ECONNRESET: provider answered 200, streamed, then the HTTP/2
+  // session died (Release CI research-33/34: NGHTTP2_INTERNAL_ERROR).
+  const nghttp2 = '[181001] model call failed, reason: openAI API async stream error: '
+    + 'Stream closed with error code NGHTTP2_INTERNAL_ERROR';
+  assert.deepEqual(detectProviderFault(nghttp2), { code: 'provider-transport', status: null });
+  assert.deepEqual(detectProviderFaultFromErrors([nghttp2]), { code: 'provider-transport', status: null });
 });
 
 test('a stream that broke after a 200 classifies at case level too', () => {
@@ -306,6 +331,21 @@ test('the reporter records a live-model gateway fault apart from a product failu
   assert.equal(verdict.providerFaults, 1);
 });
 
+test('a live model routing error with an appended assertion still fails the real E2E gate', t => {
+  const error = 'Model request failed with status 422: {"error":{"message":"model not found: deepseek-flash","type":"invalid_model_error"}}'
+    + '\nexpect(received).toBe(expected) // Object.is equality\nExpected: true\nReceived: false';
+  const { plan, written } = report(t, {
+    title: 'missing provider model route', tags: realCaseTags, status: 'failed', errors: [error], duration: 700,
+  });
+  assert.equal(written.results[0].outcome, PROVIDER_FAULT);
+  assert.deepEqual(written.results[0].errors, [error]);
+  const verdict = verifyResults(plan, written.results);
+  assert.equal(verdict.status, PROVIDER_FAULT);
+  assert.equal(verdict.exitCode, 1);
+  assert.equal(verdict.providerFaults, 1);
+  assert.equal(verdict.passed, 0);
+});
+
 test('a live-model case that carries the assertion block with the 503 counts as a fault', t => {
   const mixed = `${GATEWAY_503}\nexpect(received).toBe(expected) // Object.is equality\nExpected: "completed"\nReceived: "failed"`;
   const { plan, written } = report(t, {
@@ -340,13 +380,6 @@ test('a mocked case is never soft-classified, however its failure reads', t => {
   });
   assert.equal(written.results[0].outcome, 'FAIL');
   assert.equal(verifyResults(plan, written.results).status, 'FAIL');
-});
-
-test('the visible-gateway-error journey stays a mocked case', () => {
-  const source = readFileSync(join(root, 'test/issue-67-34-inline-cards.spec.ts'), 'utf8');
-  const journey = source.slice(source.indexOf('visible gateway errors fail promptly'));
-  assert.match(journey, /@mocked/);
-  assert.match(journey, /@model:mock/);
 });
 
 test('a provider fault is reported under its own code and does not pass the gate', () => {
@@ -616,13 +649,23 @@ test('the retry audit reads the report the retry actually writes, not a verdict'
   assert.equal(retryProblem({ code: 1, reported: caseFailed }), undefined, 'a reported FAIL became a provider fault again');
 });
 
-test('every executed failure is eligible for one complete retry', () => {
+test('every executed failure is eligible for one complete retry', t => {
   const transport = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-transport', status: null } };
   const serverError = { outcome: PROVIDER_FAULT, providerFault: { code: 'provider-server-error', status: 503 } };
   const product = { outcome: 'FAIL' };
   const skipped = { outcome: 'SKIPPED' };
   const passed = { outcome: 'PASS' };
   assert.deepEqual(retryableCaseFailures([transport, serverError, product, skipped, passed]), [transport, serverError, product]);
+
+  const { plan, written } = report(t, {
+    title: 'the Runner has scientific environments disabled', tags: realCaseTags, status: 'failed',
+    errors: [`Error: ${MANAGED_ENVIRONMENT_DISABLED}: Scientific environments are disabled by configuration`], duration: 10,
+  });
+  assert.equal(written.results[0].managedEnvironmentDisabled, true);
+  assert.deepEqual(retryableCaseFailures(written.results), []);
+  const verdict = verifyResults(plan, written.results);
+  assert.equal(verdict.status, 'FAIL');
+  assert.deepEqual(verdict.problems, [`${MANAGED_ENVIRONMENT_DISABLED}: ${plan.entries[0].key}`]);
 });
 
 test('a retry pass gates green while retaining the first failure record', () => {

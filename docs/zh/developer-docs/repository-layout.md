@@ -7,8 +7,8 @@
 ```text
 sciencediscovery/
 ├── apps/
-│   ├── web/                  # React/Vite 浏览器工作台
-│   └── desktop/              # v0.1 工作台，目标是替换 apps/web
+│   └── desktop/              # Electron 和 HTTP 共用的 React/Vite Desktop 工作台
+├── application/              # Electron 桌面壳（Windows/macOS）与安装包/打包脚本
 ├── services/
 │   ├── api/                  # Node 控制面与 composition root
 │   ├── adapter/              # JiuwenSwarm front door / 协议适配
@@ -19,14 +19,17 @@ sciencediscovery/
 │   ├── gateway/              # Python MCP server 代码与解释器环境
 │   └── launcher/             # 单文件发行启动器
 ├── packages/                 # 共享能力与领域实现的主要所有者
+├── config/                   # external-urls 包与 Hyperbot profile/扩展
 ├── skills/                   # 内置 Skill 包
 ├── scripts/                  # 启动、打包、架构检查、CI 辅助
 ├── test/                     # 集成、ST、E2E 与真实环境测试
+├── vendor/                   # 随仓 Hyperbot SDK/contracts 包与 SBOM
+├── jiuwen_swarm/             # JiuwenSwarm 兼容补丁与测试
 ├── docs/
 └── package.json
 ```
 
-`pnpm-workspace.yaml` 注册 `apps/*`、`services/*`、`packages/*`。Python sidecar 则各自以 uv/pyproject 管理。
+`pnpm-workspace.yaml` 注册 `config`、`apps/*`、`services/*`、`packages/*`。Python sidecar 各自以 uv/pyproject 管理；`application/` 是独立的 Electron 工程，单独安装。
 
 ## 2. Services：进程与协议装配
 
@@ -48,7 +51,7 @@ Node 控制面。它负责把 capability package 组合成产品：
 | --- | --- |
 | `src/server.ts` | 进程入口 |
 | `src/http/index.ts` | HTTP composition root / 路由主装配 |
-| `src/agent-run/create-agent-run.ts` | native / JiuwenSwarm executor seam |
+| `src/agent-run/create-agent-run.ts` | executor seam（Hyperbot、JiuwenSwarm、native） |
 | `src/agent-run/orchestrators.ts` | 主/子 Agent run 编排 |
 | `src/native-agent/` | native executor 实现 |
 | `src/plugins/` | plugin 与宿主装配 |
@@ -66,14 +69,7 @@ JiuwenSwarm 模式的 Python front door：
 - 为每个 run 提供 MCP tool bridge 和 LLM proxy；
 - 将 JiuwenSwarm frame 映射回 ScienceDiscovery run events。
 
-入口和协议说明：
-
-- `src/sciencediscovery_adapter/agent_runs.py`
-- `gateway.py`
-- `mcp_server.py`
-- `llm_proxy.py`
-- `events.py`
-- `services/adapter/README.md`
+`src/sciencediscovery_adapter/` 下的入口模块：`agent_runs.py`、`gateway.py`、`mcp_server.py`、`llm_proxy.py`、`events.py` 与 `server.py`。协议与实测行为见 `services/adapter/README.md`。
 
 ### `services/runner`
 
@@ -126,7 +122,7 @@ JiuwenSwarm 模式的 Python front door：
 
 ### 科研与产品能力
 
-仓库中还包括 `skill`、`specialist`、`mcp`、`mcp-sources`、`data-source`、`artifact-manager`、`artifact-json`、`provenance`、`memory`、`idea-tree`、`evolve`、`cas`、`scheduler` 等 owning packages。
+仓库中还包括 `account-session`、`configuration-ui`、`execution-router`、`feedback-worker`、`network`、`operational-logging`、`research-package`、`sandbox-capability`、`skill`、`specialist`、`mcp`、`mcp-sources`、`data-source`、`artifact-manager`、`artifact-json`、`provenance`、`memory`、`idea-tree`、`evolve`、`cas`、`scheduler` 等 owning packages。
 
 新增行为前，应先寻找是否已经存在对应 owning package，而不是默认放进 API。
 
@@ -152,7 +148,8 @@ pnpm architecture:check
 
 | 场景 | 入口 |
 | --- | --- |
-| 本地 JiuwenSwarm（默认） | `scripts/start-stack.sh --mode local` |
+| 本地 Hyperbot（默认） | `scripts/start-stack.sh --mode local` |
+| 本地 JiuwenSwarm | `scripts/start-stack.sh --mode local --jiuwenswarm` |
 | 本地 native | `scripts/start-stack.sh --mode local --no-jiuwenswarm` |
 | Docker | `scripts/start-stack.sh --mode docker` |
 | API dev | `pnpm dev` |
@@ -166,7 +163,7 @@ pnpm architecture:check
 默认运行时根目录为 `.sciencediscovery-data/`。主要类别：
 
 - `catalog.sqlite`：Project、Session、Run、settings、model、permission 等目录实体；
-- `projects/.../workspace/`：Session workspace；
+- `projects/<project-id>/sessions/<session-id>/workspace/`：Session workspace；
 - `versioning/` / CAS / artifact records：版本与内容地址对象；
 - `execution-runs/`、`run-events/`、`prompt-manifests/`：运行审计与事件；
 - `scientific-envs/`：托管科学环境；
@@ -183,7 +180,7 @@ pnpm architecture:check
 1. 从用户可观察入口找到 HTTP / tool / plugin manifest。
 2. 确认 owning package。
 3. 找 API composition/binding，而不是先改 API policy。
-4. 若涉及 executor，分别检查 native 和 JiuwenSwarm adapter。
+4. 若涉及 executor，分别检查受影响的 native、JiuwenSwarm 与 Hyperbot 路径。
 5. 找同目录或 package 下测试。
 6. 运行 architecture check，再运行目标 package test。
 7. 用户行为变化补 E2E。

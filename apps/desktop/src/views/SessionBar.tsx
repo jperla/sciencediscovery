@@ -19,6 +19,7 @@ import { sessionReadOnly } from "../app/session-read-only.js";
 import type { WorkspaceActions } from "../app/use-workspace.js";
 import type { SessionDetail } from "../api/types.js";
 import { TEXT } from "../text.js";
+import { BackgroundTasksMenu, type BackgroundTasksMenuProps } from "./BackgroundTasksMenu.js";
 import { PromptDialog } from "./PromptDialog.js";
 import { sessionTitle } from "../app/session-title.js";
 import { SidebarToggle } from "./SidebarToggle.js";
@@ -41,6 +42,9 @@ interface Props {
    *  loaded Session; without one there is nothing to inspect. */
   view?: "conversation" | "trajectory";
   onViewChange?: (view: "conversation" | "trajectory") => void;
+  /** The active session's background tasks; the entry draws only while there
+   *  are tasks, and its popover lives beside the header's other controls. */
+  backgroundTasks?: BackgroundTasksMenuProps;
 }
 
 function stamp(detail: SessionDetail): string {
@@ -73,6 +77,7 @@ export function SessionBar({
   workspaceToggleAvailable = true,
   view = "conversation",
   onViewChange,
+  backgroundTasks,
 }: Props) {
   const [renaming, setRenaming] = useState(false);
   // A Session that has been started but not read back yet has no detail; it
@@ -121,6 +126,14 @@ export function SessionBar({
         ) : null}
       </div>
       <div className="task-head-actions">
+        {backgroundTasks === undefined ? null : (
+          <BackgroundTasksMenu
+            pending={backgroundTasks.pending}
+            onStop={backgroundTasks.onStop}
+            sessionId={backgroundTasks.sessionId}
+            tasks={backgroundTasks.tasks}
+          />
+        )}
         {detail && onViewChange ? (
           <div className="view-toggle" role="group" aria-label={TEXT.trajectoryView.title}>
             <button
@@ -164,6 +177,9 @@ export function SessionBar({
         <PromptDialog
           accept={TEXT.menu.confirm}
           fieldLabel={TEXT.sessionBar.sessionTitle}
+          restoreFocus={() => typeof document !== "undefined" && typeof document.querySelector === "function"
+            ? document.querySelector<HTMLElement>(".task-head-title")
+            : null}
           onCancel={() => setRenaming(false)}
           onSubmit={(next) => {
             setRenaming(false);
@@ -175,6 +191,26 @@ export function SessionBar({
           value={title}
         />
       ) : null}
+    </header>
+  );
+}
+
+/**
+ * The header an empty Session draws when the sidebar is folded.
+ *
+ * The only way back to the column is the toggle in this header — `Sidebar` does
+ * not render while the column is hidden, and neither the rail nor the workspace
+ * panel owns one — so removing the whole header on the welcome page would strand
+ * a reader whose fold is persisted (#2217 review F1).
+ *
+ * It carries the toggle and nothing else: no name, no timestamp, no 对话/轨迹
+ * switch, no panel button. There is no conversation to name yet, and the issue's
+ * point is that this page must not look like one.
+ */
+export function LandingHeaderToggle({ onExpandSidebar }: { onExpandSidebar: () => void }) {
+  return (
+    <header className="task-head is-landing">
+      <SidebarToggle onClick={onExpandSidebar} open={false} />
     </header>
   );
 }

@@ -57,11 +57,11 @@ interface McpToolResult {
 
 MCP 只产生 Record、Citation、ArtifactCandidate、Warning 和结构化数据。Claim、EvidenceItem 和 EvidenceBrief 属于 Agent 阅读和论证阶段，不由查询 MCP 直接生成。
 
-上述接口是 Node 内部标准化结果，不是要求任意自定义服务器直接返回的协议格式。通用自定义适配器将 MCP 的 `content` 和可选 `structuredContent` 放入 `data`，并标记 `untrusted: true`。当工具的载荷包含 `structuredContent.records` 数组时，每个带有可识别字段（`doi`、`identifier`、`id`、`url`、`pmid`、`pmcid` 或 `accession`）的条目会转换为标准 `McpRecord`——标识符、标题、URL、一条合成引用，以及作为 `structuredData` 的原始条目——因此审计账本的 `resultCount` 反映提供方实际返回的数量。无法识别标识符的条目会被跳过；不带 `records` 数组的载荷仍标准化为空 `records`。适配器不会把自由文本或链接解释为科研证据或下载候选。
+上述接口是 Node 内部标准化结果，不是要求任意自定义服务器直接返回的协议格式。通用自定义适配器将 MCP 的 `content` 和可选 `structuredContent` 放入 `data`，并标记 `untrusted: true`。当工具的载荷包含 `structuredContent.records` 数组时，只要条目的可识别字段（`doi`、`identifier`、`id`、`url`、`pmid`、`pmcid` 或 `accession`）为非空字符串或有限数字，该条目就会转换为标准 `McpRecord`——标识符、标题、URL、一条合成引用，以及作为 `structuredData` 的原始条目——因此审计账本的 `resultCount` 反映提供方实际返回的数量。无法识别标识符的条目会被跳过；不带 `records` 数组的载荷仍标准化为空 `records`。适配器不会把自由文本或链接解释为科研证据或下载候选。
 
 ### 3.1 失败契约
 
-失败调用始终保留 `isError: true`，不会进入成功结果标准化或缓存。内置服务器在 `structuredContent` 中返回 `ok: false`、`version: 1`、`kind`（`http` 或 `transport`）、`failureKind`、`records: []` 和 `untrusted: true`。可选事实包括 `statusCode`、仅含 origin 的 `endpoint`、`failureScope`、`retryAfterMs`、`exception`、`phase`，以及仅超时携带的 `budgetS`。调用账本提供权威的 `sourceId`、`toolId`；`attempts[].failure` 保留类型化原因，原始响应 CAS 对象保留已脱敏的内容块和结构化载荷。
+失败调用始终保留 `isError: true`，不会进入成功结果标准化或缓存。内置服务器在 `structuredContent` 中返回 `ok: false`、`version: 1`、`kind`（`http` 或 `transport`）、`failureKind`、`records: []` 和 `untrusted: true`。可选事实包括 `statusCode`、仅含 origin 的 `endpoint`、`method`、`failureScope`、`retryAfterMs`、`exception`、`phase`，以及仅超时携带的 `budgetS`（记本次调用真正受限的预算，单位秒：受单次上限限制时记配置的上限，截止时间或重试使预算更紧时记较小的剩余预算）。调用账本提供权威的 `sourceId`、`toolId`；`attempts[].failure` 保留类型化原因，原始响应 CAS 对象保留已脱敏的内容块和结构化载荷。
 
 分类、重试等待、HTTP 归因和错误码均优先读取结构化事实。没有结构化 envelope 时，才依次回退到旧 marker 和文本分类。传输故障不会生成 HTTP `upstream`；Agent 仍能读取错误文本。
 
@@ -99,15 +99,14 @@ MCP 只产生 Record、Citation、ArtifactCandidate、Warning 和结构化数据
 
 | 组件 | 职责 |
 |---|---|
-| `McpServerSettings.tsx` / `McpAuthorization.tsx` | 配置编辑、导入、启停、连接状态及授权交互 |
-| `McpInspector.tsx` | 在指定 Session 下手动调用工具，展示原始和标准化结果 |
+| `views/settings/system/McpServers.tsx` / `views/settings/McpServerDetails.tsx` | 配置编辑、导入、启停、连接状态及授权交互 |
 | `http/custom-mcp.ts` | 管理、测试、Inspector 和 OAuth HTTP 入口 |
 | `mcp/custom-servers.ts` | 配置校验、加密持久化、变更串行化及动态 Source 注册 |
 | `mcp/custom-adapter.ts` | 工具身份、输入 Schema、通用结果适配及治理策略 |
 | `mcp/oauth.ts` | OAuth 发现、授权、凭据保存、刷新与失效处理 |
 | `mcp/node-client.ts` | STDIO / HTTP / SSE 连接、工具发现与协议调用 |
 
-前端文件位于 `apps/web/src/`，HTTP 和 MCP 后端文件位于 `services/api/src/`；共享配置与返回类型位于 `packages/schema/src/custom-mcp.ts`。
+前端文件位于 `apps/desktop/src/`，HTTP 和 MCP 后端文件位于 `services/api/src/`；共享配置与返回类型位于 `packages/schema/src/custom-mcp.ts`。
 
 ```text
 保存配置 -> CustomMcpServers -> 加密文件 + Registry -> Catalog 工具发现
@@ -301,10 +300,10 @@ ExtractionJob ID、PaperAcquisition ID、文本路径、Manifest 路径、页数
 
 ## 8. 权限与审计
 
-Session 只有两种审批策略：
+Session 有三种审批策略：
 
 ```ts
-type ApprovalMode = "always_allow" | "ask_for_dangerous";
+type ApprovalMode = "always_allow" | "ask_for_dangerous" | "auto";
 ```
 
 `ask_for_dangerous` 是默认值。危险动作创建相互独立的 `PermissionRequest`，用户可以选择：
@@ -312,20 +311,33 @@ type ApprovalMode = "always_allow" | "ask_for_dangerous";
 - `allow_once`：仅允许当前动作，不创建 Grant；
 - `allow_matching`：创建匹配 action 与标准化 resource class 的 Session 级
   `PermissionGrant`，原子地放行当前 Session 中已经等待审批的全部同类动作；之后到达的同类动作也直接命中该 Grant；
-- `deny`：只拒绝当前动作。
+- `deny`：拒绝该能力（`action` + `resource`），并且在本轮内保持有效。本轮里同一能力
+  再被请求时不再出卡片，直接按拒绝返回；agent 收到的是「本轮已拒绝该能力、不要换一个
+  工具再试」的结果，因此会停下来告诉你被卡住的是什么（#1599）。本轮里你之后若允许了
+  其他操作，会重新开始询问：这条拒绝记录被清空，该能力会再问一次。同一 action 的
+  不同 resource、以及下一轮，都是各自独立的问题。
 
-`always_allow` 直接允许危险动作，但不创建通配或一次性 Grant。允许、拒绝以及命中已有 Grant 的动作
+这条「拒绝记录」属于原生 permission runtime（`packages/governance/src/permission-runtime.ts`）。
+JiuwenSwarm 的审批问题直接走 store（`services/api/src/runs/index.ts` 的 `requestApproval`），
+不进入这份记录，所以那个后端下同一能力会不会再问，是 JiuwenSwarm 自己的规则，不是这一条。
+
+`always_allow` 直接允许危险动作，但不创建通配或一次性 Grant。`auto` 在任何 Grant 之前用
+`packages/governance/src/auto-approval-policy.ts` 的确定性策略判定：只读动作直接执行，
+写一条 `source="auto"` 并带上判定 `reason` 的 Authorization；其余动作继续走 Grant 或弹卡。
+命中高危集合时即使有 Grant 也弹卡；策略无法证明安全的“具体目标”判定（工作区外路径、敏感路径、无法解析的符号链接、通配符、目录搜索、隐藏递归、不透明包装命令、命令被截断）同样跳过 Grant、重新弹卡。Auto 不创建 Grant，切回请求批准后不会继承自动结论。
+远程 shell/Python 直接弹卡，不用本机路径判断远端。允许、拒绝以及命中已有 Grant 的动作
 都追加一条 `PermissionAuthorization`。Authorization 是单次、不可复用的审计事实；Grant 才是
 可复用、可撤销的能力。
 
 ```text
 危险动作
   ├─ always_allow    → Authorization(source=always_allow) → 执行
+  ├─ auto            → 只读：Authorization(source=auto, reason) → 执行；否则继续判断 Grant 或弹卡
   ├─ 命中 Grant      → Authorization(source=existing_grant) → 执行
   └─ PermissionRequest
        ├─ allow_once     → Authorization(source=user_once) → 执行
        ├─ allow_matching → Grant + 每个匹配 pending 动作各自的 Authorization → 并行恢复执行
-       └─ deny           → Authorization(source=user_deny) → 终止本动作
+       └─ deny           → Authorization(source=user_deny) → 终止本动作，并在本轮内拒绝该能力
 ```
 
 Authorization 使用独立 SQLite 表追加写入，ArtifactPlan、ArtifactJob 和 McpInvocation 使用
@@ -425,7 +437,7 @@ PATCH  /api/sessions/:sessionId
 ```
 
 Permission decision 使用 `allow_once | allow_matching | deny`。Session PATCH 的
-`approvalMode` 使用 `ask_for_dangerous | always_allow`。加载 catalog 时，短期使用过的
+`approvalMode` 使用 `ask_for_dangerous | always_allow | auto`。加载 catalog 时，短期使用过的
 `approvalMode: never_ask` 会迁移为 `always_allow`。
 
 Agent 使用 `artifact_download` 和 `paper_extract_pdf` 工具创建并等待任务。HTTP 接口主要供审计、
@@ -467,7 +479,7 @@ Node 集成测试必须验证：
 - OAuth 回调重放、过期、取消、刷新及配置变化；
 - env 与 header 秘密编辑的未改保留、改名拦截、重填成功、恢复原名和明确清空。
 
-现有自定义 MCP 测试入口：`services/api/src/mcp/custom-servers.test.ts`、`oauth.test.ts`、`node-client.test.ts`，`apps/web/tests/McpSecretFields.test.tsx`，以及 `test/journey-custom-mcp.spec.ts`、`journey-mcp-oauth.spec.ts`、`journey-mcp-secret-edit.spec.ts`。
+现有自定义 MCP 测试入口：`services/api/src/mcp/custom-servers.test.ts`、`oauth.test.ts`、`node-client.test.ts`，`apps/desktop/tests/mcp-discovery-refresh.test.tsx`，以及 `apps/desktop/e2e/` 下的 `mcp-controls.spec.ts`、`mcp-catalog.spec.ts`、`mcp-import.spec.ts`、`system-mcp-secrets.spec.ts` 和 `system-mcp-oauth.spec.ts`。
 
 本地 Fixture 验证协议和产品行为，不替代真实第三方服务的联调验证。真实供应商 Smoke Test 单独运行，不进入默认离线单元测试。
 
@@ -499,12 +511,10 @@ Node 集成测试必须验证：
 ## 14. UI
 
 内置科研链路在中间对话区提供 Artifact 下载候选、任务状态和取消/重试视图。待处理任务保留卡片，终态折叠为可展开记录。右侧不再保留独立的 Provenance/信任统计卡；调用记录和后端审计能力仍保留。
-科研检索和下载由 Agent 工具驱动；旧 Connector 搜索/导入入口已移除。系统设置另提供自定义服务器管理、
-工具详情和 Inspector，但不是完整的 Source、Invocation 和 ExtractionJob 管理 UI。当前权限卡片提供
-Allow once、Allow same type 和 Deny，Session 提供 Always allow 开关。
+科研检索和下载由 Agent 工具驱动；旧 Connector 搜索/导入入口已移除。左侧 **MCP** 页面提供自定义服务器管理、来源详情与工具详情。当前权限卡片提供 **仅允许一次**、**允许同类操作** 和 **拒绝**；输入框的 **权限模式** 提供 **请求批准**、**自动审批** 和 **完全访问**。
 
 仅 pending 权限请求展示审批动作；允许、拒绝或取消后权限卡片移除，折叠工具记录展开后可查看精确调用对应的授权提示。下载计划与权限请求是两个状态对象：`awaiting_approval` 本身不代表仍有可审批请求。当前存在请求已取消但计划仍显示等待审批的状态不同步情况；UI 精简未修复该状态链路，也不会自动重新授权或发起下载。
 
-自定义服务器详情默认收起，展开后可查看工具 Schema、连接信息和授权状态，并进入 Inspector。
+自定义服务器详情默认收起，展开后可查看工具 Schema、连接信息和授权状态。
 启停开关控制整台服务器，超时输入始终必填；秘密值编辑的保留与重填规则见第 5.3 节。
-Inspector 展示单次调用的成功/失败、耗时、原始与标准化结果和可复制的审计记录 ID；调用与取消语义见第 5.4 节。
+Inspector API 返回单次调用的成功/失败、耗时、原始与标准化结果及审计记录 ID；调用与取消语义见第 5.4 节。

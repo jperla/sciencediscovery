@@ -63,16 +63,16 @@ JiuwenSwarm 在桥接调用时按具体的 `mcp__<source>__<tool>` 资源检查�
 
 | 机制 | 实现 | 行为 |
 |---|---|---|
-| 延迟目录组装 | `buildDeferredToolState` + `deferredToolsPromptSection` | 只要存在 deferred 工具,就建立目录、追加合成的 `tool_search` 工具,并在 system prompt 注入只含工具名的 `<available-deferred-tools>` 清单 |
+| 延迟目录组装 | `buildDeferredToolState` + `deferredToolsPromptSection` | 只要存在 deferred 工具,就建立目录、追加合成的 `tool_search` 工具,并在 system prompt 注入只含工具名的 `<available-deferred-tools>` 清单（维持 names-only 以避免增加固定 system prompt 字节数） |
 | schema 隐藏与调用拦截 | `hiddenDeferredNames` + `ToolRegistry.visibleSpecs` / `execute` | 未晋升的 deferred 工具不进入模型请求的工具表;直接调用未晋升工具会被拦截,返回"先调 `tool_search`"的可重试错误结果 |
 | 晋升状态 | `DeferredToolState.promoted`(run 级) | 晋升在本次 run 内有效;目录带 `hash`,可用于检测工具改名或 schema 漂移 |
 | 关键词自动晋升 | `autoPromoteFromRouting` | 用户消息命中工具 `routing.keywords`(`mode: "prefer"`)时,在首轮模型调用前自动晋升优先级最高的最多 3 个,省去一次 `tool_search` 往返 |
 
-因此模型的视野是:内置工作区工具全量可见;MCP 工具初始只见名字,schema 经 `tool_search`
+因此模型的视野是:核心工作区工具首轮可见;延迟的内置工具与 MCP 工具初始只见名字,schema 经 `tool_search`
 晋升或路由自动晋升后按需暴露。而哪些 MCP 工具能进入名字清单,又先经过会话启用开关(步骤 3)
 和 catalog 可用性(步骤 2)两道过滤。
 
-JiuwenSwarm 在运行开始时固定工具表，后续不能再把新 schema 加进该表。因此 `jiuwenswarm-agent.ts` 会在移交工具表之前晋升全部 deferred 工具，并保留 `tool_search`；MCP schema 从一开始就会出现在 Swarm 模型工具表中，而不是等搜索后再披露。catalog 可用性与 Session 启用过滤仍然生效。
+JiuwenSwarm 保持 SDK `progressive_tool_enabled: false`，在模型网关内通过 `registry.visibleSpecs()` 过滤实际发给模型的工具表，使延迟工具在通过 `tool_search` 或路由自动晋升前保持隐藏。Hyperbot 使用自身原生的 `tool_search`，接收带 `discover: true` 标记的完整允许目录（已挂载的 MCP 连接器首轮保持可见）。无论哪种执行器，catalog 可用性与 Session 启用过滤仍然生效。
 
 ## 4. 首期数据源
 
@@ -87,12 +87,15 @@ Source Catalog 只暴露 MCP server 中实际存在且 schema 兼容的工具。
 `llm-wiki` 通过随包的 stdio MCP 桥接服务读取任意领域的 LLM Wiki 知识库。
 来源类型为 `knowledge-base`，不预设学科、页面分类或领域标签；服务需符合下述 HTTP 接口约定。
 启用分两层：`extensions_config.json` 中 `mcpServers.llm-wiki.enabled`（默认 `true`，与其他内置 MCP 一致）
-只控制是否拉起桥接进程，改为 `false` 可完全不启动；会话数据源开关默认关闭（`enabledByDefault: false`），
-需在会话中启用 **LLM Wiki** 后 Agent 才能调用。在 API 进程的环境中配置 `SCIENCE_AGENT_LLM_WIKI_URL`
-（默认 `http://127.0.0.1:8100`，只填 origin，不加 `/api/v1`）；如服务需要 Bearer 鉴权，
-再设置 `SCIENCE_AGENT_LLM_WIKI_TOKEN`。URL 环境变量同时供 Node 引用生成和 Python HTTP 请求使用，
+控制是否允许拉起桥接进程。会话数据源开关默认关闭（`enabledByDefault: false`），
+需在会话中启用 **LLM Wiki** 后 Agent 才能调用。LLM Wiki 依赖一个本机运行的 LLM Wiki HTTP 服务：
+未配置地址时探测 `http://127.0.0.1:8100`，服务未启动时数据源显示为「待启动本地服务」并不向 Agent 提供工具，
+服务启动后自动变为已连接。当前桌面端没有 Wiki URL / token 编辑页：请在 API 进程环境中配置
+`SCIENCE_AGENT_LLM_WIKI_URL`（HTTP origin，例如 `http://127.0.0.1:8100`，不加 `/api/v1`）和可选的 `SCIENCE_AGENT_LLM_WIKI_TOKEN`，或通过受认证的 `PUT /api/mcp/llm-wiki/settings` 写入 `{"url": "...", "token": "..."}`（`GET` 返回 `{url, hasToken}`；保存不会测试检索接口）。API 保存的值覆盖环境值；把 `url` 设为 `""` 会移除该覆盖并恢复部署环境值。
+URL 同时供 Node 引用生成和 Python HTTP 请求使用，
 请保留配置文件中的 `$SCIENCE_AGENT_LLM_WIKI_URL` 映射。服务地址应从 API/桥接进程所在机器访问；
 容器内的 `127.0.0.1` 指向容器自身。
+Docker Compose 会转发这两个环境变量；Wiki 地址必须从容器内可达。
 
 提供三个只读工具：
 

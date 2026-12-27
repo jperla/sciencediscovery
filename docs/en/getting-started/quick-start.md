@@ -4,27 +4,27 @@ From a dataset to a traceable conclusion. This page walks one complete path stra
 
 By the end you will see what separates ScienceDiscovery from a chat tool: not "can it answer", but that **every step can be checked and reused**. The whole thing takes about an hour, most of it run time.
 
-- **You need:** a running ScienceDiscovery (see [Install and deploy](deployment.md)) and at least one model provider API key.
+- **You need:** a running ScienceDiscovery (see [Install and deploy](deployment.md)) and at least one model provider API key (or a signed-in HUAWEI account with a credits model).
 - **Sample used:** [`plant-growth.csv`](../../examples/plant-growth.csv), synthetic plant-growth data shipped with the repository; see [the sample data notes](../../examples/README.md).
 
 ## Setup: configure a task model
 
-Open **System settings → Model registry**:
+Open **Settings → Models** and select **Add model**:
 
-1. choose a preset provider or add one manually;
-2. enter the provider details and API key;
-3. wait for the model listing, then tick the models to register (or type an exact model ID when the listing does not include it);
-4. select **Add provider**.
+1. under **Provider type**, choose a preset provider, or **Custom (enter the address yourself)** for a self-hosted or relay service;
+2. enter the **Base URL** and **API key** (custom providers also choose an **API protocol**);
+3. click **Refresh list** next to **Model name** to fetch the provider's models, then pick one; you can also type its **Model name** directly;
+4. select **Save**.
 
-The first registered model becomes the default task model; change it later under **Global defaults → Task model**.
+The first registered model becomes the primary model; change it later in **Settings → Models** with **Set as primary**.
 
 The key here is your model provider API key. If the model listing fails, first check the API key, provider URL, model ID, and network connection; you can still continue by typing an exact model ID.
 
-Also check the code-execution environment: open **System settings → Local Runner → Scientific environments** and confirm the Python base environment shows **Ready**. A new data directory prepares it in the background after the first start; while it shows **Installing**, wait before you send anything. This walkthrough needs pandas, SciPy and Matplotlib, which the managed environment already includes.
+Also check the code-execution environment: open **Settings → Runtime environments**, select **Built-in Runner**, and in **Scientific environments** confirm the base environment shows **Ready**. A new data directory prepares it in the background after the first start; while it shows **Initializing**, wait before you send anything. This walkthrough needs pandas, SciPy and Matplotlib, which the managed environment already includes.
 
 ## 1. Get the data running
 
-Create a Project, for example `plant-growth`, and open its Session. In the **Workspace** panel on the right, drop [`plant-growth.csv`](../../examples/plant-growth.csv) onto **Drop files**, or click that area to choose the file. The file appears under **Files** and among the **Artifacts** as a user upload.
+Select **New project** in the left sidebar, enter `plant-growth` as the **Project name**, and select **Confirm**; the new project creates and opens its first Session automatically. In the message box, select **Upload files** (+) and choose the downloaded [`plant-growth.csv`](../../examples/plant-growth.csv), or drag the file onto the window. The uploaded file appears in the **Workspace** group of the **Workspace** panel on the right.
 
 Paste the prompt below into the message box and send it:
 
@@ -42,13 +42,13 @@ Analyze the uploaded file plant-growth.csv. It records the dry mass of 45 plants
 Use the managed Python environment, which already has pandas, SciPy and Matplotlib, and run every calculation; do not estimate numbers in the reply.
 ```
 
-With the default approval mode, **Ask for dangerous actions**, the first command pauses on a **Permission required** card for **Run local code**:
+With the default permission mode, **Ask for approval**, the first command pauses on a **Permission required** card for **Run local code**:
 
 - **Allow once** approves this command only; the next command asks again.
-- **Allow same type** approves this and later code executions, so the rest of the analysis runs without stopping.
+- **Allow this kind** approves this and later code executions, so the rest of the analysis runs without stopping.
 - **Deny** refuses it, and the Agent has to continue without running code.
 
-Choose **Allow same type** here. The code still runs inside the sandbox, with only the workspace and no network. This is a standing grant; step 5 shows how to revoke it.
+Choose **Allow this kind** here. The code still runs inside the sandbox, with only the workspace and no network. This grant applies only to the current Session; other Sessions ask again.
 
 **What you should see:** the timeline shows the Agent listing and reading the file, then several code executions; a failed execution followed by a corrected one is normal. `growth-report.md` and `treatment-boxplot.png` appear among the **Artifacts**, often with the analysis script and a results file beside them. Opening the report shows a table with 15 plants per treatment, the ANOVA statistic and p-value, pairwise comparisons between the three treatments, the figure or a reference to it, and a limitations paragraph. In this sample `light_hours` is not perfectly balanced across treatments, so a careful report discusses it instead of ignoring it.
 
@@ -58,7 +58,7 @@ Choose **Allow same type** here. The code still runs inside the sandbox, with on
 
 This step brings in knowledge from outside the data: query the literature databases and get an evidence summary whose references you can open one by one.
 
-In the bar under the message box, open **Data connectors** and turn on **PubMed** and **Europe PMC** under **Data sources**. A new Session enables only web access by default, so this is what lets the Agent query the two literature databases.
+Open **MCP** in the left rail, switch to **Official MCP**, and turn on **Use by default** for **PubMed** and **Europe PMC**. A new Session uses only the web source by default, so this is what lets the Agent query the two literature databases.
 
 Then type `/` and choose `literature-searcher`, `evidence-extractor` and `report-writer`; each appears as a chip in the message box, and naming them in the prompt works as well. Send:
 
@@ -74,7 +74,7 @@ Work in three steps:
 Keep it short: this is an evidence summary, not a full review. Declare biochar-yield-summary.md as an artifact and name it in your final reply.
 ```
 
-Each new kind of action pauses on a **Permission required** card naming the connector tool and the query, for example `mcp__pubmed__search`. Searches run in parallel, so several cards can arrive at once; choose **Allow same type** once per connector tool.
+Each new kind of action pauses on a **Permission required** card naming the connector tool and the query, for example `mcp__pubmed__search`. Searches run in parallel, so several cards can arrive at once; choose **Allow this kind** once per connector tool.
 
 **What you should see:** a plan or to-do list, then the work split into **Subagents** cards — a search, an extraction and a writing step, each run by a built-in Specialist of the same name as the Skill. The timeline shows search calls to PubMed and Europe PMC; a query that returns nothing is normal, and the Agent usually rephrases it. Intermediate artifacts (a source list, an evidence table) are followed by `biochar-yield-summary.md`, with a short answer, a table with one row per study, a section on disagreement, limitations, and a numbered reference list.
 
@@ -84,16 +84,16 @@ Open two or three references and confirm they say what the summary attributes to
 
 ScienceDiscovery can also reach external tools you choose over MCP. This step uses a public server that needs no installation, account or key, to check the statistical method that step 1 relied on.
 
-Open **System settings → MCP servers → Custom** and choose **Add server**:
+Open **MCP** in the Desktop left rail and choose **Add MCP server → Manual entry**:
 
 | Field | Value |
 | --- | --- |
 | Name | `DeepWiki` |
 | Transport | Streamable HTTP |
 | URL | `https://mcp.deepwiki.com/mcp` |
-| Authentication | None / request headers, with no headers |
+| Authentication | Headers (leave empty) |
 
-Tick **Enable this MCP server**, select **Save**, then click the server name to expand it and select **Test connection**. Once the status is **Connected**, open **Data connectors** under the message box and turn on **DeepWiki** under **Custom MCP** for the current Session — enabling a server in settings does not give every Session its tools.
+Turn on **Enable service**, then select **Confirm add** to save and test the connection. Use **Test** on the server card to retry if needed. Once connected, open the card's **⋮** menu and choose **Try it** to start a Session with **DeepWiki** selected.
 
 Send:
 
@@ -107,13 +107,13 @@ Use the DeepWiki connector to look at the scipy/scipy repository on GitHub.
 Declare tukey-hsd-notes.md as an artifact and name it in your final reply.
 ```
 
-The first call to each DeepWiki tool pauses on a **Permission required** card; choose **Allow same type** for each, and approve the code execution that writes the file.
+The first call to each DeepWiki tool pauses on a **Permission required** card; choose **Allow this kind** for each, and approve the code execution that writes the file.
 
 **What you should see:** tool calls to the DeepWiki tools in the timeline, where expanding one shows the question the Agent sent and the answer it received; and `tukey-hsd-notes.md` among the Artifacts, naming the implementation file, the distribution and the assumptions. DeepWiki is a third-party service whose answers are generated summaries of the code, so send it nothing private. For servers that need credentials, OAuth or a local command, see [Configure custom MCP servers](../advanced-setup/configure-custom-mcp.md).
 
 ## 4. Let the Reviewer review and accept a revision
 
-Return to the Session from step 1. About a minute after `growth-report.md` is registered, a Reviewer card usually appears in the conversation; typical findings at the quick level name numbers in the report that are not linked to recorded evidence. Findings do not change the Artifact — they are prompts for you and the Agent, and the Reviewer can also be wrong. To turn automatic review off for a Session, use **Automatic review** next to the approval mode under the message box.
+Return to the Session from step 1. About a minute after `growth-report.md` is registered, a Reviewer card usually appears in the conversation; typical findings at the quick level name numbers in the report that are not linked to recorded evidence. Findings do not change the Artifact — they are prompts for you and the Agent, and the Reviewer can also be wrong. To turn automatic review off for a Session, use **Auto-review** in **Session settings**.
 
 First have a bundled Skill check the work independently. Type `/` in the message box, choose `computation-reviewer`, and send:
 
@@ -133,32 +133,32 @@ The Reviewer card lists numbers in growth-report.md that are not linked to recor
 
 ## 5. Trace the results
 
-Reviewing is only half of it; you also need to answer "where did this number come from". Open `treatment-boxplot.png` and switch from **Preview** to **Provenance**:
+Reviewing is only half of it; you also need to answer "where did this number come from". Open the `treatment-boxplot.png` artifact details (click its artifact reference in the report or reply), then switch from **Preview** to **Provenance**:
 
 - the command that produced the figure, typically a run of the analysis script, with **Download script**;
 - the **Execution log** with the exit code and the output the script printed;
 - the **Working directory** and, collapsed, the **Process environment** the command ran with;
 - the **Managed package environment**, listing the exact package versions, such as pandas, SciPy and Matplotlib, that the run used.
 
-These are records of what ran, not a description written by the model. In the **Workspace** panel, under **Files**, select the information icon next to [`plant-growth.csv`](../../examples/plant-growth.csv) to see **User upload** as its origin, then next to `treatment-boxplot.png` to see the tool and execution that wrote it, the **Linked Artifacts** and its **Revision history**.
+These are records of what ran, not a description written by the model. In the **Workspace** panel, the **Artifacts** and **Workspace** groups list this Session's artifacts and files; use the **Version** selector at the top of an artifact's details to switch between versions.
 
 Back in `growth-report.md`, compare the two versions in the **version** selector at the top of the Artifact: version 2 adds the "Where the numbers come from" section, and every value in the tables and test results should be unchanged, because the prompt asked for links, not new calculations. Both versions remain stored, and version 1 still shows the original text and its own provenance.
 
-Finally, revoke the standing grant from step 1: open **System settings → Permissions** and, under **Standing permission grants**, select **Revoke** on the **Run local code** grant. Each Session where you chose **Allow same type** has its own grants, including one per connector tool from the earlier steps; revoking removes a grant from the list, and executions that already ran keep their records and provenance.
+Finally, confirm the permission mode. The composer shows the default **Ask for approval**. **Auto approve** runs read-only actions without asking and still asks for everything else; **Full access** allows unrestricted internet and file access on your computer. Grants created by **Allow this kind** in step 1 and the earlier steps apply only to the current Session; executions that already ran keep their records and provenance.
 
 ## 6. Turn the workflow into a Skill
 
-An analysis worth repeating should become a Skill. In the Session from step 1, start the message with `/skill-creator`; the composer shows it as a **Skill authoring** command. Send:
+An analysis worth repeating should become a Skill. Open **Skills** in the left rail and select **Add skill → Write from scratch**. Use `group-comparison` as the **Name**, describe when to use it, and paste this into **Instructions**:
 
 ```text
-/skill-creator Create a Skill named group-comparison from the analysis in this Session. It should compare one numeric column between the groups of another column in an uploaded CSV: report n, mean and standard deviation per group, run a one-way ANOVA and Tukey HSD with SciPy in the managed Python environment, draw a box plot with the individual points overlaid, and write a Markdown report that is declared as an artifact together with the figure. The user names the CSV file and the two columns.
+Compare one numeric column between the groups of another column in an uploaded CSV: report n, mean and standard deviation per group, run a one-way ANOVA and Tukey HSD with SciPy in the managed Python environment, draw a box plot with the individual points overlaid, and write a Markdown report that is declared as an artifact together with the figure. The user names the CSV file and the two columns.
 ```
 
-The Agent writes a package with a `SKILL.md`, a script and often a report template, tests the script on [`plant-growth.csv`](../../examples/plant-growth.csv) in the sandbox, and finishes by creating a **pending draft**. Nothing is installed yet.
+Select **Create**; the Skill is installed as soon as it is created. Open the new Skill and select **Edit**. In the editor's file tree, use **New file** or **Upload** to add the analysis script and any report template from the Session workspace, then select **Save** (or include them in the ZIP when using **Upload skills**).
 
-Open **System settings → Skills**, open the draft and read **Review changes**: the `SKILL.md` instructions, the script and any other file can all be edited, which is the point of the review. Leave **Publish to** at **Project Skills** and select **Publish Skill**. Confirming installs the Skill in the Skill catalog as well as in **Project Skills**, so it appears in the Skills list and is selectable in a Session straight away; the Library keeps the versioned archive of what was reviewed.
+You can also ask the Agent in chat to create a Skill (`/skill-creator`), but `create_skill` writes a pending review draft that the current Desktop Skills page does not expose; draft review and Skill Library publication are API-only today.
 
-Create a new Session in that Project, upload [`plant-growth.csv`](../../examples/plant-growth.csv) again as in step 1, and send:
+Create a new Session in that project, upload [`plant-growth.csv`](../../examples/plant-growth.csv) again as in step 1, and send:
 
 ```text
 Use group-comparison on plant-growth.csv to compare light_hours between the treatment groups.
@@ -173,7 +173,7 @@ Approve the first code execution as before. The timeline shows the Agent reading
 - [ ] The figure's **Provenance** tab shows the command, its exit code and the package versions it ran with.
 - [ ] The **version** selector of `growth-report.md` lists two versions; version 2 adds the new section, and its values match version 1.
 - [ ] In the new Session, the report produced by `group-comparison` compares `light_hours`, not `dry_mass_g`.
-- [ ] **Standing permission grants** no longer lists the grants you revoked.
+- [ ] The composer shows the default permission mode **Ask for approval**.
 
 Wording and numbers differ between runs; that is expected. What matters here is that the tools actually ran, the evidence is traceable, and the workflow is reusable.
 

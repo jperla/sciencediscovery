@@ -17,7 +17,7 @@ import { externalUrl, externalUrlList } from "@sciencediscovery/external-urls";
 
 import type { ScientificArtifactKind } from "./artifact-provenance.js";
 import type { NpuBrokerCapability } from "./npu-job.js";
-import type { PermissionEpoch } from "./permission.js";
+import type { PermissionDirectoryMount, PermissionEpoch } from "./permission.js";
 import type { ResolvedProxy } from "./proxy.js";
 import type { SandboxNetworkMode } from "./sandbox-network.js";
 import type { CasObjectRef } from "./provenance.js";
@@ -28,7 +28,64 @@ export const DEFAULT_ENVIRONMENT_REVISION_ID = "system-python3-bwrap-v1";
 
 export type ExecutionLanguage = ScientificLanguage | "shell";
 
-export type EnvironmentKind = "starter" | "task";
+export type EnvironmentKind = "starter" | "task" | "external";
+
+export type ExternalEnvironmentPlatform = "linux" | "macos" | "windows";
+
+/** What kind of Python installation the interpreter belongs to. */
+export type ExternalEnvironmentFlavor = "conda" | "standalone" | "venv";
+
+export interface ExternalEnvironmentPackage {
+  name: string;
+  version: string;
+}
+
+/** Saved facts about an environment that already exists on the host. */
+export interface ExternalEnvironmentValidation {
+  checkedAt: string;
+  packages: ExternalEnvironmentPackage[];
+  status: "valid" | "warning";
+  warning?: string;
+}
+
+/** One authorized write, with the package inventory before and after it. */
+export interface ExternalEnvironmentInstallAudit {
+  at: string;
+  before: ExternalEnvironmentPackage[];
+  after: ExternalEnvironmentPackage[];
+  packages: string[];
+  /** Set when pip wrote but the post-install inventory could not be read. */
+  error?: string;
+}
+
+export interface ExternalEnvironmentDetails {
+  architecture: string;
+  /** Absolute path the user supplied, kept for display and support. */
+  inputPath: string;
+  /** The path that is executed; a venv's bin/python symlink is kept unresolved on purpose. */
+  interpreterPath: string;
+  /** Environment root; the directory that holds `bin/` or `python.exe`. */
+  prefixPath: string;
+  /** Optional for records saved before flavors were recorded. */
+  flavor?: ExternalEnvironmentFlavor;
+  platform: ExternalEnvironmentPlatform;
+  provenanceId: string;
+  pythonVersion: string;
+  validation: ExternalEnvironmentValidation;
+  /** Default off; authorized writes are recorded in installAudit. */
+  installAuthorized: boolean;
+  installAudit?: ExternalEnvironmentInstallAudit[];
+}
+
+/** What the Runner can tell a caller before it creates an external environment. */
+export interface ExternalEnvironmentCapability {
+  /** Whether this Runner implements external environments at all. */
+  supported: boolean;
+  /** False on platforms without a sandbox that can enforce read-only mounts. */
+  readOnlyEnforced: boolean;
+  reason?: string;
+}
+
 
 export type KernelMode = "ephemeral" | "persistent";
 
@@ -39,6 +96,8 @@ export interface Environment {
   kind: EnvironmentKind;
   language: ScientificLanguage;
   name: string;
+  /** Present only when kind is `external`; managed environments omit it. */
+  external?: ExternalEnvironmentDetails;
   updatedAt: string;
   /** Stable prefix identity; historical revisions describe state, not runnable copies. */
   runtimeRevisionId?: string;
@@ -109,6 +168,26 @@ export interface ScientificExecutionRequest {
   /** Per-run workspace total quota; 0 disables the quota. */
   maxWorkspaceBytes?: number;
   /**
+   * Per-run CPU affinity by count: bind to the first N cores the Runner may
+   * use. 0 means unrestricted; mutually exclusive with `cpuCoreIds`.
+   * When both CPU fields are absent the Runner's configured default applies.
+   */
+  maxCpuCores?: number;
+  /**
+   * Per-run CPU affinity by exact core IDs. Empty means unrestricted;
+   * mutually exclusive with a positive `maxCpuCores`. The Runner validates
+   * every ID against the cores it may actually use.
+   */
+  cpuCoreIds?: number[];
+  /**
+   * Host directories to bind read-only into this execution's sandbox, beyond
+   * the epoch's own snapshot. Carried per request (not inside the epoch) so
+   * a one-use directory authorization is dispatched exactly once, mirroring
+   * how the network token flows: the API resolves consent to concrete mounts
+   * and the Runner re-validates each path before binding. Read-only only.
+   */
+  directoryMounts?: PermissionDirectoryMount[];
+  /**
    * Host indices of the NPU cards this execution may use, as ticked by an
    * operator against the Runner's probe. The Runner re-validates them against
    * a current inventory before launching: on a shared machine a card can be
@@ -130,6 +209,16 @@ export interface ScientificExecutionRequest {
   sandboxEgressProxy?: ResolvedProxy;
   /** Logical persistent workspace resolved below the runner's own data root. */
   runnerWorkspaceKey?: string;
+  /**
+   * An external Project root the control API has already validated (realpath,
+   * not a sensitive root, outside the data dir). The Runner accepts it as one
+   * more authorized workspace root and skips the data-dir workspace quota for
+   * it: the directory holds the user's existing repository or dataset, not a
+   * workspace the application allocated. Only the authenticated control plane
+   * sets it, and only the local Runner can honour it — a remote Runner has no
+   * such host path.
+   */
+  workspaceExternalRoot?: string;
   workspaceRoot: string;
 }
 
@@ -164,6 +253,19 @@ export interface SandboxNetworkPermissionResult {
   instruction: string;
 }
 
+/**
+ * D1 result shape for the in-conversation host-directory authorization, the
+ * read-only-mount sibling of {@link SandboxNetworkPermissionResult}.
+ */
+export interface DirectoryAccessPermissionResult {
+  /** Canonicalized paths this consent path cannot authorize; they stay unmounted. */
+  blockedPaths?: Array<{ path: string; reason: string }>;
+  state: "allowed" | "blocked";
+  authorizationId?: string;
+  paths: string[];
+  instruction: string;
+}
+
 export interface ScientificExecutionResult {
   /** Policy denials observed by this execution's gateway; never inferred from stderr. */
   networkDeniedHosts?: string[];
@@ -173,6 +275,10 @@ export interface ScientificExecutionResult {
   workspaceSnapshot?: { pool: "agent-state"; digest: `sha256:${string}`; size: number; mediaType: string };
   /** Always `none`: sandbox isolation does not apply CPU or memory quotas. */
   cgroupMode: "none" | "direct-v2";
+  /** Effective CPU cores bound for this execution; omitted when unrestricted or non-Linux. */
+  assignedCpuCores?: number;
+  /** Effective CPU affinity list (for example `0-1,4`); omitted when unrestricted or non-Linux. */
+  cpuAffinity?: string;
   createdFiles: string[];
   environmentRevisionId: string;
   /**
@@ -208,9 +314,11 @@ export interface ScientificExecutionResult {
   stderr: string;
   stdout: string;
   /**
-   * Sandbox-internal working directory of this execution (e.g. `/workspace` or
-   * `/workspace/subdir`). Ephemeral runs report the launch directory; persistent
-   * shell sessions report the directory in effect after the evaluation.
+   * Working directory of this execution as the sandbox sees it: `/workspace`
+   * or `/workspace/subdir` where the sandbox mounts the workspace there, and
+   * the workspace's host path under Seatbelt, which mounts nothing (#2071).
+   * Ephemeral runs report the launch directory; persistent shell sessions
+   * report the directory in effect after the evaluation.
    */
   workingDirectory: string;
 }
@@ -264,6 +372,26 @@ export interface ShellExecutionRequest extends ShellRecoveryOptions {
   /** Per-run workspace total quota; 0 disables the quota. */
   maxWorkspaceBytes?: number;
   /**
+   * Per-run CPU affinity by count: bind to the first N cores the Runner may
+   * use. 0 means unrestricted; mutually exclusive with `cpuCoreIds`.
+   * When both CPU fields are absent the Runner's configured default applies.
+   */
+  maxCpuCores?: number;
+  /**
+   * Per-run CPU affinity by exact core IDs. Empty means unrestricted;
+   * mutually exclusive with a positive `maxCpuCores`. The Runner validates
+   * every ID against the cores it may actually use.
+   */
+  cpuCoreIds?: number[];
+  /**
+   * Host directories to bind read-only into this execution's sandbox, beyond
+   * the epoch's own snapshot. Carried per request (not inside the epoch) so
+   * a one-use directory authorization is dispatched exactly once, mirroring
+   * how the network token flows: the API resolves consent to concrete mounts
+   * and the Runner re-validates each path before binding. Read-only only.
+   */
+  directoryMounts?: PermissionDirectoryMount[];
+  /**
    * Host indices of the NPU cards this execution may use, as ticked by an
    * operator against the Runner's probe. The Runner re-validates them against
    * a current inventory before launching: on a shared machine a card can be
@@ -283,15 +411,70 @@ export interface ShellExecutionRequest extends ShellRecoveryOptions {
    * persisted, and it never enters the sandbox: only the runner dials with it.
    */
   sandboxEgressProxy?: ResolvedProxy;
+  /**
+   * Read-only GitHub token the Runner exports as GH_TOKEN to this execution's
+   * sandboxed shell. One-execution secret: it travels with the execution rather
+   * than inside the epoch, is never persisted or returned in any result, and is
+   * absent for host/direct execution and for Python/R runs.
+   */
+  githubReadToken?: string;
+  /**
+   * Ephemeral per-execution connection to the API-hosted PTC bridge. Travels
+   * with the execution (never persisted inside the permission epoch or returned
+   * in execution results); the Runner redacts `token` from logs and env output.
+   */
+  ptcBridge?: SandboxPtcBridge;
   /** Logical persistent workspace resolved below the runner's own data root. */
   runnerWorkspaceKey?: string;
+  /** See ScientificExecutionRequest.workspaceExternalRoot. */
+  workspaceExternalRoot?: string;
   workspaceRoot: string;
 }
 
+export interface PtcBridgeLimits {
+  /** Hard TTL for the per-execution bridge and bearer token. */
+  executionTtlMs: number;
+  /** Maximum number of sub-calls accepted in a single `/v1/batch` request. */
+  maxBatchSize: number;
+  /** Shared execution budget. Each native search query costs one unit, as does any other tool call. */
+  maxCalls: number;
+  /** Maximum concurrent in-flight broker invocations for this bridge. */
+  maxConcurrency: number;
+  /** Prefix of registered records eligible for graph mirroring per invocation. */
+  maxGraphRecordsPerCall: number;
+  /** Shared across live and cached invocations within this execution. */
+  maxGraphRecords: number;
+  /** Maximum JSON request body bytes accepted per HTTP request. */
+  maxRequestBodyBytes: number;
+  /** Maximum cumulative serialized response bytes returned during this execution. */
+  maxTotalResponseBytes: number;
+  /** Timeout applied to each nested broker invocation. */
+  perCallTimeoutMs: number;
+}
+
+export const DEFAULT_PTC_LIMITS: Readonly<PtcBridgeLimits> = {
+  executionTtlMs: 10 * 60_000,
+  maxBatchSize: 20,
+  maxCalls: 100,
+  maxConcurrency: 4,
+  maxGraphRecordsPerCall: 20,
+  maxGraphRecords: 200,
+  maxRequestBodyBytes: 256 * 1024,
+  maxTotalResponseBytes: 10 * 1024 * 1024,
+  perCallTimeoutMs: 60_000,
+};
+
+/** Per-execution connection descriptor for the governed PTC HTTP/JSON bridge. */
+export type SandboxPtcBridge =
+  | { kind: "unix"; socketPath: string; token: string }
+  | { kind: "tcp"; port: number; token: string };
+
 /** Actionable interpretation of a Shell failure; stderr remains the source evidence. */
 export interface ShellExecutionDiagnostic {
-  code: "COMMAND_NOT_FOUND" | "SANDBOX_WRITE_DENIED" | "SANDBOX_XCRUN_CACHE_DENIED";
-  /** The missing command, for `COMMAND_NOT_FOUND`. */
+  code: "COMMAND_NOT_FOUND" | "SHELL_UNBOUND_VARIABLE" | "WINDOWS_STORE_PYTHON_ALIAS"
+    | "SANDBOX_WRITE_DENIED" | "SANDBOX_XCRUN_CACHE_DENIED" | "CURL_WRITE_FAILED"
+    | "SANDBOX_NETWORK_DISABLED" | "SANDBOX_LOOPBACK_REFUSED";
+  /** The missing command for `COMMAND_NOT_FOUND`, or the unset variable for `SHELL_UNBOUND_VARIABLE`. */
   command?: string;
   /** The path a sandbox refused to write, for the `SANDBOX_*` codes. */
   path?: string;
@@ -303,6 +486,13 @@ export interface ShellExecutionResult extends Omit<ScientificExecutionResult, "e
   workspaceVersion?: ScientificExecutionResult["workspaceSnapshot"];
   /** Actionable interpretation of a Shell failure; stderr remains the source evidence. */
   diagnostic?: ShellExecutionDiagnostic;
+  /**
+   * Paths the sandbox allows writing that remain valid for the next execution:
+   * the workspace as the command sees it, plus Bubblewrap's stable /tmp.
+   * Seatbelt's private temp directory is per-execution and removed when the
+   * execution returns, so it is not reported here (#2406 review F4).
+   */
+  writableRoots?: string[];
   environmentRevisionId: string;
   language: "shell";
 }
@@ -315,8 +505,33 @@ export type PythonExecutionResult = ScientificExecutionResult;
 
 export interface CreateEnvironmentRequest {
   baseEnvironmentId?: string;
+  /** Defaults to a managed task environment. `external` reuses an existing interpreter. */
+  kind?: "external" | "task";
+  /** External only: absolute path to an existing Python interpreter or environment root. */
+  interpreterPath?: string;
   language: ScientificLanguage;
   name: string;
+}
+
+export interface ValidateExternalEnvironmentRequest {
+  /** Absolute path to a Python interpreter, or to the environment root that contains it. */
+  interpreterPath: string;
+}
+
+/** The full outcome of a save-time probe; `invalid` never creates a record. */
+export interface ExternalEnvironmentValidationResult {
+  architecture?: string;
+  checkedAt: string;
+  error?: string;
+  flavor?: ExternalEnvironmentFlavor;
+  inputPath: string;
+  interpreterPath?: string;
+  packages?: ExternalEnvironmentPackage[];
+  platform: ExternalEnvironmentPlatform;
+  prefixPath?: string;
+  pythonVersion?: string;
+  status: "invalid" | "valid" | "warning";
+  warning?: string;
 }
 
 export interface InstallEnvironmentRequest {
@@ -463,6 +678,18 @@ export interface ScientificEnvironmentSetupComponentStatus {
   error: string | null;
   message: string;
   phase: ScientificEnvironmentSetupPhase;
+  /**
+   * Present while a failed attempt is waiting to retry or the next attempt is
+   * running; null once setup is ready, terminal or unrelated to a retry.
+   */
+  retry?: {
+    /** 1-based number of the attempt that failed. */
+    attempt: number;
+    /** Total attempts the bootstrap makes before giving up. */
+    maxAttempts: number;
+    /** Redacted, length-bounded diagnostic from the failed attempt. */
+    lastError: string | null;
+  } | null;
   startedAt: string | null;
   state: ScientificEnvironmentSetupState;
   updatedAt: string;
@@ -478,6 +705,8 @@ export interface ScientificEnvironmentSetup {
     micromamba: ScientificEnvironmentSetupComponentStatus;
   };
   error: string | null;
+  /** External-environment support is a Runner capability, reported alongside setup. */
+  external?: ExternalEnvironmentCapability;
   /** Compatibility alias for clients that predate the structured progress fields. */
   lastError?: string;
   managedProvisioner: boolean;
@@ -500,6 +729,8 @@ export interface SetupScientificEnvironmentsRequest {
 export interface ScientificEnvsCapability {
   available: boolean;
   enabled: boolean;
+  /** Present on Runners that know about external environments. */
+  external?: ExternalEnvironmentCapability;
   languages: ScientificLanguage[];
   provisioner: string | null;
   startersReady: boolean;
@@ -512,9 +743,19 @@ export interface ScientificEnvsCapability {
  * runner reports why here and fails such executions instead of running them
  * unfiltered.
  */
+export type SandboxNetworkEnforcement = "namespace" | "seatbelt" | "proxy";
+
 export interface SandboxNetworkCapability {
   available: boolean;
   modes: SandboxNetworkMode[];
+  /**
+   * Whether this host can actually stop traffic outside `modes`. A network
+   * namespace or a deny-by-default profile can; proxy environment variables
+   * cannot, and a client that ignores them reaches the host network (#2056).
+   * Additive: absent means an older Runner that cannot say.
+   */
+  enforced?: boolean;
+  enforcement?: SandboxNetworkEnforcement;
   unavailableReason?: string;
 }
 
@@ -539,6 +780,12 @@ export interface RunnerExecutionCapability {
     /** `python` and the managed Shell usable. An absent `shell` field stays unknown, not false. */
     shell: boolean;
   };
+  /**
+   * Whether outbound network for this Runner is confined by the host rather
+   * than by proxy environment variables. Additive, and never inferable from
+   * `ready`: `ready` is the execution channel, not evidence of isolation.
+   */
+  networkIsolation?: "enforced" | "proxy-only";
   detail?: string;
   platform?: "linux" | "macos" | "windows";
   shell?: {
@@ -585,9 +832,19 @@ export interface RunnerBlockedResult {
   operationId: string;
   runner: RunnerCheckResult;
   instruction: string;
+  /** User decision collected by the framework before returning this failed call. */
+  recovery?: RunnerRecoveryResult;
 }
 
 export type ExecutionBlockDecision = { action: "retry" | "cancel" } | { action: "switch"; runnerId: string };
+
+export interface RunnerRecoveryResult {
+  action: ExecutionBlockDecision["action"];
+  operationId: string;
+  dispatched: false;
+  runner?: RunnerCheckResult;
+  instruction: string;
+}
 
 export interface RunnerHealth {
   runnerInstanceId?: string;
@@ -613,6 +870,14 @@ export interface RunnerHealth {
   maxOutputBytes: number;
   /** Workspace total quota; `0` means unlimited. */
   maxWorkspaceBytes: number;
+  /** Runner default CPU core count; 0 disables a count limit. */
+  maxCpuCores: number;
+  /** Runner default CPU core ID list; empty disables a list limit. */
+  cpuCoreIds: number[];
+  /** CPU cores currently available to this Runner (affinity and cgroup quota aware). */
+  availableCpuCores: number;
+  /** CPU core IDs this Runner may bind processes to, sorted. */
+  allowedCpuIds: number[];
   /**
    * Default sandbox network mode: an execution only leaves this mode when its
    * Permission Epoch carries a `domain-allowlist` or `open` policy snapshot.
@@ -641,3 +906,27 @@ export interface RunnerHealth {
   /** `null` means no global cap; positive numbers are retained for older Runner compatibility. */
   workerConcurrency: number | null;
 }
+
+/**
+ * Which hosts this release can reuse an existing interpreter on.
+ *
+ * Linux mounts the environment read-only through bubblewrap, macOS through a
+ * Seatbelt profile that denies writes, and Windows runs it directly (no
+ * sandbox, so read-only reuse cannot be enforced and the UI says so).
+ */
+export function externalEnvironmentSupport(platform: string): ExternalEnvironmentCapability {
+  if (platform === "linux") return { readOnlyEnforced: true, supported: true };
+  if (platform === "darwin") return { readOnlyEnforced: true, supported: true };
+  if (platform === "win32") {
+    // There is no sandbox on Windows: the interpreter runs as the user, so a
+    // read-only reuse cannot be enforced. Callers must surface that instead of
+    // claiming the environment stays untouched.
+    return { readOnlyEnforced: false, supported: true };
+  }
+  return {
+    readOnlyEnforced: false,
+    reason: `External Python environments are not supported on ${platform}`,
+    supported: false,
+  };
+}
+

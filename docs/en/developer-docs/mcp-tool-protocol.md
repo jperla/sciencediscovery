@@ -38,11 +38,11 @@ interface McpToolResult {
 
 MCP returns records, citations, candidates, warnings, and structured data. Claims and Evidence are produced later by Agent reading/reasoning, not directly by query MCP.
 
-The interface above is Node's normalized result, not a wire format required from arbitrary custom servers. The generic adapter places MCP `content` and optional `structuredContent` in `data` and marks the result `untrusted: true`. When a tool’s payload carries a `structuredContent.records` array, each entry with an identifiable field (`doi`, `identifier`, `id`, `url`, `pmid`, `pmcid` or `accession`) becomes a standard `McpRecord` — identifier, title, URL, one synthesized citation, and the original entry as `structuredData` — so the audit ledger’s `resultCount` reflects what the provider returned. Entries with no identifiable field are left out, and a payload with no `records` array still normalizes to empty `records`; the adapter never interprets free text or links as scientific evidence or download candidates.
+The interface above is Node's normalized result, not a wire format required from arbitrary custom servers. The generic adapter places MCP `content` and optional `structuredContent` in `data` and marks the result `untrusted: true`. When a tool’s payload carries a `structuredContent.records` array, each entry whose identifier field (`doi`, `identifier`, `id`, `url`, `pmid`, `pmcid` or `accession`) holds a non-empty string or a finite number becomes a standard `McpRecord` — identifier, title, URL, one synthesized citation, and the original entry as `structuredData` — so the audit ledger’s `resultCount` reflects what the provider returned. Entries with no identifiable field are left out, and a payload with no `records` array still normalizes to empty `records`; the adapter never interprets free text or links as scientific evidence or download candidates.
 
 ### 3.1 Failure contract
 
-A failed call remains `isError: true`; it never enters success normalization or caching. Bundled servers attach `structuredContent` with `ok: false`, `version: 1`, `kind` (`http` or `transport`), `failureKind`, `records: []` and `untrusted: true`. Optional facts include `statusCode`, origin-only `endpoint`, `failureScope`, `retryAfterMs`, `exception`, `phase` and timeout-only `budgetS`. The invocation supplies the authoritative `sourceId` and `toolId`; `attempts[].failure` retains the typed cause and the raw-response CAS blob retains the sanitized content blocks and structured payload.
+A failed call remains `isError: true`; it never enters success normalization or caching. Bundled servers attach `structuredContent` with `ok: false`, `version: 1`, `kind` (`http` or `transport`), `failureKind`, `records: []` and `untrusted: true`. Optional facts include `statusCode`, origin-only `endpoint`, `method`, `failureScope`, `retryAfterMs`, `exception`, `phase` and timeout-only `budgetS` (the budget that actually limited the call, in seconds: the configured per-call ceiling, or the smaller remaining invocation deadline when the deadline or a retry narrowed it). The invocation supplies the authoritative `sourceId` and `toolId`; `attempts[].failure` retains the typed cause and the raw-response CAS blob retains the sanitized content blocks and structured payload.
 
 Structured facts take priority over legacy markers and prose for classification, retry timing, HTTP attribution and error codes. Legacy markers and then text classification remain fallbacks when no structured envelope is supplied. Transport faults do not acquire an HTTP `upstream` entry. Error text remains available to the Agent.
 
@@ -60,15 +60,14 @@ Custom access reuses the Registry, Catalog, Broker, and Node MCP client. It does
 
 | Component | Responsibility |
 |---|---|
-| `McpServerSettings.tsx` / `McpAuthorization.tsx` | Configuration, import, enablement, connection state, and authorization interaction |
-| `McpInspector.tsx` | Manual tool calls in a selected Session, with raw and normalized results |
+| `views/settings/system/McpServers.tsx` / `views/settings/McpServerDetails.tsx` | Configuration, import, enablement, connection state, and authorization interaction |
 | `http/custom-mcp.ts` | Management, test, Inspector, and OAuth HTTP entry points |
 | `mcp/custom-servers.ts` | Validation, encrypted persistence, serialized mutations, and dynamic Source registration |
 | `mcp/custom-adapter.ts` | Tool identity, input schemas, generic result adaptation, and governance policies |
 | `mcp/oauth.ts` | OAuth discovery, authorization, credential storage, refresh, and invalidation |
 | `mcp/node-client.ts` | STDIO / HTTP / SSE connections, discovery, and protocol calls |
 
-Frontend files are under `apps/web/src/`; HTTP and MCP backend files are under `services/api/src/`. Shared configuration and result types live in `packages/schema/src/custom-mcp.ts`.
+Frontend files are under `apps/desktop/src/`; HTTP and MCP backend files are under `services/api/src/`. Shared configuration and result types live in `packages/schema/src/custom-mcp.ts`.
 
 ```text
 Save -> CustomMcpServers -> encrypted file + Registry -> Catalog discovery
@@ -206,15 +205,17 @@ Failure is a structured Tool Result with code, bounded message, retryability, at
 
 ## 8. Permission and audit
 
-Session approval mode is `always_allow` or default `ask_for_dangerous`. Dangerous actions create independent requests:
+Session approval mode is `auto`, `always_allow`, or default `ask_for_dangerous`. Dangerous actions create independent requests:
 
 - `allow_once` authorizes only that action and creates no Grant.
 - `allow_matching` creates a Session Grant for normalized action/resource and atomically releases matching pending actions; later matches reuse it.
-- `deny` rejects only that action.
+- `deny` refuses that capability — the pair of `action` and `resource` — for the rest of the turn. A later request for the same capability is refused without a new card, and the refusal the agent receives says the capability is refused for the turn and not to retry it with another tool (#1599). Allowing something later in that run starts the turn clean: the record is dropped and the capability is asked again. A different resource of the same action is a separate question, and so is the next turn.
 
-`always_allow` authorizes directly without wildcard/once Grants. Every allow, deny, or existing-grant hit appends a single-use `PermissionAuthorization`; reusable/revocable capability belongs to `PermissionGrant`. ArtifactPlan/Job and McpInvocation reference the authorization. Legacy `permissionGrantId` is read-only compatibility.
+This record belongs to the native permission runtime (`packages/governance/src/permission-runtime.ts`). A JiuwenSwarm approval question reaches the store directly (`requestApproval` in `services/api/src/runs/index.ts`) and does not enter it, so on that backend whether the same capability is asked again is JiuwenSwarm's own rule rather than this one.
 
-Human wait pauses the corresponding main/child run deadline (`beginExternalWait`). Decisions are independent. Disconnect/run end cancels remaining pending requests. Switching to always-allow rotates the permission epoch and wakes each current pending action. Plans are only recorded progress; there is no plan approval API/gate.
+`always_allow` authorizes directly without wildcard/once Grants. `auto` evaluates each action with the deterministic policy in `packages/governance/src/auto-approval-policy.ts` before any Grant: a read-only action is allowed with a `source: "auto"` authorization carrying the policy `reason` and no card; every other action falls through to a Grant or a request. A high-risk match, and every target decision the policy could not prove safe (path outside the workspace, sensitive path, unresolved symlink, glob, directory search, hidden recursion, opaque wrapper, truncated command), skips Grants and always asks. Auto writes no Grant, so switching back to Ask does not inherit its decisions. Remote shell/Python requests ask rather than being judged against the local workspace. Every allow, deny, or existing-grant hit appends a single-use `PermissionAuthorization`; reusable/revocable capability belongs to `PermissionGrant`. ArtifactPlan/Job and McpInvocation reference the authorization. Legacy `permissionGrantId` is read-only compatibility.
+
+Human wait pauses the corresponding main/child run deadline (`beginExternalWait`). A decision answers the request it was made for; a refusal additionally stays in force for the turn until a later allow in that run starts it clean. Disconnect/run end cancels remaining pending requests. Switching to always-allow rotates the permission epoch and wakes each current pending action; a new turn starts with no refusals in force. Plans are only recorded progress; there is no plan approval API/gate.
 
 ## 9. Lifecycle
 
@@ -241,7 +242,7 @@ Source Catalog exposes list/reload/detail/status/tools. Session invocation route
 
 Existing Session Invocation endpoints can query past Agent and Inspector calls.
 
-Decision values are `allow_once|allow_matching|deny`; mode values are `ask_for_dangerous|always_allow`. A short-lived historical `never_ask` value migrates to `always_allow`. Agent tools create/wait for jobs; HTTP is for audit, human authorization, and UI, not a one-step bypass of download/extract semantics.
+Decision values are `allow_once|allow_matching|deny`; mode values are `ask_for_dangerous|always_allow|auto`. A short-lived historical `never_ask` value migrates to `always_allow`. Agent tools create/wait for jobs; HTTP is for audit, human authorization, and UI, not a one-step bypass of download/extract semantics.
 
 ## 12. Test requirements
 
@@ -256,7 +257,7 @@ Custom access additionally requires coverage of:
 - OAuth callback replay, expiry, cancellation, refresh, and configuration changes.
 - Both env and header secret editing: unchanged preservation, blocked rename, successful re-entry, restoring the original name, and explicit clearing.
 
-Existing custom MCP test entry points are `services/api/src/mcp/custom-servers.test.ts`, `oauth.test.ts`, `node-client.test.ts`, `apps/web/tests/McpSecretFields.test.tsx`, and `test/journey-custom-mcp.spec.ts`, `journey-mcp-oauth.spec.ts`, `journey-mcp-secret-edit.spec.ts`.
+Existing custom MCP test entry points are `services/api/src/mcp/custom-servers.test.ts`, `oauth.test.ts`, `node-client.test.ts`, `apps/desktop/tests/mcp-discovery-refresh.test.tsx`, and the Desktop E2E specs `mcp-controls.spec.ts`, `mcp-catalog.spec.ts`, `mcp-import.spec.ts`, `system-mcp-secrets.spec.ts`, and `system-mcp-oauth.spec.ts`.
 
 Local fixtures validate protocol and product behavior, not interoperability with every real third-party service. Real-provider smoke tests remain outside default offline unit tests.
 
@@ -272,8 +273,8 @@ Complete resources/prompts browsing, per-tool enablement settings, and custom co
 
 ## 14. UI
 
-The built-in scientific UI provides basic candidates, job state, cancel/retry, and invocation count. Scientific query/download is Agent-driven and legacy Connector search/import is removed. Settings additionally provide custom server management, tool details, and Inspector, but not a complete Source/Invocation/ExtractionJob management UI. Permission cards expose Allow once, Allow same type, and Deny; Sessions expose Always allow.
+The built-in scientific UI provides basic candidates, job state, cancel/retry, and invocation count. Scientific query/download is Agent-driven and legacy Connector search/import is removed. The **MCP** page additionally provides custom server management, source details, and tool details. Permission cards expose **Allow once**, **Allow this kind**, and **Deny**; the composer's **Permission mode** offers **Ask for approval**, **Auto approve**, and **Full access**.
 
-Custom server details start collapsed and expose schemas, connection details, authorization status, and access to Inspector when expanded. Enablement applies to the entire server; timeout is always required. See section 5.3 for secret preservation and re-entry rules.
+Custom server details start collapsed and expose schemas, connection details, and authorization status when expanded. Enablement applies to the entire server; timeout is always required. See section 5.3 for secret preservation and re-entry rules.
 
-Inspector displays success/failure, duration, raw and normalized results, and a copyable invocation ID for each call. See section 5.4 for invocation and cancellation semantics.
+The Inspector API returns success/failure, duration, raw and normalized results, and an invocation ID for each call. See section 5.4 for invocation and cancellation semantics.

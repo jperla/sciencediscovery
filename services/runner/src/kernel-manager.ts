@@ -28,17 +28,21 @@ import {
 } from "@sciencediscovery/schema";
 
 import { EnvironmentStore } from "./environment-store.js";
+import { resolveRunnerCpuAffinity, type ResolvedCpuAffinity } from "./cpu-affinity.js";
 import type { EgressGatewayRegistry } from "./egress-gateway.js";
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_MAX_WORKSPACE_BYTES,
   assertSandboxWorkspaceLinks,
+  assertSingleWorkspaceMount,
   RESOURCE_LIMIT_MODE,
   RUNNER_VERSION,
   environmentPrefixBindArguments,
   executorSandboxKind,
   executionTimeoutMs,
   hostInterpreterMaskArguments,
+  directoryMountsKeyOf,
+  resolveDirectoryMounts,
   resolveHostRuntimeSupport,
   prepareSandboxEgress,
   prepareSandboxLaunch,
@@ -47,17 +51,23 @@ import {
   resolveQuotaBytes,
   seccompVariantFor,
   sandboxCommandPath,
+  sandboxPathEntries,
   spawnSandboxProcess,
   killSandboxProcess,
   truncateToBudget,
+  authorizedWorkspaceRoots,
+  effectiveWorkspaceQuota,
   validatedWorkspace,
   workspaceBindArguments,
   workspaceQuotaExceededMessage,
-  workspaceQuotaPrecheckMessage,
+  settleWorkspace,
+  workspaceLimitFor,
+  workspaceRecoveryLimitMessage,
   workspaceSnapshot,
   workspaceUsageBytes,
   type SandboxLaunch,
   type SandboxSkillRoots,
+  type ValidatedDirectoryMount,
 } from "./executor.js";
 import { agentExecutionKey, KeyedTaskQueue } from "./agent-execution.js";
 import type { SessionEnvProfile } from "./session-env-profile.js";
@@ -135,6 +145,8 @@ class ManagedKernel {
     readonly workspaceRoot: string,
     readonly readOnlyWorkspaceRoot: string | undefined,
     readonly skillPackagesRoot: string | undefined,
+    /** D1: joined read-only host-directory mounts this kernel was started with. */
+    readonly directoryMountsKey: string,
     private idleTimeoutMs: number,
     private readonly onIdle: (kernel: ManagedKernel) => void,
     private readonly onUnexpectedExit: (kernel: ManagedKernel, reason: string) => void,
@@ -284,6 +296,8 @@ export interface KernelManagerConfig {
   idleTimeoutMs?: number;
   maxOutputBytes?: number;
   maxWorkspaceBytes?: number;
+  maxCpuCores?: number;
+  cpuCoreIds?: number[];
 }
 
 export class KernelManager {
@@ -321,17 +335,20 @@ export class KernelManager {
       language,
     ]);
     const runtime = this.environmentStore.resolveRuntime(request.environmentRevisionId, language);
-    const runtimeKey = JSON.stringify([
-      request.permissionEpoch.sessionId,
-      request.agentId,
-      language,
-      runtime.revision.id,
-      request.permissionEpoch.id,
-    ]);
-    return await this.executionQueue.run(
-      queueKey,
-      () => this.executeSerialized(request, runtime.prefixPath, runtime.revision.id, language, runtimeKey, signal),
-    );
+    return await this.executionQueue.run(queueKey, async () => {
+      // Resolve affinity inside the queue so asynchronous host reads cannot
+      // reorder concurrent calls before serialization.
+      const cpuAffinity = await resolveRunnerCpuAffinity(request, this.config);
+      const runtimeKey = JSON.stringify([
+        request.permissionEpoch.sessionId,
+        request.agentId,
+        language,
+        runtime.revision.id,
+        request.permissionEpoch.id,
+        cpuAffinity?.cpuAffinity ?? "unlimited",
+      ]);
+      return await this.executeSerialized(request, runtime.prefixPath, runtime.revision.id, language, runtimeKey, signal, cpuAffinity);
+    });
   }
 
   private async executeSerialized(
@@ -341,35 +358,38 @@ export class KernelManager {
     language: ScientificLanguage,
     key: string,
     signal?: AbortSignal,
+    cpuAffinity?: ResolvedCpuAffinity,
   ): Promise<PythonExecutionResult> {
     if ((request.kernelMode ?? "ephemeral") !== "persistent") throw new Error("Kernel manager requires persistent mode");
     if (request.permissionEpoch.executeGrantScope === "once") {
       throw new Error("Persistent kernels are not allowed for once-scoped execute grants");
     }
     const networkAccess = epochSandboxNetworkAccess(request.permissionEpoch);
-    if (request.permissionEpoch.mounts.length !== 1
-      || request.permissionEpoch.mounts[0]?.source !== "workspace"
-      || request.permissionEpoch.mounts[0]?.mode !== "read-write") {
-      throw new Error("Persistent kernels accept exactly one read-write workspace mount");
+    assertSingleWorkspaceMount(request.permissionEpoch, "Persistent kernels");
+    if (request.directoryMounts?.length) {
+      throw new Error("One-use directory authorizations are not supported on persistent kernels; pass the mounts via the Permission Epoch or use ephemeral mode");
     }
-    const workspaceRoot = await validatedWorkspace(this.config.dataDir, request.workspaceRoot, this.config.extraWorkspaceRoots);
+    // D1: a persistent kernel is a resident sandbox; its mount set is fixed
+    // at start, from the epoch snapshot only.
+    const directoryMounts = await resolveDirectoryMounts(this.config.dataDir, request);
+    const directoryMountsKey = directoryMountsKeyOf(directoryMounts);
+    const workspaceRoot = await validatedWorkspace(this.config.dataDir, request.workspaceRoot, authorizedWorkspaceRoots(this.config, request));
     const readOnlyWorkspaceRoot = request.readOnlyWorkspaceRoot
-      ? await validatedWorkspace(this.config.dataDir, request.readOnlyWorkspaceRoot, this.config.extraWorkspaceRoots)
+      ? await validatedWorkspace(this.config.dataDir, request.readOnlyWorkspaceRoot, authorizedWorkspaceRoots(this.config, request))
       : undefined;
     const skillRoots = await resolveSandboxSkillRoots(this.config.dataDir, workspaceRoot, request.skillPackagesRoot);
-    const maxWorkspaceBytes = resolveQuotaBytes(
+    const maxWorkspaceBytes = effectiveWorkspaceQuota(resolveQuotaBytes(
       request.maxWorkspaceBytes,
       this.config.maxWorkspaceBytes ?? DEFAULT_MAX_WORKSPACE_BYTES,
       "maxWorkspaceBytes",
-    );
+    ), request);
     const maxOutputBytes = resolveQuotaBytes(
       request.maxOutputBytes,
       this.config.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
       "maxOutputBytes",
     );
-    if (maxWorkspaceBytes > 0 && await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-      throw new Error(workspaceQuotaPrecheckMessage(maxWorkspaceBytes));
-    }
+    // A workspace already over its quota is admitted with its current size as the limit (#2279).
+    const workspaceLimit = await workspaceLimitFor(this.config.dataDir, workspaceRoot, maxWorkspaceBytes);
 
     const lostStateKey = JSON.stringify([request.permissionEpoch.sessionId, request.agentId, language]);
     for (const [existingKey, existing] of this.kernels) {
@@ -412,11 +432,14 @@ export class KernelManager {
         readOnlyWorkspaceRoot,
         skillRoots,
         networkAccess,
+        directoryMounts,
+        cpuAffinity,
       );
       this.kernels.set(key, kernel);
     } else if (kernel.workspaceRoot !== workspaceRoot
       || kernel.readOnlyWorkspaceRoot !== readOnlyWorkspaceRoot
-      || kernel.skillPackagesRoot !== skillRoots?.packagesRoot) {
+      || kernel.skillPackagesRoot !== skillRoots?.packagesRoot
+      || kernel.directoryMountsKey !== directoryMountsKey) {
       throw new Error("Persistent kernel Session-Agent identity cannot be reused with different workspace mounts");
     }
 
@@ -424,12 +447,16 @@ export class KernelManager {
     const before = await workspaceSnapshot(workspaceRoot);
     const startedAt = new Date().toISOString();
     let checkingQuota = false;
-    const quotaTimer = maxWorkspaceBytes > 0
+    const quotaTimer = workspaceLimit.whileRunning > 0
       ? setInterval(() => {
           if (checkingQuota) return;
           checkingQuota = true;
           void workspaceUsageBytes(workspaceRoot).then((bytes) => {
-            if (bytes > maxWorkspaceBytes) void kernel!.stop(workspaceQuotaExceededMessage(maxWorkspaceBytes));
+            if (bytes > workspaceLimit.whileRunning) {
+              void kernel!.stop(workspaceLimit.recovery
+                ? workspaceRecoveryLimitMessage(workspaceLimit.ceiling, 0, false)
+                : workspaceQuotaExceededMessage(workspaceLimit.ceiling));
+            }
           }).finally(() => { checkingQuota = false; });
         }, 100)
       : undefined;
@@ -442,12 +469,14 @@ export class KernelManager {
         maxOutputBytes,
         signal,
       );
+    } catch (error) {
+      // A recovery execution that was stopped must not keep what it created either.
+      await settleWorkspace(this.config.dataDir, workspaceRoot, workspaceLimit).catch(() => undefined);
+      throw error;
     } finally {
       if (quotaTimer) clearInterval(quotaTimer);
     }
-    if (maxWorkspaceBytes > 0 && await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-      throw new Error(workspaceQuotaExceededMessage(maxWorkspaceBytes));
-    }
+    await settleWorkspace(this.config.dataDir, workspaceRoot, workspaceLimit);
     const after = await workspaceSnapshot(workspaceRoot);
     const createdFiles = [...after.keys()].filter((path) => !before.has(path)).toSorted();
     const modifiedFiles = [...after.entries()]
@@ -456,6 +485,9 @@ export class KernelManager {
       .toSorted();
     return {
       cgroupMode: RESOURCE_LIMIT_MODE,
+      ...(kernel.launch.cpuAffinity !== undefined
+        ? { assignedCpuCores: kernel.launch.assignedCpuCores, cpuAffinity: kernel.launch.cpuAffinity }
+        : {}),
       createdFiles,
       environmentRevisionId,
       environmentVariables: response.env ?? kernel.launch.env,
@@ -476,9 +508,9 @@ export class KernelManager {
       startedAt,
       stderr: response.stderr,
       stdout: response.stdout,
-      workingDirectory: response.cwd
-        ? (kernel.launch.toLogicalPath?.(response.cwd) ?? response.cwd)
-        : kernel.launch.chdir,
+      // A kernel that reported no cwd is placed where it was launched, which
+      // under Seatbelt is the host directory (#2071), not the logical path.
+      workingDirectory: response.cwd ?? kernel.launch.hostCwd ?? kernel.launch.chdir,
     };
   }
 
@@ -547,6 +579,8 @@ export class KernelManager {
     readOnlyWorkspaceRoot: string | undefined,
     skillRoots: SandboxSkillRoots | undefined,
     networkAccess: SandboxNetworkAccess,
+    directoryMounts: ValidatedDirectoryMount[],
+    cpuAffinity?: ResolvedCpuAffinity,
   ): Promise<ManagedKernel> {
     const id = `kernel-${randomUUID()}`;
     const linuxInterpreter = `/opt/science-env/bin/${language === "python" ? "python" : "R"}`;
@@ -568,6 +602,9 @@ export class KernelManager {
     }
     const launch = await prepareSandboxLaunch(this.config, {
       chdir: await resolveProfileChdir(envProfile, workspaceBinds, workspaceRoot, readOnlyWorkspaceRoot),
+      cpuAffinity: cpuAffinity?.cpuAffinity,
+      assignedCpuCores: cpuAffinity?.assignedCpuCores,
+      directoryBinds: directoryMounts,
       egress: await prepareSandboxEgress(this.config.dataDir, networkAccess, this.gateways, sandbox, request.sandboxEgressProxy),
       environmentBinds: environmentPrefixBindArguments(prefixPath),
       environmentPaths: [prefixPath],
@@ -575,10 +612,13 @@ export class KernelManager {
       hostInterpreterMasks,
       hostRuntimeSupport,
       language,
-      pathEnv: sandbox === "seatbelt" ? `${resolve(prefixPath, "bin")}:/usr/bin:/bin` : "/opt/science-env/bin:/usr/bin",
+      pathEnv: sandbox === "seatbelt"
+        ? [resolve(prefixPath, "bin"), ...sandboxPathEntries(sandbox)].join(":")
+        : "/opt/science-env/bin:/usr/bin",
       readOnlyWorkspaceRoot,
       skillRoots,
       workspaceBindArgs: workspaceBinds.args,
+      workspaceMount: workspaceBinds.chdir,
       workspaceRoot,
     });
     const commandArguments = [
@@ -627,6 +667,7 @@ export class KernelManager {
       workspaceRoot,
       readOnlyWorkspaceRoot,
       skillRoots?.packagesRoot,
+      directoryMountsKeyOf(directoryMounts),
       idleTimeoutMs,
       (kernel) => {
         const reason = `Persistent kernel idle timeout after ${kernel.configuredIdleTimeoutMs} ms`;

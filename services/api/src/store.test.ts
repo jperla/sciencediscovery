@@ -41,12 +41,42 @@ import {
 import {
   SessionStore,
   SessionStoreHttpError,
+  isAwaitingQueueSlot,
+  isConsumedRun,
+  isDeliveredRun,
+  isRunnableQueuedRun,
+  isSchedulableRun,
 } from "./store.js";
 import { listWorkspaceFiles, workspaceFileProvenance } from "./artifacts/index.js";
 import { API_TEST_CATALOG_RECORDS, installApiTestModelCatalog } from "./model-catalog.fixture.js";
 import { generateSshKeyPair } from "@sciencediscovery/executor";
 import { encryptModelApiToken } from "./store/secrets.js";
 import { normalizeMemoryGraphSettings } from "./store/settings.js";
+import { resolveRunModelFacts } from "./runs/index.js";
+
+test("Runner recovery policy is opt-in, validated and persisted independently of runtime settings", async t => {
+  const root = resolve(process.cwd(), ".tmp/r", `recovery-${randomUUID()}`);
+  const store = new SessionStore(root); await store.load();
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  const project = await store.createProject("Recovery policy");
+  const session = await store.createSession(project.id, "Default", {}, {}, { allowUnconfiguredModel: true });
+  assert.equal(session.runnerRecovery, undefined);
+  const asked = await store.createSession(project.id, "Interactive", {}, { runnerRecovery: "ask" }, { allowUnconfiguredModel: true });
+  assert.equal(asked.runnerRecovery, "ask");
+  const before = structuredClone(session.settingsOverrides);
+  await store.updateSession(session.id, { runnerRecovery: "ask" });
+  assert.deepEqual(session.settingsOverrides, before);
+  const invalid = JSON.parse('{"runnerRecovery":"automatic"}');
+  await assert.rejects(store.updateSession(session.id, invalid), /Invalid Runner recovery policy/);
+  await assert.rejects(store.createSession(project.id, "Invalid", {}, invalid, { allowUnconfiguredModel: true }), /Invalid Runner recovery policy/);
+  assert.equal(store.getSession(session.id)?.runnerRecovery, "ask", "rejection preserves the saved policy");
+  const reopened = new SessionStore(root); await reopened.load();
+  t.after(() => reopened.close());
+  assert.equal(reopened.getSession(session.id)?.runnerRecovery, "ask");
+  assert.equal(reopened.getSession(asked.id)?.runnerRecovery, "ask");
+  await reopened.updateSession(session.id, { runnerRecovery: "fail" });
+  assert.equal(reopened.getSession(session.id)?.runnerRecovery, "fail");
+});
 
 test("CFG connector proposals require a user decision and preserve inherited connectors", async (context) => {
   const root = resolve(process.cwd(), ".tmp", `connector-configuration-${randomUUID()}`);
@@ -93,10 +123,11 @@ test("shutdown drains an in-flight array write before the data directory goes aw
   const session = await store.createSession(project.id, "One", {}, {}, { allowUnconfiguredModel: true });
   // Gate the window that actually races teardown - inside the write, between
   // writing the temp file and renaming it - and drive it through a DIRECT
-  // writeArray caller (`appendMessage`), not a mutateArray one: the direct
-  // callers are the majority of array writers and a queue keyed on the mutating
-  // caller would miss every one of them.
+  // writeArray caller, not a mutateArray one. appendMessage now serializes its
+  // complete mutation, so call the direct writer explicitly to keep this drain
+  // test exercising writers outside the mutating-caller queue.
   const store$ = store as unknown as {
+    writeArray(path: string, values: unknown[]): Promise<void>;
     writeArrayFile(path: string, values: unknown[]): Promise<void>;
     whenWritesSettle(timeoutMs?: number): Promise<boolean>;
     arrayMutationQueues: Map<string, Promise<void>>;
@@ -107,7 +138,7 @@ test("shutdown drains an in-flight array write before the data directory goes aw
   let release!: () => void;
   const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
   store$.writeArrayFile = async (path, values) => { entered(); await gate; return writeArrayFile(path, values); };
-  const pending = store.appendMessage(session.id, "user", "hello");
+  const pending = store$.writeArray(resolve(tempRoot, "messages", `${session.id}.json`), []);
   await inWrite;
   assert.equal(store$.arrayMutationQueues.size, 0, "a direct caller registers nothing in the mutating-caller queue");
   let settled = false;
@@ -194,7 +225,7 @@ test("CFG connector confirmation creates one durable continuation of the source 
   const store = new SessionStore(root); await store.load();
   const project = await store.createProject("Configuration continuation");
   const session = await store.createSession(project.id, "Task", {}, {}, { allowUnconfiguredModel: true });
-  const source = await store.createSessionRun({ sessionId: session.id, prompt: "Search PubMed and summarize", settingsSnapshot: store.resolveRuntimeSettings(session.id).effective });
+  const source = await store.createSessionRun({ sessionId: session.id, prompt: "Search PubMed and summarize", settingsSnapshot: store.resolveRuntimeSettings(session.id).effective, uiLocale: "zh-CN" });
   await store.updateSessionRunStatus(session.id, source.id, "interrupted");
   const request = store.proposeConnectorConfiguration({ sessionId: session.id, runId: source.id,
     connectorId: "pubmed", connectorName: "PubMed", reason: "CONNECTOR_REQUIRED_FOR_TASK" });
@@ -205,6 +236,7 @@ test("CFG connector confirmation creates one durable continuation of the source 
   ]);
   assert.equal(first?.id, repeated?.id);
   assert.equal(first?.configurationContinuation?.sourceRunId, source.id);
+  assert.equal(first?.uiLocale, "zh-CN", "the continuation keeps the source run's interface locale");
   assert.deepEqual(first?.settingsSnapshot.enabledConnectorIds,
     [...new Set([...source.settingsSnapshot.enabledConnectorIds, "pubmed"])],
     "the continuation retains the frozen source connectors and adds only the approved one");
@@ -313,7 +345,7 @@ interface PersistedCatalog {
   reviewerSpecialistDefaultOnMigrated?: boolean;
   subagents: Array<Record<string, unknown>>;
   sessions: Array<{
-    approvalMode: "always_allow" | "ask_for_dangerous";
+    approvalMode: "always_allow" | "ask_for_dangerous" | "auto";
     id: string;
     modelId?: string;
     permissionEpochId: string;
@@ -344,6 +376,33 @@ test("remote environment audit revisions never replace the local catalog or disa
   for (const id of ["rev-local", "rev-local-next", "rev-remote"]) {
     assert.ok(store.listEnvironmentRevisions().some((entry) => entry.id === id));
   }
+});
+
+test("default external environment only accepts external records and clears when it disappears", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `default-external-${Date.now()}-${process.pid}`);
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const now = new Date().toISOString();
+  const managed = { createdAt: now, currentRevisionId: "rev-local", id: "starter-python", kind: "starter", language: "python", name: "base", updatedAt: now } as Environment;
+  const external = {
+    createdAt: now, currentRevisionId: "external-rev-1", id: "external-1", kind: "external",
+    language: "python", name: "sci", status: "ready", updatedAt: now,
+  } as Environment;
+  await store.replaceScientificEnvironmentCatalog([managed, external], []);
+
+  await store.setDefaultExternalEnvironmentId("external-1");
+  assert.equal(store.getDefaultExternalEnvironmentId(), "external-1");
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getDefaultExternalEnvironmentId(), "external-1", "the default survives a restart");
+  await assert.rejects(
+    () => store.setDefaultExternalEnvironmentId("starter-python"),
+    /must be an external environment/,
+  );
+
+  await store.replaceScientificEnvironmentCatalog([managed], []);
+  assert.equal(store.getDefaultExternalEnvironmentId(), undefined, "a removed environment cannot stay the default");
 });
 
 test("server-generated Artifacts reject non-server versions with the same logical name", async (context) => {
@@ -1262,10 +1321,13 @@ test("SessionStore persists the global Reviewer switch and per-Session automatic
   await store.load();
   assert.deepEqual(store.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "record" });
 
-  await store.updateReviewerSpecialistSettings({ enabled: true, feedbackPolicy: "suggest" });
-  assert.deepEqual(store.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "suggest" });
+  await assert.rejects(
+    store.updateReviewerSpecialistSettings({ enabled: true, feedbackPolicy: "suggest" }),
+    /feedback policy is read-only; completed reviews always use record/,
+  );
+  assert.deepEqual(store.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "record" });
   assert.equal((await readPersistedCatalog(tempRoot)).reviewerSpecialistEnabled, true);
-  assert.equal((await readPersistedCatalog(tempRoot)).reviewerSpecialistFeedbackPolicy, "suggest");
+  assert.equal((await readPersistedCatalog(tempRoot)).reviewerSpecialistFeedbackPolicy, "record");
   const project = await store.createProject("Reviewer settings");
   const session = await store.createSession(project.id, "Quick by default", {}, {}, { allowUnconfiguredModel: true });
   assert.deepEqual(store.getSessionReviewerSpecialistSettings(session.id), {
@@ -1286,13 +1348,13 @@ test("SessionStore persists the global Reviewer switch and per-Session automatic
 
   const reopened = new SessionStore(tempRoot);
   await reopened.load();
-  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "suggest" });
+  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "record" });
   assert.deepEqual(reopened.getSessionReviewerSpecialistSettings(session.id), {
     automaticReviewEnabled: false,
     level: "deep",
   });
   await reopened.updateReviewerSpecialistSettings({ enabled: false });
-  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: false, feedbackPolicy: "suggest" });
+  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: false, feedbackPolicy: "record" });
   const disabledReload = new SessionStore(tempRoot);
   await disabledReload.load();
   assert.equal(disabledReload.getReviewerSpecialistSettings().enabled, false);
@@ -1308,6 +1370,31 @@ test("SessionStore persists the global Reviewer switch and per-Session automatic
     store.updateReviewerSpecialistSettings({ enabled: true, feedbackPolicy: "unsafe" }),
     /feedback policy must be record, explain, suggest, or repair/,
   );
+  store.close(); reopened.close(); disabledReload.close();
+});
+
+test("legacy Reviewer feedback policy stays readable but cannot be changed", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `reviewer-legacy-policy-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const catalog = await readPersistedCatalog(tempRoot);
+  catalog.reviewerSpecialistFeedbackPolicy = "suggest";
+  const database = new DatabaseSync(resolve(tempRoot, "catalog.sqlite"));
+  database.prepare("UPDATE catalog_state SET json = ? WHERE id = 1").run(JSON.stringify(catalog));
+  database.close();
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "suggest" });
+  await assert.rejects(
+    reopened.updateReviewerSpecialistSettings({ enabled: true, feedbackPolicy: "repair" }),
+    /feedback policy is read-only; completed reviews always use record/,
+  );
+  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "suggest" });
+  await reopened.updateReviewerSpecialistSettings({ enabled: true, feedbackPolicy: "suggest" });
+  assert.deepEqual(reopened.getReviewerSpecialistSettings(), { enabled: true, feedbackPolicy: "suggest" });
+  reopened.close(); store.close();
 });
 
 test("catalogs without a Reviewer switch enable automatic review on migration", async (context) => {
@@ -2531,6 +2618,48 @@ test("SessionStore keeps a model's probe limit across edits and reloads", async 
   assert.equal(reopened.getModel(model.id)?.connectivityTimeoutMs, 60_000);
 });
 
+test("SessionStore keeps the last probe result without moving the profile revision", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-model-probe-result-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    baseUrl: "https://models.example.test/v1",
+    model: "science-model",
+    name: "Science model",
+  });
+  const record = {
+    category: "timeout" as const,
+    destination: { apiProtocol: "openai-chat-completions" as const, apiVariant: "openai" as const, baseUrl: model.baseUrl },
+    latencyMs: 300,
+    message: "The probe timed out",
+    ok: false,
+    testedAt: "2026-12-07T00:00:00.000Z",
+    timeoutMs: 300,
+  };
+  await store.recordModelConnectivityTest(model.id, record);
+  assert.deepEqual(store.getModel(model.id)?.lastConnectivityTest, record);
+  // The settings page still holds this revision; bumping it would make the
+  // next click answer 409 "the destination changed".
+  assert.equal(store.getModel(model.id)?.updatedAt, model.updatedAt);
+
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.deepEqual(reopened.getModel(model.id)?.lastConnectivityTest, record);
+  await reopened.updateModel(model.id, {
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: "Renamed science model",
+    vision: false,
+  });
+  assert.deepEqual(reopened.getModel(model.id)?.lastConnectivityTest, record, "editing another field must keep the result");
+
+  await reopened.clearModelConnectivityTest(model.id);
+  assert.equal(reopened.getModel(model.id)?.lastConnectivityTest, undefined);
+});
+
 test("SessionStore persists model protocol settings and migrates legacy defaults", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `catalog-model-protocol-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -2830,6 +2959,7 @@ test("SessionStore migrates legacy runtime settings once and preserves effective
       plugins: "unset",
       enabledConnectorIds: "session",
       enabledSkillLibraries: "unset",
+      externalEnvironmentId: "unset",
       enabledSkillIds: "unset",
       ideaTreeOverride: "unset",
       modelId: "session",
@@ -2960,6 +3090,7 @@ test("SessionStore resolves and persists hierarchical runtime settings", async (
       plugins: "unset",
       enabledConnectorIds: "project",
       enabledSkillLibraries: "unset",
+      externalEnvironmentId: "unset",
       enabledSkillIds: "project",
       ideaTreeOverride: "unset",
       modelId: "project",
@@ -3833,6 +3964,50 @@ test("listSessionArtifactOutputs returns only declared, live Artifact versions f
   assert.throws(() => store.listSessionArtifactOutputs("missing"), /Session not found/);
 });
 
+test("listSessionArtifactDirectory returns all live Artifact versions including uploads in one pass", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `artifact-directory-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(async () => {
+    await rm(tempRoot, { force: true, recursive: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EBUSY") throw error;
+    });
+  });
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const project = await store.createProject("Artifact directory");
+  const first = await store.createSession(project.id, "First", {}, {}, { allowUnconfiguredModel: true });
+  const second = await store.createSession(project.id, "Second", {}, {}, { allowUnconfiguredModel: true });
+  const runOutput = await store.createArtifactVersion({
+    content: { hash: "a".repeat(64), size: 1 }, kind: "dataset", logicalName: "result.csv", mediaType: "text/csv",
+    sessionId: first.id, turnId: "run-first",
+  });
+  const uploadV1 = await store.createArtifactVersion({
+    content: { hash: "b".repeat(64), size: 1 }, kind: "dataset", logicalName: "upload.csv", mediaType: "text/csv",
+    origin: "user_upload", sessionId: first.id,
+  });
+  const uploadV2 = await store.createArtifactVersion({
+    artifactId: uploadV1.artifact.id,
+    baseVersionId: uploadV1.version.id,
+    content: { hash: "c".repeat(64), size: 1 }, kind: "dataset", logicalName: "upload.csv", mediaType: "text/csv",
+    origin: "user_upload", sessionId: first.id,
+  });
+  await store.createArtifactVersion({
+    content: { hash: "d".repeat(64), size: 1 }, forceNewArtifact: true, kind: "dataset", logicalName: "other.csv",
+    mediaType: "text/csv", sessionId: second.id, turnId: "run-second",
+  });
+  const removed = await store.createArtifactVersion({
+    content: { hash: "e".repeat(64), size: 1 }, kind: "dataset", logicalName: "removed.csv", mediaType: "text/csv",
+    origin: "user_upload", sessionId: first.id,
+  });
+  await store.deleteArtifact(project.id, removed.artifact.id);
+
+  assert.deepEqual(
+    store.listSessionArtifactDirectory(first.id).map((item) => item.version.id).sort(),
+    [runOutput.version.id, uploadV1.version.id, uploadV2.version.id].sort(),
+  );
+  assert.throws(() => store.listSessionArtifactDirectory("missing"), /Session not found/);
+});
+
 test("a new Session cannot silently continue another Session's Artifact chain by path", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `artifact-session-conflict-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -3874,6 +4049,15 @@ test("a new Session cannot silently continue another Session's Artifact chain by
       assert.match(error.message, /base_version_id/);
       assert.doesNotMatch(error.message, /base_version_id=""/, "an empty base cannot satisfy the tool schema");
       assert.match(error.message, /new_artifact=true/);
+      // #2406 D5: the two documents come from different Sessions and are not
+      // necessarily the same source, so publishing a new Artifact comes FIRST
+      // and continuing the other Session's chain is only the deliberate
+      // revision answer.
+      assert.match(error.message, /different Sessions?/i, "names the Session boundary");
+      assert.match(error.message, /(?:not necessarily|may not be) the same (?:source|work)|different source/i, "says the documents may come from different sources");
+      const newArtifactIndex = error.message.indexOf("new_artifact=true");
+      const baseIndex = error.message.indexOf("base_version_id=");
+      assert.ok(newArtifactIndex > -1 && baseIndex > newArtifactIndex, "new_artifact=true is recommended before base_version_id");
       return true;
     },
   );
@@ -3973,6 +4157,13 @@ test("a case-only Artifact name is refused instead of aliasing one workspace pat
       assert.match(error.message, new RegExp(existing.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
       assert.match(error.message, /artifact_id/);
       assert.match(error.message, /base_version_id/);
+      // #2406 D5: the usable spelling (or a rename) is the primary answer;
+      // continuing the existing Artifact is only the deliberate revision path.
+      const spellingIndex = error.message.indexOf(`Use the existing spelling ${JSON.stringify(existing.name)}`);
+      const continueIndex = error.message.indexOf("artifact_id");
+      assert.ok(spellingIndex > -1, "names the existing spelling to use");
+      assert.ok(continueIndex > spellingIndex, "continue advice follows the existing-spelling advice");
+      assert.match(error.message, /only (?:when|for|if)[^.]*revis/i, "continue is framed as the deliberate revision choice");
       return true;
     });
   };
@@ -4715,7 +4906,11 @@ test("SessionStore gates privileged actions with Session-scoped matching grants 
   const sameKeyPending = await store.requestPermission(first.id, "code", "workspace-code", "Run shell code");
   assert.equal(sameKeyPending.allowed, false);
   if (sameKeyPending.allowed) throw new Error("Expected an independent pending request");
-  assert.notEqual(sameKeyPending.request.id, pending.request.id, "concurrent actions are reviewed independently");
+  // Two asks for one capability are two records, and each is decided on its own.
+  // A refusal still stays in force for the rest of the turn; that is the governance
+  // runtime’s rule (#1599, packages/governance/src/permission-runtime.ts), not
+  // this store rewriting the request it was not asked about.
+  assert.notEqual(sameKeyPending.request.id, pending.request.id);
   const differentKeyPending = await store.requestPermission(first.id, "connector", "pubmed", "Query PubMed");
   assert.equal(differentKeyPending.allowed, false);
   if (differentKeyPending.allowed) throw new Error("Expected an independent connector request");
@@ -4760,7 +4955,7 @@ test("SessionStore gates privileged actions with Session-scoped matching grants 
   assert.equal(relatedLookup.allowed, true, "matching grants use connector and tool identity, not one accession");
 });
 
-test("SessionStore allow-once leaves matching pending siblings independently decidable", async (context) => {
+test("an allow-once decision covers only the request it was made for", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `catalog-once-siblings-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
   context.after(() => rm(tempRoot, { force: true, recursive: true }));
@@ -4816,7 +5011,7 @@ test("SessionStore allow-once leaves matching pending siblings independently dec
   assert.equal(decision.resolvedRequests.length, 1);
   assert.equal(decision.request.state, "allowed");
   const stillPending = store.getPermissionRequest(sibling.request.id);
-  assert.equal(stillPending?.state, "pending", "Once must not change a live sibling request");
+  assert.equal(stillPending?.state, "pending", "Allow once answers one ask, not the sibling asking the same capability");
   assert.equal(stillPending?.decidedAt, undefined);
   assert.equal(stillPending?.permissionAuthorizationId, undefined);
   const siblingDecision = await store.decidePermissionRequest(sibling.request.id, "allow_once");
@@ -4826,6 +5021,22 @@ test("SessionStore allow-once leaves matching pending siblings independently dec
   assert.equal(store.listPermissionGrants().length, 0);
   assert.equal(store.getPermissionRequest(differentKey.request.id)?.state, "pending");
   assert.equal(store.getPermissionRequest(differentSession.request.id)?.state, "pending");
+  // Refusing is recorded here as this request's own answer, and the record it
+  // leaves is a `user_deny` authorization, not a grant: nothing becomes reusable
+  // by saying no. The part that reads as "for the rest of the turn" is not this
+  // layer's — `packages/governance/src/permission-runtime.ts` refuses later asks
+  // for the same capability without emitting another request, and
+  // `permission-runtime.test.ts` pins that. This case pins what a refusal does to
+  // the store: one record, no sibling rewritten, no grant.
+  const refused = await store.requestPermission(session.id, "code", "workspace-code", "Write the notes file");
+  if (refused.allowed) throw new Error("Expected a pending request to refuse");
+  const refusal = await store.decidePermissionRequest(refused.request.id, "deny");
+  assert.equal(refusal.request.state, "denied");
+  assert.equal(refusal.request.decision, "denied");
+  assert.equal(refusal.authorization.source, "user_deny");
+  assert.equal(refusal.grant, undefined);
+  assert.equal(refusal.authorizations.length, 1, "a refusal authorizes only the ask it answers");
+  assert.equal(store.listPermissionGrants().length, 0, "a refusal creates no grant");
 });
 
 test("SessionStore always-allow bypasses permission cards without leaving reusable grants", async (context) => {
@@ -4871,6 +5082,133 @@ test("SessionStore always-allow bypasses permission cards without leaving reusab
   await store.setApprovalMode(session.id, "ask_for_dangerous");
   const manual = await store.requestPermission(session.id, "connector", "arxiv:search", "Search arXiv again");
   assert.equal(manual.allowed, false, "always-allow authorizations must not leak into ask mode");
+});
+
+test("SessionStore never auto-approves a host-directory grant, even under always-allow", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-directory-card-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "directory-card-test-token",
+    baseUrl: "https://models.example.test/v1",
+    model: "science-model",
+    name: "Directory card test model",
+  });
+  const project = await store.createProject("Directory cards", { modelId: model.id, reviewModelId: model.id });
+  const session = await store.createSession(project.id, "Directory session", {}, { approvalMode: "always_allow" });
+  // A directory action exposes host data to a model-driven caller, so it
+  // belongs with direct_code: a card is always required.
+  const decision = await store.requestPermission(
+    session.id, "directory", "sandbox-directory:abc", "Read-only host directories on local for this Agent run",
+  );
+  assert.equal(decision.allowed, false, "directory must not be auto-approved under always_allow");
+  assert.equal(store.listPermissionAuthorizations(session.id).length, 0, "no silent authorization record either");
+});
+
+test("a matching grant cannot stand in for a never-auto-approve card", async (context) => {
+  // The third way to authorize without a card: a standing grant. The UI hides
+  // "allow matching" for these actions, but the HTTP endpoint accepted it from
+  // any client, and a stale app build still renders the button — so a grant
+  // minted once could auto-allow every later request of that action. The
+  // store refuses to create one and refuses to honour one.
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-matching-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const project = await store.createProject("Matching");
+  const session = await store.createSession(project.id, "Matching", {}, {}, { allowUnconfiguredModel: true });
+  const directory = await store.requestPermission(
+    session.id, "directory", "sandbox-directory:abc", "Read-only host directories on local for this Agent run",
+  );
+  if (directory.allowed) throw new Error("Expected a pending directory card");
+  // The blanket answer is refused outright rather than silently downgraded:
+  // recording allow_once would log a decision the user never made.
+  await assert.rejects(
+    store.decidePermissionRequest(directory.request.id, "allow_matching"),
+    /cannot be allowed for matching requests/,
+  );
+  assert.equal(store.getPermissionRequest(directory.request.id)?.state, "pending", "the card is still waiting");
+  assert.equal(store.listPermissionGrants().filter((grant) => grant.action === "directory").length, 0,
+    "no directory grant was created");
+  // A one-use answer still works, which is the only card answer it can honour.
+  const decided = await store.decidePermissionRequest(directory.request.id, "allow_once");
+  assert.equal(decided.request.state, "allowed");
+  // The answered card is not reused for a later request. Every directory grant
+  // is per-request, so a preflight answer cannot stand in for the next one even
+  // though an ordinary action would inherit it here.
+  const again = await store.requestPermission(
+    session.id, "directory", "sandbox-directory:abc", "Read-only host directories on local for this Agent run",
+  );
+  assert.equal(again.allowed, false, "an answered directory card must not be reused");
+  // Nor does a grant that an older build managed to write into the catalog.
+  // Planted directly because the store now refuses to create one, which is the
+  // other half of the same guarantee.
+  const grantsBefore = store.listPermissionGrants().length;
+  (store as unknown as { catalog: { permissionGrants: Array<Record<string, unknown>> } })
+    .catalog.permissionGrants.push({
+      action: "directory",
+      createdAt: new Date().toISOString(),
+      id: randomUUID(),
+      resource: "sandbox-directory:abc",
+      scope: "session",
+      sessionId: session.id,
+      state: "active",
+    });
+  assert.equal(store.listPermissionGrants().length, grantsBefore + 1);
+  const next = await store.requestPermission(
+    session.id, "directory", "sandbox-directory:abc", "Read-only host directories on local for this Agent run",
+  );
+  assert.equal(next.allowed, false, "a standing directory grant must not skip the card");
+  // direct_code keeps its matching button: that is existing product behaviour
+  // and a real user decision, not the blanket grant a directory card cannot
+  // honour. Pinned here so narrowing the directory rule does not quietly take
+  // the direct-host answer away from every other card.
+  const direct = await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Host command", { executionId: "run" });
+  if (direct.allowed) throw new Error("Expected a pending direct_code card");
+  const matching = await store.decidePermissionRequest(direct.request.id, "allow_matching");
+  assert.equal(matching.request.state, "allowed");
+  assert.equal(matching.grant?.action, "direct_code", "direct_code still mints a matching grant");
+});
+
+test("switching to always-allow leaves a pending host-directory card for the user", async (context) => {
+  // The mode switch is the second of the three card-less paths: flipping to
+  // Full access settles every pending request, and a directory grant that was
+  // waiting must survive it — otherwise the model gets a read authorization
+  // the user never answered a card for, under a control documented as safe.
+  const tempRoot = resolve(process.cwd(), ".tmp", `catalog-directory-mode-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const model = await store.createModel({
+    apiToken: "directory-mode-test-token",
+    baseUrl: "https://models.example.test/v1",
+    model: "science-model",
+    name: "Directory mode test model",
+  });
+  const project = await store.createProject("Directory mode", { modelId: model.id, reviewModelId: model.id });
+  const session = await store.createSession(project.id, "Directory mode session");
+  const directory = await store.requestPermission(
+    session.id, "directory", "sandbox-directory:abc", "Read-only host directories on local for this Agent run",
+  );
+  const code = await store.requestPermission(
+    session.id, "code", "workspace-code", "Run code", { executionId: "execution-code" },
+  );
+  if (directory.allowed || code.allowed) throw new Error("Expected pending permission requests");
+
+  const changed = await store.setApprovalMode(session.id, "always_allow");
+  // Only the ordinary action was settled by the mode change.
+  assert.equal(changed.resolvedPendingRequests.length, 1);
+  assert.equal(changed.resolvedPendingRequests[0]?.action, "code");
+  const stillPending = store.listPermissionRequests(session.id).filter((request) => request.action === "directory");
+  assert.equal(stillPending.length, 1);
+  assert.equal(stillPending[0]?.state, "pending", "the directory card must still be waiting for the user");
+  assert.equal(store.listPermissionAuthorizations(session.id)
+    .filter((authorization) => authorization.action === "directory").length, 0,
+    "no directory authorization may be minted by a mode switch");
 });
 
 test("SessionStore resolves every pending action when always-allow is enabled and cancels orphaned executions", async (context) => {
@@ -5758,6 +6096,84 @@ test("facts the user states for a model are persisted and survive a reopen", asy
   assert.equal(resolveModelFacts({ user: saved.facts }).contextWindow, 262_144);
 });
 
+test("endpoint-listed window facts are persisted with the model until its endpoint changes", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `model-endpoint-facts-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  installApiTestModelCatalog();
+
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const provider = await store.createProvider({ apiToken: "provider-token", presetId: "openai" });
+  const added = await store.materializeProviderModel(provider.id, "gpt-5.5", {
+    endpointFacts: { contextWindow: 65_536, maxOutputTokens: 4_096, vision: true } as never,
+  });
+  assert.deepEqual(added.endpointFacts, { contextWindow: 65_536, maxOutputTokens: 4_096 },
+    "only the endpoint limits are kept, not unrelated listing flags");
+  const resolved = resolveRunModelFacts(added, "openai");
+  assert.equal(resolved.contextWindow, 65_536);
+  assert.equal(resolved.origins.contextWindow, "remote");
+  assert.equal(resolved.maxOutputTokens, 4_096);
+
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.deepEqual(reopened.getModel(added.id)?.endpointFacts, added.endpointFacts,
+    "a restart keeps the endpoint listing snapshot");
+
+  // Re-adding without endpointFacts leaves the saved snapshot alone; stating
+  // invalid limits replaces it with a clean normalised value.
+  const untouched = await reopened.materializeProviderModel(provider.id, "gpt-5.5", {});
+  assert.deepEqual(untouched.endpointFacts, added.endpointFacts);
+  const cleaned = await reopened.materializeProviderModel(provider.id, "gpt-5.5", {
+    endpointFacts: { contextWindow: 0, maxOutputTokens: 8_192 } as never,
+  });
+  assert.deepEqual(cleaned.endpointFacts, { maxOutputTokens: 8_192 });
+
+  // A different endpoint must not inherit the old server's window.
+  await reopened.updateProvider(provider.id, { baseUrl: "https://another.example/v1" });
+  assert.equal(reopened.getModel(added.id)?.endpointFacts, undefined,
+    "changing the provider base URL clears endpoint-listed facts");
+});
+
+test("changing a model id clears endpoint-listed window facts while other edits keep them", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `model-endpoint-facts-model-switch-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  installApiTestModelCatalog();
+
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const provider = await store.createProvider({ apiToken: "provider-token", presetId: "openai" });
+  const added = await store.materializeProviderModel(provider.id, "gpt-5.5", {
+    endpointFacts: { contextWindow: 65_536, maxOutputTokens: 4_096 },
+  });
+  const relabelled = await store.updateModel(added.id, {
+    apiProtocol: added.apiProtocol,
+    baseUrl: added.baseUrl,
+    model: added.model,
+    name: "Relabelled model",
+    vision: false,
+  });
+  assert.deepEqual(relabelled.endpointFacts, { contextWindow: 65_536, maxOutputTokens: 4_096 },
+    "editing metadata keeps the endpoint listing snapshot");
+
+  const switched = await store.updateModel(added.id, {
+    apiProtocol: added.apiProtocol,
+    baseUrl: added.baseUrl,
+    model: "gpt-5.5-switched",
+    name: "Relabelled model",
+    vision: false,
+  });
+  assert.equal(switched.model, "gpt-5.5-switched");
+  assert.equal(switched.endpointFacts, undefined,
+    "a different model id must not inherit the previous model's endpoint limits");
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getModel(added.id)?.endpointFacts, undefined);
+  reopened.close();
+  store.close();
+});
+
 test("refreshing the model catalog does not overwrite what the user stated", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `model-facts-refresh-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
@@ -6344,24 +6760,81 @@ test("an action JiuwenSwarm's permission engine let through is allowed and recor
 });
 
 
-test("direct consent is separate from sandbox Always Allow and matching grants are revocable", async context => {
+test("Always Allow covers host commands, and a matching grant covers the command class", async context => {
   const root = resolve(process.cwd(), ".tmp", `direct-permissions-${Date.now()}-${process.pid}`);
   await mkdir(root, { recursive: true });
   context.after(() => rm(root, { recursive: true, force: true }));
   const store = new SessionStore(root); await store.load();
   const project = await store.createProject("Direct permissions");
   const session = await store.createSession(project.id, "Direct", {}, {}, { allowUnconfiguredModel: true });
-  const request = await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Host command", { executionId: "run" });
-  assert.equal(request.allowed, false);
-  if (request.allowed) throw new Error("Expected consent");
-  await store.setApprovalMode(session.id, "always_allow");
-  assert.equal(store.getPermissionRequest(request.request.id)?.state, "pending");
-  assert.equal((await store.requestPermission(session.id, "code", "workspace-code", "Sandbox")).allowed, true);
-  const decision = await store.decidePermissionRequest(request.request.id, "allow_matching");
-  assert.equal((await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Same scope", { executionId: "run" })).allowed, true);
-  assert.equal((await store.requestPermission(session.id, "direct_code", "direct:scope-b", "Changed scope", { executionId: "run" })).allowed, false);
+  const host = { account: "user:1000:1000", cwd: "", runnerId: "local", target: "machine:instance", workspaceRoot: "/workspace" };
+  const ask = (command: string, resource: string, scope: Partial<typeof host> = {}) => store.requestPermission(
+    session.id, "direct_code", resource, "Host command",
+    { description: { ...host, ...scope, command, kind: "direct-host" }, executionId: "run" },
+  );
+
+  // ask_for_dangerous: the host command asks, and its answer names a class.
+  const first = await ask("gh issue edit 2136", "direct:edit");
+  assert.equal(first.allowed, false);
+  if (first.allowed) throw new Error("Expected consent");
+  const decision = await store.decidePermissionRequest(first.request.id, "allow_matching");
+  assert.match(decision.grant?.resource ?? "", /^direct-class:gh issue edit@[0-9a-f]{16}$/,
+    "the grant covers the command class on the host it was made for, not the exact string #2136 rejected");
+
+  // The same subcommand runs without a second card, and a flag after it does
+  // not cancel the class; a sibling subcommand, another program, or the same
+  // words on another Runner or workspace asks.
+  assert.equal((await ask("gh issue edit 2", "direct:edit-2")).allowed, true);
+  assert.equal((await ask("gh issue edit 3 --title y", "direct:edit-flag")).allowed, true);
+  const sibling = await ask("gh issue close 1", "direct:close");
+  assert.equal(sibling.allowed, false, "gh issue close is its own class, not gh issue edit");
+  if (sibling.allowed) throw new Error("Expected consent");
+  const moved = await ask("gh issue edit 2136", "direct:moved", {
+    account: "root:0:0", runnerId: "build-01", target: "machine:builder-07", workspaceRoot: "/srv/other",
+  });
+  assert.equal(moved.allowed, false, "a class grant does not travel to another host");
+  if (moved.allowed) throw new Error("Expected consent");
+
+  // A program with no declared subcommand is matched by its exact line: a
+  // grant for `rm -rf build` does not answer `rm -rf build /etc`.
+  const other = await ask("rm -rf build", "direct:rm");
+  assert.equal(other.allowed, false);
+  if (other.allowed) throw new Error("Expected consent");
+  const rmDecision = await store.decidePermissionRequest(other.request.id, "allow_matching");
+  assert.match(rmDecision.grant?.resource ?? "", /^direct-class:rm -rf build@[0-9a-f]{16}$/,
+    "an undeclared program keeps the whole line as its class");
+  assert.equal((await ask("rm -rf build", "direct:rm-same")).allowed, true);
+  const wider = await ask("rm -rf build /etc", "direct:rm-wider");
+  assert.equal(wider.allowed, false, "an appended operand is another exact line");
+  if (wider.allowed) throw new Error("Expected consent");
+
+  // A chained line never inherits the class of its first command, and a
+  // newline-separated line is a chain even though horizontal whitespace is
+  // collapsed.
+  const chained = await ask("gh issue edit 1; rm -rf /", "direct:chained");
+  assert.equal(chained.allowed, false);
+  if (chained.allowed) throw new Error("Expected consent");
+  const newlineChain = await ask("gh issue edit 1\nbash /tmp/payload.sh", "direct:newline");
+  assert.equal(newlineChain.allowed, false, "a newline-separated line never inherits");
+  if (newlineChain.allowed) throw new Error("Expected consent");
+
+  // Revoking the grant puts the class back behind a card.
   await store.revokePermissionGrant(decision.grant!.id);
-  assert.equal((await store.requestPermission(session.id, "direct_code", "direct:scope-a", "Revoked", { executionId: "run" })).allowed, false);
+  const revoked = await ask("gh issue edit 3", "direct:revoked");
+  assert.equal(revoked.allowed, false);
+  if (revoked.allowed) throw new Error("Expected consent");
+
+  // Switching to Always Allow settles every still-pending host command — the
+  // revoked one and the different-class ones — and the next host command is
+  // authorized by the mode itself: no card, no exception.
+  const settled = await store.setApprovalMode(session.id, "always_allow");
+  assert.deepEqual(
+    settled.resolvedPendingRequests.map((request) => request.id).sort(),
+    [revoked.request.id, sibling.request.id, wider.request.id, chained.request.id, newlineChain.request.id, moved.request.id].sort(),
+  );
+  const always = await ask("curl https://example.org", "direct:curl");
+  assert.equal(always.allowed, true);
+  assert.equal(always.authorization.source, "always_allow");
 });
 
 test("the recent-sessions Project is created once, hidden from user listings, and cannot be renamed or deleted", async (context) => {
@@ -6531,5 +7004,768 @@ test("reorderSessionRunQueue rewrites the queue's order and refuses lists that l
     new Set(finalList.map((run) => run.queueOrder)).size,
     finalList.length,
     "queueOrder stayed unique through every rewrite",
+  );
+});
+
+test("a managed credits model follows the provider rotation instead of a per-model token", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `managed-credits-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  installApiTestModelCatalog();
+  const accounts = "https://accounts.example.test";
+
+  // A catalog written before the gateway URL was known: the profile owns a
+  // token that used to shadow the provider and never follow the rotation.
+  const legacy = new SessionStore(tempRoot);
+  await legacy.load();
+  const provider = await legacy.createProvider({
+    apiProtocol: "openai-chat-completions",
+    baseUrl: `${accounts}/v1`,
+    name: "Renamed credits",
+    apiToken: "account-1",
+  });
+  const model = await legacy.materializeProviderModel(provider.id, "provider-model");
+  await legacy.updateModel(model.id, {
+    apiProtocol: model.apiProtocol,
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: model.name,
+    apiToken: "stale-model-key",
+  });
+  assert.equal(legacy.getModelApiToken(model.id), "stale-model-key", "the legacy catalog really held a profile copy");
+  assert.equal(legacy.isManagedCreditsModel(model.id), false, "without the gateway URL the model is not managed");
+  await legacy.whenWritesSettle();
+  legacy.close();
+
+  // The managed store is recognized by its base URL, not its display name:
+  // renaming the provider must not stop the token rotation.
+  const store = new SessionStore(tempRoot, undefined, undefined, undefined, true, accounts);
+  await store.load();
+  await store.ensureSecretKey();
+  assert.equal(store.getModelApiToken(model.id), "account-1",
+    "a legacy profile copy is ignored; the rotating provider token wins");
+  assert.equal(store.isManagedCreditsModel(model.id), true, "the base URL identifies the managed credits model");
+
+  // A managed model's credential edit is written to the provider, because a
+  // profile copy could never follow the rotation.
+  await store.updateModel(model.id, {
+    apiProtocol: model.apiProtocol,
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: model.name,
+    apiToken: "account-2",
+  });
+  assert.equal(store.getProviderApiToken(provider.id), "account-2");
+  assert.equal(store.getModelApiToken(model.id), "account-2");
+
+  // A later rotation removes the legacy row too: reopening without the managed
+  // URL still reads the provider, so it cannot resurrect the stale value.
+  await store.updateProvider(provider.id, { apiToken: "account-3" });
+  assert.equal(store.getModelApiToken(model.id), "account-3");
+  await store.whenWritesSettle();
+  store.close();
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  await reopened.ensureSecretKey();
+  assert.equal(reopened.getModelApiToken(model.id), "account-3");
+  assert.equal(reopened.isManagedCreditsModel(model.id), false, "a store without the gateway URL does not manage it");
+  await reopened.whenWritesSettle();
+  reopened.close();
+
+  // A normal provider keeps per-model overrides: nothing about its models is
+  // rewritten by a provider rotation.
+  const custom = new SessionStore(resolve(process.cwd(), ".tmp", `managed-custom-${Date.now()}-${process.pid}`));
+  await custom.load();
+  await custom.ensureSecretKey();
+  context.after(async () => { await custom.whenWritesSettle(); custom.close(); await rm(custom.dataDir, { force: true, recursive: true }); });
+  const customProvider = await custom.createProvider({
+    apiProtocol: "openai-chat-completions",
+    baseUrl: "https://custom.example.test/v1",
+    name: "Custom",
+    apiToken: "provider-key",
+  });
+  const customModel = await custom.materializeProviderModel(customProvider.id, "custom-model");
+  assert.equal(custom.isManagedCreditsModel(customModel.id), false, "a custom provider is not a managed credits model");
+  await custom.updateModel(customModel.id, {
+    apiProtocol: customModel.apiProtocol,
+    baseUrl: customModel.baseUrl,
+    model: customModel.model,
+    name: customModel.name,
+    apiToken: "model-key",
+  });
+  assert.equal(custom.getModelApiToken(customModel.id), "model-key");
+  await custom.updateProvider(customProvider.id, { apiToken: "provider-key-2" });
+  assert.equal(custom.getModelApiToken(customModel.id), "model-key",
+    "a custom provider's explicit model credential is not overwritten");
+});
+
+test("a session can inherit, force managed, or pin an external environment", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `session-environment-${Date.now()}-${process.pid}`);
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const now = new Date().toISOString();
+  const external = { createdAt: now, currentRevisionId: "external-rev-1", id: "external-1", kind: "external", language: "python", name: "sci", status: "ready", updatedAt: now } as Environment;
+  await store.replaceScientificEnvironmentCatalog([external], []);
+  const project = await store.createProject("Environment session");
+  const session = await store.createSession(project.id, "Environment session", {}, {}, { allowUnconfiguredModel: true });
+
+  const inherited = await store.setSessionEnvironment(session.id, { mode: "inherit" });
+  assert.equal(inherited.effective.externalEnvironmentId, undefined);
+  assert.equal(inherited.overrides.externalEnvironmentId, undefined);
+
+  const managed = await store.setSessionEnvironment(session.id, { mode: "managed" });
+  assert.equal(managed.effective.externalEnvironmentId, null);
+  assert.equal(managed.overrides.externalEnvironmentId, null);
+
+  const pinned = await store.setSessionEnvironment(session.id, { environmentId: "external-1", mode: "external" });
+  assert.equal(pinned.effective.externalEnvironmentId, "external-1");
+  await assert.rejects(
+    () => store.setSessionEnvironment(session.id, { environmentId: "missing", mode: "external" }),
+    /not an external environment/,
+  );
+
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getSessionSettings(session.id).effective.externalEnvironmentId, "external-1");
+
+  const unchanged = reopened.getSession(session.id)!.updatedAt;
+  await reopened.setSessionEnvironment(session.id, { environmentId: "external-1", mode: "external" });
+  assert.equal(reopened.getSession(session.id)!.updatedAt, unchanged, "re-selecting the same value is not a write");
+
+  // Only the dedicated route may write the pin. The generic session write and
+  // the global/project layers must not store an unvalidated id.
+  await reopened.replaceSessionSettings(session.id, { externalEnvironmentId: "missing" });
+  assert.equal(reopened.getSessionSettings(session.id).effective.externalEnvironmentId, "external-1");
+  await reopened.replaceGlobalSettings({ externalEnvironmentId: "external-1" });
+  assert.equal(reopened.getGlobalSettings().overrides.externalEnvironmentId, undefined);
+  await reopened.replaceProjectSettings(project.id, { externalEnvironmentId: "external-1" });
+  assert.equal(reopened.getProjectSettings(project.id).overrides.externalEnvironmentId, undefined);
+
+  // Removing the environment must not leave the Session pointing at an id no
+  // Runner can resolve.
+  await reopened.replaceScientificEnvironmentCatalog([], []);
+  assert.equal(reopened.getSessionSettings(session.id).effective.externalEnvironmentId, undefined);
+});
+
+/** A queued run in a fresh store, which is what every delivery case starts from. */
+async function queuedDeliveryFixture(context: import("node:test").TestContext, label: string) {
+  const root = resolve(process.cwd(), ".tmp", `delivery-${label}-${randomUUID()}`);
+  // The cleanup is best-effort: it runs after the assertions, and a sandbox that
+  // refuses the delete must not turn a passing case into a hook failure.
+  context.after(() => rm(root, { force: true, recursive: true }).catch(() => undefined));
+  const store = new SessionStore(root); await store.load();
+  const project = await store.createProject("Delivery");
+  const session = await store.createSession(project.id, "Task", {}, {}, { allowUnconfiguredModel: true });
+  const run = await store.createSessionRun({
+    sessionId: session.id,
+    prompt: "send me now",
+    settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  return { root, run, session, store };
+}
+
+test("a run that has started is not a delivered run, whatever message it carries", async (context) => {
+  // `userMessageId` is not the delivery's own mark: every ordinary run is given
+  // one when it starts, to name the question it is answering. Read on its own
+  // that field would call every run in flight delivered, and the callers that
+  // ask this in order to refuse a workspace change, an export or a reviewer
+  // audit while work is going would let all three through.
+  const { run, session, store } = await queuedDeliveryFixture(context, "started-is-not-delivered");
+
+  const running = await store.updateSessionRun(session.id, run.id, { status: "running", userMessageId: "message-1" });
+  assert.equal(isDeliveredRun(running), false, "a running run is work in flight, not a queue row");
+  assert.equal(isAwaitingQueueSlot(running), false, "and it is not waiting for a slot either");
+
+  const blocked = await store.updateSessionRun(session.id, run.id, { status: "blocked", userMessageId: "message-1" });
+  assert.equal(isDeliveredRun(blocked), false, "a blocked run is still work the reader is waiting on");
+
+  const completed = await store.updateSessionRun(session.id, run.id, { status: "completed", userMessageId: "message-1" });
+  assert.equal(isDeliveredRun(completed), false, "and a finished run has nothing left to hand over");
+
+  // The one shape that is delivered is a run that never started: still queued,
+  // carrying the message the running answer wrote for it.
+  const queued = await store.updateSessionRun(session.id, run.id, { status: "queued", userMessageId: "message-1" });
+  assert.equal(isDeliveredRun(queued), true, "a queued run whose message was written is the delivered one");
+});
+
+test("a delivery request marks a queued run and never moves it", async (context) => {
+  const { run, session, store } = await queuedDeliveryFixture(context, "mark");
+
+  const asked = await store.requestSessionRunDelivery(session.id, run.id);
+  assert.ok(asked.sendNowRequestedAt, "the press is recorded");
+  assert.equal(asked.status, "queued", "the run is still queued: the press asks, it does not move");
+  assert.equal(asked.queueOrder, run.queueOrder, "and its place is untouched");
+
+  // The second press keeps the first timestamp: the order the reader pressed in
+  // is what the runtime delivers by, and a repeat must not reorder the queue.
+  const again = await store.requestSessionRunDelivery(session.id, run.id);
+  assert.equal(again.sendNowRequestedAt, asked.sendNowRequestedAt, "a second press is idempotent");
+});
+
+test("a delivery request on an unknown run or session is a 404", async (context) => {
+  const { run, session, store } = await queuedDeliveryFixture(context, "not-found");
+
+  await assert.rejects(
+    () => store.requestSessionRunDelivery(session.id, "no-such-run"),
+    (error: unknown) => error instanceof SessionStoreHttpError && error.statusCode === 404,
+    "an unknown run is not found",
+  );
+  await assert.rejects(
+    () => store.requestSessionRunDelivery("no-such-session", run.id),
+    (error: unknown) => error instanceof SessionStoreHttpError && error.statusCode === 404,
+    "an unknown session is not found",
+  );
+});
+
+test("a delivery request on a run that already left the queue answers with the run as it is", async (context) => {
+  // Not a 409: the reader can do nothing about it, because the press was
+  // already answered — the message either went in or the turn is already
+  // running. Reporting the current state is what lets the client stop waiting.
+  const { run, session, store } = await queuedDeliveryFixture(context, "already-running");
+  await store.updateSessionRunStatus(session.id, run.id, "running");
+
+  const answered = await store.requestSessionRunDelivery(session.id, run.id);
+  assert.equal(answered.status, "running", "the answer is the run's real state");
+  assert.equal(answered.sendNowRequestedAt, undefined, "and nothing was written onto it");
+});
+
+test("a run that left the queue after being marked keeps its mark until it is delivered", async (context) => {
+  // The scheduler can take a marked run before the boundary that would consume
+  // the mark. Nothing clears it at that point: `queued` is half the waiting
+  // list's condition, so a running run is never delivered twice, and the mark
+  // only goes when `markSessionRunDelivered` spends it. Racing the scheduler
+  // therefore cannot produce a second delivery.
+  const { run, session, store } = await queuedDeliveryFixture(context, "mark-then-running");
+  await store.requestSessionRunDelivery(session.id, run.id);
+  await store.updateSessionRunStatus(session.id, run.id, "running");
+
+  assert.deepEqual(await store.listSessionRunsAwaitingDelivery(session.id), [], "a running run is not waiting");
+  await store.markSessionRunDelivered(session.id, run.id, "message-2");
+  assert.equal((await store.listSessionRuns(session.id)).find((entry) => entry.id === run.id)?.sendNowRequestedAt, undefined);
+});
+
+test("a claimed press whose message was never named is picked up again, under the same id", async (context) => {
+  // The claim spends the press, so a collector that fails between the claim and
+  // the write used to leave the row out of the waiting list for good: nothing
+  // would ever look at it again and the reader's sentence was lost. The id is
+  // decided at claim time precisely so this retry writes the same row rather
+  // than a second copy of the same sentence.
+  const { run, session, store } = await queuedDeliveryFixture(context, "claim-then-fail");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const claimed = await store.claimSessionRunDelivery(session.id, run.id);
+  assert.ok(claimed, "the press is claimable");
+  assert.ok(claimed.deliveryMessageId, "and the claim decides the id the message will carry");
+  assert.equal(claimed.sendNowRequestedAt, undefined, "the press itself is spent");
+  assert.equal(claimed.userMessageId, undefined, "but the message is not named yet — it has not been written");
+
+  const waiting = await store.listSessionRunsAwaitingDelivery(session.id);
+  assert.deepEqual(waiting.map((entry) => entry.id), [run.id], "the row is still waiting to be written");
+
+  const retried = await store.claimSessionRunDelivery(session.id, run.id);
+  assert.equal(retried?.deliveryMessageId, claimed.deliveryMessageId, "a retry reuses the id rather than deciding a new one");
+
+  const first = await store.appendDeliveredMessage(session.id, claimed.deliveryMessageId!, run.prompt, run.references);
+  const second = await store.appendDeliveredMessage(session.id, claimed.deliveryMessageId!, run.prompt, run.references);
+  assert.equal(second!.id, first!.id, "writing the same id twice is the same row, not a second sentence");
+  assert.equal(
+    (await store.readMessages(session.id)).filter((message) => message.content === run.prompt).length,
+    1,
+    "one press, one sentence in the transcript",
+  );
+});
+
+test("a withdrawal after the claim stops the collector writing the sentence", async (context) => {
+  // The collector polls every 250 ms and claims long before the next turn
+  // boundary, so a 撤回 that only worked on a press nobody had claimed yet
+  // would answer "unchanged" and then deliver the sentence anyway.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-after-claim");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const claimed = await store.claimSessionRunDelivery(session.id, run.id);
+  assert.ok(claimed?.deliveryMessageId, "the press is claimed and its message id decided");
+
+  const back = await store.withdrawSessionRunDelivery(session.id, run.id);
+  assert.equal(back.sendNowRequestedAt, undefined, "the request is gone");
+  assert.equal(back.deliveryMessageId, undefined, "and so is the id the claim decided");
+  assert.equal(back.status, "queued", "the run is still a row in the queue");
+  assert.equal(back.queueOrder, run.queueOrder, "in the place it always had");
+
+  // The collector that claimed it and is still mid-write must not write.
+  assert.equal(
+    await store.appendDeliveredMessage(session.id, claimed!.deliveryMessageId!, run.prompt, run.references),
+    undefined,
+    "nothing is written for a press the reader took back",
+  );
+  assert.equal(await store.claimSessionRunDelivery(session.id, run.id), undefined, "and it is not claimable again");
+  assert.deepEqual(await store.listSessionRunsAwaitingDelivery(session.id), [], "nothing is waiting to be delivered");
+  assert.equal(
+    (await store.readMessages(session.id)).filter((message) => message.content === run.prompt).length,
+    0,
+    "the transcript holds no copy of a sentence that was withdrawn",
+  );
+});
+
+test("a withdrawal after the write takes the message back out of the transcript", async (context) => {
+  // The collector writes the message while the running answer is still inside a
+  // long turn. A 撤回 that arrives in that window is before the boundary, so the
+  // sentence has not been read yet and can still be taken back.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-after-write");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const claimed = await store.claimSessionRunDelivery(session.id, run.id);
+  const message = await store.appendDeliveredMessage(session.id, claimed!.deliveryMessageId!, run.prompt, run.references);
+  const delivered = await store.markSessionRunDelivered(session.id, run.id, message!.id);
+  assert.equal(delivered.userMessageId, message!.id, "the message is written and named");
+  assert.equal(
+    (await store.readMessages(session.id)).filter((entry) => entry.content === run.prompt).length,
+    1,
+    "and it is in the transcript",
+  );
+
+  const back = await store.withdrawSessionRunDelivery(session.id, run.id);
+  assert.equal(back.userMessageId, undefined, "the run no longer names a message");
+  assert.equal(back.deliveryMessageId, undefined, "and no id is decided for one");
+  assert.equal(back.sendNowRequestedAt, undefined, "the press is gone");
+  assert.equal(back.status, "queued", "the run is back to being a row in the queue");
+  assert.equal(back.queueOrder, run.queueOrder, "in the place it always had");
+  assert.equal(
+    (await store.readMessages(session.id)).filter((entry) => entry.content === run.prompt).length,
+    0,
+    "the sentence is out of the transcript",
+  );
+
+  // The boundary must not hand it over either, even though the collector had
+  // already queued it for the next pull.
+  assert.equal(
+    store.takeDeliveredMessageForBoundary(session.id, message!.id),
+    false,
+    "a boundary refuses a message the reader took back",
+  );
+});
+
+test("a boundary that read the message makes the withdrawal too late", async (context) => {
+  // The boundary is the point after which a press cannot be taken back. The
+  // pull is synchronous and the write that ends the run is not, so the
+  // hand-over is recorded in the same step the boundary takes the message:
+  // without that, a 撤回 landing between the two would take back a sentence the
+  // model has already read.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-after-boundary");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const claimed = await store.claimSessionRunDelivery(session.id, run.id);
+  const message = await store.appendDeliveredMessage(session.id, claimed!.deliveryMessageId!, run.prompt, run.references);
+  await store.markSessionRunDelivered(session.id, run.id, message!.id);
+
+  assert.equal(store.takeDeliveredMessageForBoundary(session.id, message!.id), true, "the boundary takes the message");
+
+  const late = await store.withdrawSessionRunDelivery(session.id, run.id);
+  assert.equal(late.userMessageId, message!.id, "the message the model read is still named");
+  assert.equal(
+    (await store.readMessages(session.id)).filter((entry) => entry.content === run.prompt).length,
+    1,
+    "and it is still in the transcript",
+  );
+  assert.equal(
+    store.takeDeliveredMessageForBoundary(session.id, message!.id),
+    false,
+    "a second boundary does not hand the same message over twice",
+  );
+});
+
+test("a run pressed again after a withdrawal is deliverable under a new id", async (context) => {
+  // The withdrawn id stays refused for ever — a collector mid-write for it must
+  // never land — so a fresh press has to decide a new one.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-then-press");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const first = await store.claimSessionRunDelivery(session.id, run.id);
+  await store.withdrawSessionRunDelivery(session.id, run.id);
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const second = await store.claimSessionRunDelivery(session.id, run.id);
+  assert.ok(second?.deliveryMessageId, "the new press is claimable");
+  assert.notEqual(second!.deliveryMessageId, first!.deliveryMessageId, "and it decides a new id");
+
+  const message = await store.appendDeliveredMessage(session.id, second!.deliveryMessageId!, run.prompt, run.references);
+  assert.equal(message?.content, run.prompt, "which is deliverable");
+});
+
+test("a withdrawal landing while the collector's write is in flight leaves no sentence behind", async (context) => {
+  // The collector checks the withdrawal, then awaits its array write. A
+  // withdrawal that lands in that gap records the id and looks for the row to
+  // remove it — and finds nothing, because the row has not been pushed yet.
+  // Without a re-check inside the write, the row would be pushed afterwards
+  // and the next run would answer a sentence the reader took back.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-mid-append");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const claimed = await store.claimSessionRunDelivery(session.id, run.id);
+  const messageId = claimed!.deliveryMessageId!;
+
+  // Held at the read the write's mutation does, which is exactly the window the
+  // case is about: the pre-check has already passed and the push has not
+  // happened yet. Starting both calls at once would not do — the withdrawal's
+  // own read finishes first and the push lands after its removal, so the
+  // re-check would never be reached and the case would pass either way.
+  const store$ = store as unknown as {
+    readArray<T>(path: string): Promise<T[]>;
+    messagesPath(sessionId: string): string;
+  };
+  const readArray = store$.readArray.bind(store);
+  const messagesPath = store$.messagesPath(session.id);
+  let entered!: () => void;
+  const inRead = new Promise<void>((resolveEntered) => { entered = resolveEntered; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+  let held = false;
+  store$.readArray = async <T>(path: string): Promise<T[]> => {
+    if (path !== messagesPath) return readArray<T>(path);
+    if (!held) { held = true; entered(); await gate; }
+    return readArray<T>(path);
+  };
+
+  const writing = store.appendDeliveredMessage(session.id, messageId, run.prompt, run.references);
+  await inRead;
+  // The withdrawal is started, not awaited: its removal queues behind the
+  // parked write, so awaiting it here would deadlock. What has to happen first
+  // is the record it writes in its own mutation — that is what the re-check
+  // inside the write reads.
+  const withdrawing = store.withdrawSessionRunDelivery(session.id, run.id);
+  for (let attempt = 0; attempt < 200 && !store.isDeliveredMessageWithdrawn(session.id, messageId); attempt += 1) {
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.ok(store.isDeliveredMessageWithdrawn(session.id, messageId), "the withdrawal recorded the id before the write resumed");
+  release();
+  assert.equal(await writing, undefined, "the write reports that nothing was written");
+  await withdrawing;
+  assert.equal(
+    (await store.readMessages(session.id)).filter((entry) => entry.content === run.prompt).length,
+    0,
+    "no sentence survives a withdrawal that landed while the write was in flight",
+  );
+  const row = (await store.listSessionRuns(session.id)).find((entry) => entry.id === run.id)!;
+  assert.equal(row.status, "queued", "and the run is still a row in the queue");
+  assert.equal(row.userMessageId, undefined, "naming nothing");
+  assert.equal(row.sendNowRequestedAt, undefined, "with its press gone");
+});
+
+test("a withdrawal landing while the collector's naming is in flight cannot consume a fresh press", async (context) => {
+  // The stale naming is for a message the reader has already withdrawn. If it
+  // spent the press before refusing, a reader who withdrew and pressed the row
+  // again would watch the new press disappear: the mark the naming cleared
+  // belongs to that new press, not to the one being named.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-mid-mark");
+
+  await store.requestSessionRunDelivery(session.id, run.id);
+  const claimed = await store.claimSessionRunDelivery(session.id, run.id);
+  const messageId = claimed!.deliveryMessageId!;
+  const message = await store.appendDeliveredMessage(session.id, messageId, run.prompt, run.references);
+  assert.ok(message, "the collector wrote the message");
+
+  // Withdraw, then press again: the row is waiting with a brand new press, and
+  // the collector is still on its way to naming the withdrawn message.
+  await store.withdrawSessionRunDelivery(session.id, run.id);
+  const pressedAgain = await store.requestSessionRunDelivery(session.id, run.id);
+  assert.ok(pressedAgain.sendNowRequestedAt, "the reader pressed the row again");
+
+  const stale = await store.markSessionRunDelivered(session.id, run.id, messageId);
+  assert.equal(stale.userMessageId, undefined, "the stale naming names nothing");
+  assert.ok(stale.sendNowRequestedAt, "and it did not consume the fresh press");
+  assert.deepEqual(
+    (await store.listSessionRunsAwaitingDelivery(session.id)).map((entry) => entry.id),
+    [run.id],
+    "so the new press is still collectable",
+  );
+});
+
+test("a withdrawal clears the request and leaves the run in place", async (context) => {
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw");
+  await store.requestSessionRunDelivery(session.id, run.id);
+
+  const back = await store.withdrawSessionRunDelivery(session.id, run.id);
+  assert.equal(back.sendNowRequestedAt, undefined, "the request is gone");
+  assert.equal(back.status, "queued", "the run never left the queue, so there is nothing to re-add");
+  assert.equal(back.queueOrder, run.queueOrder, "and its place is still its own");
+  assert.deepEqual(await store.listSessionRunsAwaitingDelivery(session.id), [], "nothing is waiting to be delivered");
+});
+
+test("a withdrawal on an unknown run is a 404", async (context) => {
+  const { session, store } = await queuedDeliveryFixture(context, "withdraw-not-found");
+  await assert.rejects(
+    () => store.withdrawSessionRunDelivery(session.id, "no-such-run"),
+    (error: unknown) => error instanceof SessionStoreHttpError && error.statusCode === 404,
+  );
+});
+
+test("withdrawing a run that was already delivered changes nothing", async (context) => {
+  // The 撤回 raced the hand-off and lost. There is nothing to take back, and the
+  // answer is the run as it stands — the client uses exactly that to decide the
+  // bubble goes without the row coming back.
+  const { run, session, store } = await queuedDeliveryFixture(context, "withdraw-too-late");
+  await store.requestSessionRunDelivery(session.id, run.id);
+  await store.markSessionRunDelivered(session.id, run.id, "message-1");
+  await store.updateSessionRunStatus(session.id, run.id, "running");
+
+  const late = await store.withdrawSessionRunDelivery(session.id, run.id);
+  assert.equal(late.status, "running", "still running");
+  assert.equal(late.userMessageId, "message-1", "and the message it became is still named");
+});
+
+test("the waiting list is queued runs only, oldest press first", async (context) => {
+  const { run: first, session, store } = await queuedDeliveryFixture(context, "order");
+  const second = await store.createSessionRun({
+    sessionId: session.id, prompt: "and me", settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  // Pressed in the opposite order to the queue, so the answer cannot be the
+  // queue order by accident.
+  await store.requestSessionRunDelivery(session.id, second.id);
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 5));
+  await store.requestSessionRunDelivery(session.id, first.id);
+
+  assert.deepEqual(
+    (await store.listSessionRunsAwaitingDelivery(session.id)).map((run) => run.id),
+    [second.id, first.id],
+    "delivered in the order the presses were made, not the order the rows were added",
+  );
+
+  // A run the scheduler already took is not waiting any more, even if the mark
+  // was never cleared: `queued` is half the condition.
+  await store.updateSessionRunStatus(session.id, second.id, "running");
+  assert.deepEqual(
+    (await store.listSessionRunsAwaitingDelivery(session.id)).map((run) => run.id),
+    [first.id],
+  );
+});
+
+test("a delivered run keeps its queue order and names the message it became", async (context) => {
+  const { run, session, store } = await queuedDeliveryFixture(context, "mark-delivered");
+  await store.requestSessionRunDelivery(session.id, run.id);
+
+  const delivered = await store.markSessionRunDelivered(session.id, run.id, "message-7");
+  assert.equal(delivered.sendNowRequestedAt, undefined, "the request is spent");
+  assert.equal(delivered.userMessageId, "message-7", "the message the bubble became is named");
+  assert.equal(delivered.queueOrder, run.queueOrder, "and the row's order is exactly as it was");
+  // The status does NOT move here, and must not: the run has not started, and
+  // `queued` is how the scheduler finds the run it is meant to execute. The
+  // message is no longer waiting because it is named, which is what both the
+  // card and the start-up write read. Anything that "delivers" a run by
+  // starting it instead would leave the message unwritten and the model
+  // without the question it was handed.
+  assert.equal(delivered.status, "queued", "the run is delivered, not started");
+  assert.deepEqual(await store.listSessionRunsAwaitingDelivery(session.id), [], "nothing is left waiting");
+});
+
+test("a queued run has three shapes, and only the first two are rows in the queue", async (context) => {
+  // The status says `queued` for all three, so anything that asks "is this a
+  // row the reader can still see, drag or delete" has to ask the predicate
+  // instead. Reading the status is what made a delivered run look like a row
+  // that had not gone anywhere.
+  const { run, session, store } = await queuedDeliveryFixture(context, "three-shapes");
+
+  // Shape one: waiting for a slot. Nothing has been asked of it.
+  assert.equal(isAwaitingQueueSlot(run), true, "an untouched queued run is a row");
+  assert.equal(isDeliveredRun(run), false, "and nothing has been handed over");
+
+  // Shape two: pressed, not yet handed over. Still a row — the reader can
+  // withdraw it, and the card still draws it.
+  const pressed = await store.requestSessionRunDelivery(session.id, run.id);
+  assert.equal(isAwaitingQueueSlot(pressed), false, "a pressed run is no longer waiting for a slot");
+  assert.equal(isDeliveredRun(pressed), false, "but it has not been handed over either");
+
+  // Shape three: handed over. The message is in the conversation and the
+  // scheduler owns the run; its work as a queue row is over even though the
+  // status has not moved.
+  const delivered = await store.markSessionRunDelivered(session.id, run.id, "message-9");
+  assert.equal(delivered.status, "queued", "the status still reads queued");
+  assert.equal(isAwaitingQueueSlot(delivered), false, "so the card must not draw it");
+  assert.equal(isDeliveredRun(delivered), true, "and the scheduler is what answers it now");
+
+  // The scheduler is the deliberate exception and keeps reading the status:
+  // a delivered run is exactly what it must still start, or the message the
+  // running answer wrote would never be answered. It stops taking one only
+  // when a running answer has read that message — see the consumed test.
+  assert.equal(
+    (await store.listSessionRuns(session.id)).some(isSchedulableRun),
+    true,
+    "the scheduler's own condition still finds it",
+  );
+});
+
+test("a run whose message a running answer read ends there and is not work the scheduler still owns", async (context) => {
+  // A delivered run stays `queued` so the scheduler can answer a message
+  // nothing else took. Once a running answer's turn boundary has read it, that
+  // answer owns the sentence, and starting this run would ask the model the same
+  // thing a second time. Reading it also ends the run: it has nothing left to
+  // do, and `queued` is a claim that something still does.
+  const { run, session, store } = await queuedDeliveryFixture(context, "consumed");
+  await store.requestSessionRunDelivery(session.id, run.id);
+  await store.markSessionRunDelivered(session.id, run.id, "message-1");
+
+  const delivered = (await store.listSessionRuns(session.id)).find((entry) => entry.id === run.id)!;
+  assert.equal(isSchedulableRun(delivered), true, "written but not yet read: the scheduler must still answer it");
+  assert.equal(isConsumedRun(delivered), false);
+
+  const consumed = await store.markSessionRunConsumed(session.id, run.id, "running-run");
+  assert.equal(consumed.consumedByRunId, "running-run", "the run that read the message is named");
+  assert.equal(consumed.status, "cancelled", "the run never began, so there is no execution to report");
+  assert.equal(consumed.startedAt, undefined, "and it never started");
+  assert.ok(consumed.finishedAt, "a terminal run says when it ended");
+  assert.equal(isSchedulableRun(consumed), false, "so the scheduler leaves it alone");
+  assert.equal(isConsumedRun(consumed), true);
+  assert.equal(isDeliveredRun(consumed), false, "it is no longer a queue row in any of its three shapes: the run is over");
+
+  // A boundary that pulls the same delivery twice cannot turn into a refusal,
+  // and cannot move the end it already wrote.
+  const again = await store.markSessionRunConsumed(session.id, run.id, "another-run");
+  assert.equal(again.consumedByRunId, "running-run", "the first reader keeps the answer");
+  assert.equal(again.finishedAt, consumed.finishedAt, "and the first end stands");
+});
+
+test("a consumed run no longer counts as work in flight for anything that reads the status", async (context) => {
+  // The reason the status has to move: the code asks "is this Session still
+  // busy" by reading the status in more places than the scheduler. A run left
+  // `queued` after its sentence was answered would answer yes forever — the SSE
+  // its own submit holds open is closed on a terminal event and would never
+  // close, and notification delivery and branching would stay refused.
+  const { run, session, store } = await queuedDeliveryFixture(context, "consumed-terminal");
+  await store.requestSessionRunDelivery(session.id, run.id);
+  await store.markSessionRunDelivered(session.id, run.id, "message-1");
+  await store.markSessionRunConsumed(session.id, run.id, "running-run");
+
+  const consumed = (await store.listSessionRuns(session.id)).find((entry) => entry.id === run.id)!;
+  assert.equal(["queued", "running", "blocked"].includes(consumed.status), false, "the busy check the rest of the code writes");
+  assert.deepEqual(await store.listSessionRunsAwaitingDelivery(session.id), [], "so nothing hands it over a second time");
+});
+
+test("consuming a run that was never delivered ends it rather than stranding its sentence", async (context) => {
+  // Nothing reaches this in practice — the pull only ever carries delivered
+  // runs — but a mark written by a mistaken caller must not leave the row in a
+  // state no reader understands: `queued` would strand the sentence forever,
+  // and a terminal status at least says plainly that this run is over.
+  const { run, session, store } = await queuedDeliveryFixture(context, "consume-undelivered");
+  await store.markSessionRunConsumed(session.id, run.id, "running-run");
+
+  const marked = (await store.listSessionRuns(session.id)).find((entry) => entry.id === run.id)!;
+  assert.equal(isDeliveredRun(marked), false, "nothing was handed over");
+  assert.equal(isSchedulableRun(marked), false, "and the mark is what the scheduler reads, so the row is skipped");
+  assert.equal(marked.status, "cancelled", "which is only honest if the record says the run is over");
+});
+
+test("a delivered run is not a row the queue card can reorder", async (context) => {
+  // The drag names every row it sees. A delivered run is not drawn, so a list
+  // that named it would be naming something the reader cannot see — and one
+  // that omitted it would be refused as a partial list. Neither is right: the
+  // delivered run is simply not part of the queue any more.
+  const { run: first, session, store } = await queuedDeliveryFixture(context, "reorder-delivered");
+  const second = await store.createSessionRun({
+    sessionId: session.id, prompt: "and me", settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+  await store.requestSessionRunDelivery(session.id, first.id);
+  await store.markSessionRunDelivered(session.id, first.id, "message-1");
+
+  const answered = await store.reorderSessionRunQueue(session.id, [second.id]);
+  assert.deepEqual(answered.map((run) => run.id), [second.id], "the queue is the one row that is still waiting");
+  assert.equal(
+    (await store.listSessionRuns(session.id)).find((entry) => entry.id === first.id)?.queueOrder,
+    first.queueOrder,
+    "and the delivered run's own order is untouched",
+  );
+
+  // Naming the delivered run is the refusal the card cannot produce, since it
+  // never draws that row.
+  await assert.rejects(
+    store.reorderSessionRunQueue(session.id, [second.id, first.id]),
+    (reason: unknown) => reason instanceof SessionStoreHttpError && reason.statusCode === 409,
+    "a list naming a delivered run is a typed 409",
+  );
+});
+
+test("only a direct-send, delivered or system row runs while the queue is held", async (context) => {
+  // The predicate the scheduler, the restart sweep and the outer loop share.
+  // An untouched waiting row is exactly what Stop holds back; every other
+  // shape is a message the reader sent or a system row with its own check.
+  const { run, session, store } = await queuedDeliveryFixture(context, "runnable-predicate");
+  const settingsSnapshot = store.resolveRuntimeSettings(session.id).effective;
+  const second = await store.createSessionRun({ sessionId: session.id, prompt: "and me", settingsSnapshot });
+
+  assert.equal(isRunnableQueuedRun(run, false), false, "a waiting row is held while the gate is closed");
+  assert.equal(isRunnableQueuedRun(run, true), true, "and starts once the gate is open");
+
+  // directSend: a message sent while the queue was held, or a row whose immediate
+  // send was pressed. It runs on its own without reopening the gate, and it is
+  // still a queue row until the scheduler takes it.
+  const direct = await store.markSessionRunDirectSend(session.id, second.id);
+  assert.equal(direct.directSend, true);
+  assert.equal(isAwaitingQueueSlot(direct), true, "directSend is not a delivery mark: the row is still waiting");
+  assert.equal(isRunnableQueuedRun(direct, false), true, "a direct-send row runs while the queue is held");
+
+  // Delivered shapes: pressed (sendNowRequestedAt), claimed (deliveryMessageId)
+  // or written (userMessageId). Stop never withdraws them, so the scheduler
+  // must still answer them exactly once.
+  const pressed = await store.requestSessionRunDelivery(session.id, run.id);
+  assert.equal(isRunnableQueuedRun(pressed, false), true, "a pressed row runs while the queue is held");
+  const delivered = await store.markSessionRunDelivered(session.id, run.id, "message-1");
+  assert.equal(isRunnableQueuedRun(delivered, false), true, "a written row runs while the queue is held");
+  const claimed = await store.updateSessionRun(session.id, run.id, { deliveryMessageId: "message-2" });
+  assert.equal(isRunnableQueuedRun(claimed, false), true, "a claimed row runs while the queue is held");
+
+  // System rows carry their own gate checks inside the drain loop.
+  const wake = await store.createSessionRun({
+    sessionId: session.id, prompt: "wake", settingsSnapshot, automaticWake: true,
+  });
+  assert.equal(isRunnableQueuedRun(wake, false), true, "an automatic wake row keeps its own decision");
+  const continuation = await store.updateSessionRun(session.id, run.id, { configurationContinuation: { requestId: "req-1" } as never });
+  assert.equal(isRunnableQueuedRun(continuation, false), true, "a configuration continuation keeps its own decision");
+
+  // A run that is no longer schedulable is never runnable, whatever it carries.
+  const started = await store.updateSessionRun(session.id, second.id, { status: "running" });
+  assert.equal(isRunnableQueuedRun(started, true), false, "a running run is not a queued run");
+  const finished = await store.updateSessionRun(session.id, run.id, { status: "completed" });
+  assert.equal(isRunnableQueuedRun(finished, true), false, "a finished run is never runnable");
+});
+
+test("marking a waiting row direct-send touches only that row and is idempotent", async (context) => {
+  const { run, session, store } = await queuedDeliveryFixture(context, "direct-send-mark");
+  const second = await store.createSessionRun({
+    sessionId: session.id, prompt: "second", settingsSnapshot: store.resolveRuntimeSettings(session.id).effective,
+  });
+
+  const marked = await store.markSessionRunDirectSend(session.id, run.id);
+  assert.equal(marked.directSend, true);
+  assert.equal(marked.status, "queued", "it stays queued until the scheduler picks it");
+  assert.equal(marked.queueOrder, run.queueOrder, "and its place is untouched");
+  assert.equal(marked.sendNowRequestedAt, undefined, "it is not the running-state press");
+  assert.equal(marked.userMessageId, undefined, "and nothing was written to the conversation");
+
+  const again = await store.markSessionRunDirectSend(session.id, run.id);
+  assert.deepEqual(again, marked, "a second press is idempotent");
+  const runs = await store.listSessionRuns(session.id);
+  assert.equal(runs.find((entry) => entry.id === second.id)?.directSend, undefined, "no other row was touched");
+
+  // Rows that already left the waiting shape keep answering as they are.
+  await store.requestSessionRunDelivery(session.id, second.id);
+  const pressed = await store.listSessionRuns(session.id);
+  const pressedBefore = pressed.find((entry) => entry.id === second.id)!;
+  const pressedAgain = await store.markSessionRunDirectSend(session.id, second.id);
+  assert.deepEqual(pressedAgain, pressedBefore, "a pressed row is returned as it is");
+  assert.equal(pressedAgain.directSend, undefined, "and gains no direct-send mark");
+
+  await store.updateSessionRunStatus(session.id, second.id, "running");
+  const running = await store.markSessionRunDirectSend(session.id, second.id);
+  assert.equal(running.status, "running");
+  assert.equal(running.directSend, undefined, "a running row is returned as it is");
+});
+
+test("marking an unknown run or session direct-send is a 404", async (context) => {
+  const { run, session, store } = await queuedDeliveryFixture(context, "direct-send-not-found");
+  await assert.rejects(
+    () => store.markSessionRunDirectSend(session.id, "no-such-run"),
+    (error: unknown) => error instanceof SessionStoreHttpError && error.statusCode === 404,
+  );
+  await assert.rejects(
+    () => store.markSessionRunDirectSend("no-such-session", run.id),
+    (error: unknown) => error instanceof SessionStoreHttpError && error.statusCode === 404,
   );
 });

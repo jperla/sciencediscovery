@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { createTest } from "../../../test/support/tagged/compat.mjs";
 import { RUN_FAILURE_CODES } from "@sciencediscovery/schema";
 import { getLanguage, setLanguage, TEXT } from "../src/text.js";
-import { formatRunFailure, formatRunFailureTitle, streamCauseFromDiagnostic } from "../src/run-failure.js";
+import { formatRunFailure, formatRunFailureTitle, settingsGroupForRunFailure, streamCauseFromDiagnostic, type RunFailureSettings } from "../src/run-failure.js";
 
 const { describe, it, beforeEach } = createTest(import.meta.url, {
   tags: ["category:ut", "os:linux", "os:macos", "os:windows", "arch:amd64", "arch:arm64"],
@@ -51,6 +51,26 @@ describe("formatRunFailure", () => {
     assert.match(formatRunFailure("server-error"), /server error/i);
   });
 
+  it("maps context-window-exceeded to a context-specific remedy", () => {
+    const english = formatRunFailure("context-window-exceeded");
+    assert.match(english, /context window/i);
+    assert.match(english, /new conversation|switch to a model/i);
+    assert.equal(
+      english,
+      "This conversation is too long for the model's context window, so the run stopped. Start a new conversation, or switch to a model with a larger context window.",
+    );
+    assert.doesNotMatch(english, /before sending/i, "provider-side rejections were sent before failing");
+    setLanguage("zh-CN");
+    const chinese = formatRunFailure("context-window-exceeded");
+    assert.match(chinese, /上下文窗口/);
+    assert.match(chinese, /新建会话|切换/);
+    assert.equal(
+      chinese,
+      "对话内容超出当前模型的上下文窗口，运行已停止。建议新建会话，或切换到上下文窗口更大的模型。",
+    );
+    assert.doesNotMatch(chinese, /发送请求前/, "provider-side rejections were sent before failing");
+  });
+
   it("maps transport-error to an actionable message", () => {
     assert.match(formatRunFailure("transport-error"), /could not be reached/i);
   });
@@ -66,6 +86,28 @@ describe("formatRunFailure", () => {
     const message = formatRunFailure("unauthorized");
     assert.match(message, /华为账号积分模型/);
     assert.match(message, /重新登录/);
+  });
+
+  it("distinguishes a content-policy 403 from a credential failure", () => {
+    // A 403 content-safety refusal is not an auth failure: the card must name
+    // the sensitive content and show the error code instead of sending the
+    // reader to re-sign in.
+    const message = formatRunFailure("content-policy");
+    assert.match(message, /content safety review/i);
+    assert.match(message, /error code 403/i);
+    assert.match(message, /sensitive information/i);
+    assert.doesNotMatch(message, /credentials|sign in again/i);
+    assert.equal(formatRunFailureTitle("content-policy"), "Content may contain sensitive information");
+    assert.notEqual(formatRunFailureTitle("content-policy"), formatRunFailureTitle("unauthorized"));
+
+    setLanguage("zh-CN");
+    const zh = formatRunFailure("content-policy");
+    assert.match(zh, /内容安全审核/);
+    assert.match(zh, /错误码 403/);
+    assert.match(zh, /敏感信息/);
+    assert.doesNotMatch(zh, /凭据|重新登录/);
+    assert.equal(formatRunFailureTitle("content-policy"), "内容可能包含敏感信息");
+    assert.notEqual(formatRunFailureTitle("content-policy"), formatRunFailureTitle("unauthorized"));
   });
 
   it("maps invalid-tool-call to an actionable message", () => {
@@ -116,6 +158,8 @@ describe("failure titles and timeout guidance", () => {
     const titles: Record<Exclude<(typeof RUN_FAILURE_CODES)[number], "SESSION_MODEL_UNAVAILABLE">, string> = {
       timeout: "运行超时",
       unauthorized: "模型鉴权失败",
+      "content-policy": "内容可能包含敏感信息",
+      "context-window-exceeded": "超出模型上下文窗口",
       "rate-limited": "模型请求受限",
       "transport-error": "模型服务连接失败",
       "server-error": "模型服务异常",
@@ -123,6 +167,7 @@ describe("failure titles and timeout guidance", () => {
       "stream-unreadable": "模型响应无法读取",
       "invalid-tool-call": "工具调用无效",
       "model-credential-missing": "模型还没有配置 API Key",
+      "hyperbot-unconfigured": "Hyperbot 还未配置",
       "semantic-error": "运行异常",
     };
     const covered = [...Object.keys(titles), "SESSION_MODEL_UNAVAILABLE"].sort();
@@ -225,7 +270,7 @@ describe("failure wording stays in one language", () => {
   // Product names and established terms are exempt, as they are everywhere else.
   const TERMS = ["API", "Key", "Agent"];
   it("renders each summary and its stream cause without the other language", () => {
-    const prose = ["timeout", "unauthorized", "rate-limited", "transport-error", "server-error",
+    const prose = ["timeout", "unauthorized", "content-policy", "context-window-exceeded", "rate-limited", "transport-error", "server-error",
       "invalid-tool-call", "model-credential-missing", "semantic-error", "stream-dropped", "stream-unreadable"] as const;
     const before = getLanguage();
     try {
@@ -295,6 +340,49 @@ describe("a stream failure is not confused with a stopped run", () => {
       assert.equal(stopped(), "已中断");
       setLanguage("en");
       assert.equal(stopped(), "Interrupted");
+    } finally {
+      setLanguage(before);
+    }
+  });
+});
+
+describe("settings action for a failed run", () => {
+  // Every class is named here, including the ones with no button: a new class
+  // must decide whether a settings pane is its next step rather than inherit a
+  // button from a neighbour.
+  const action: Record<string, RunFailureSettings> = {
+    "hyperbot-unconfigured": "hyperbot",
+    "model-credential-missing": "models",
+    timeout: "timeouts",
+    "transport-error": "proxies",
+    unauthorized: "models",
+  };
+  // These name a retry, a provider quota, the technical details, or the
+  // composer's model chooser — none is a Settings pane.
+  const noAction = ["SESSION_MODEL_UNAVAILABLE", "content-policy", "context-window-exceeded", "invalid-tool-call", "rate-limited", "semantic-error", "server-error", "stream-dropped", "stream-unreadable"];
+
+  it("maps exactly the classes whose own sentence names a settings pane", () => {
+    const covered = [...Object.keys(action), ...noAction].sort();
+    assert.deepEqual(covered, [...RUN_FAILURE_CODES].sort(), "every class needs a decision");
+    for (const [code, group] of Object.entries(action)) {
+      assert.equal(settingsGroupForRunFailure(code), group, code);
+    }
+    for (const code of noAction) assert.equal(settingsGroupForRunFailure(code), undefined, code);
+  });
+
+  it("never turns an unknown or hostile code into a pane", () => {
+    for (const code of [undefined, "", "future-code", "__proto__", "constructor", "toString"]) {
+      assert.equal(settingsGroupForRunFailure(code), undefined, String(code));
+    }
+  });
+
+  it("names the destination in both languages", () => {
+    const before = getLanguage();
+    try {
+      for (const [locale, expected] of [["zh-CN", "去设置 › 模型"], ["en", "Open Settings › Models"]] as const) {
+        setLanguage(locale);
+        assert.equal(TEXT.runFailure.openSettings(TEXT.settings.system.groups.models.label), expected);
+      }
     } finally {
       setLanguage(before);
     }

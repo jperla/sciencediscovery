@@ -15,7 +15,7 @@ The single-file launcher embeds and supervises the memory-graph sidecar by defau
 
 ScienceMemory spans four layers, each with its own responsibility:
 
-- **Frontend `apps/web`**: read-only. Renders the graph (thumbnail card + full-screen explorer), turns `[alias]` in reports into clickable chips, and dispatches clicks to evidence/artifact/node details. Does not connect to the graph directly; all read requests go through the Node API.
+- **Frontend `apps/desktop`**: read-only. Renders the **Scientific memory** card for evidence, uploaded-source-file and database-record citation chips, turns `[alias]` in reports into clickable chips, and dispatches artifact chips to the artifact dialog. The current client does not render a graph canvas or explorer. It does not connect to the graph directly; all read requests go through the Node API.
 - **Shared packages `packages`**: `schema` defines cross-package types (nodes/edges, Declare inputs, ComposerReference, report-version references); `agent-runtime` defines the LLM-callable tools (`query_graph` / `declare_*`) and injects the declare flow into the system prompt when the feature is enabled. Together they keep the frontend, Node, and tools from drifting.
 - **Control plane `services/api` (Node)**: the only client that connects to the graph directly. Two jobs — ① fire-and-forget mirror writes on execution events and receive LLM tool callbacks for declare; ② reverse-proxy `/api/memory/*` read requests for the browser. Drains chip references onto the report version at persistence time.
 - **Graph sidecar `services/memory-graph` (Python)**: FastAPI service on loopback `:17674`, Bearer-authenticated. Turns Node's writes into graph nodes/edges (`persistence.py`) and answers read queries (`query.py`). Both go through one storage seam (`backend.py`) with two implementations: the default local JSONL store (`local_graph.py`, driven by a small Cypher interpreter in `_cypher.py`) and Neo4j. Degrades silently when the selected Neo4j is unreachable, without throwing.
@@ -111,18 +111,20 @@ report body writes [artifact1]
 
 > `declare_claim`'s `cites_*_aliases` pair (evidence/artifact) is symmetric by design: the alias is a short token the LLM writes into the report, the corresponding id (evidence_id / artifact_id) resolves in the graph. Code-generated files must first go through `declare_artifact` to get a stable `artifact_id`; undeclared files cannot become graph Artifacts. The final report file itself must also be explicitly declared; at declaration time the round's claims are associated with the report version via `stated_in` edges (Claim → report Artifact).
 
+> A cited Artifact version does not have to belong to the declaring Session. Artifact identity is Project-scoped (`list_artifacts` / `read_artifact` list the whole Project), so a report in a newer Session can cite a version an earlier Session produced. The Node side resolves each `cites_artifact_aliases` entry against the Project catalog and sends the version's catalog record as `cites_artifact_metadata`; if the graph mirror never wrote that version (fire-and-forget failure, no execution run, a package import or a backend switch), the sidecar MERGEs the Artifact node from that record before it writes `supports`. A version absent from the catalog is a tool error (`artifact_version_not_found`); a catalog-backed version missing from the graph is `artifact_version_not_mirrored`, which asks for a retry or an omitted citation rather than a `list_artifacts` lookup. Run-less versions are also reconciled at registration through `POST /observe/artifact-version`.
+
 ### 2.3 Frontend rendering and click dispatch
 
 When a report opens (`MarkdownRenderer` + `version.references`), the `remarkGraphChips` plugin turns `[alias]` tokens into `graph://<kind>/<id>` links rendered as clickable buttons (`Markdown.tsx`). `App.tsx`'s `handleChipClick` dispatches by `reference.kind`:
 
 | chip kind | Click behavior |
 |-----------|----------|
-| `evidence` | Opens `EvidenceModal` (shows evidence + the source Paper obtained via `getMemoryChain`) |
-| `artifact` | Resolves the stable identity by `artifact_id` in the Project artifact directory → opens `ArtifactModal` to view the chart/data directly |
+| `evidence` | Opens the **Scientific memory** card (`MemoryCardDialog`): evidence content, source excerpt and provenance; the source Paper is read through the chain API |
+| `artifact` | Resolves the stable identity by `artifact_id` in the Project artifact directory → opens the artifact dialog to view the chart/data directly |
 
 ### 2.4 View chain
 
-`get_chain` is the backend for chain viewing. It is keyed by `kind`, a per-button traversal key looked up in the `_BUTTON_CHAIN_HOPS` table (`query.py`). Each node label exposes its own set of buttons (the `CHAIN_BUTTONS` matrix in `MemoryGraphExplorer.tsx`); each button's `kind` selects a small, directional hop list (a sequence of `(edge, direction, target_label, …)` tuples) that `_walk_hops` expands hop by hop. There is no longer a global `full`/`task`/`artifact` dispatch — every chain is a short, label-specific walk.
+`get_chain` is the backend chain-query API. It is keyed by `kind`, a per-button traversal key looked up in the `_BUTTON_CHAIN_HOPS` table (`query.py`). Each `kind` selects a small, directional hop list (a sequence of `(edge, direction, target_label, …)` tuples) that `_walk_hops` expands hop by hop. There is no longer a global `full`/`task`/`artifact` dispatch — every chain is a short, label-specific walk. The previous desktop graph explorer (`MemoryGraphExplorer.tsx`, which owned the `CHAIN_BUTTONS` matrix) has been removed; the kinds below remain available to API clients.
 
 | Source label | Buttons (`kind`) | What each walks |
 |---|---|---|
@@ -135,9 +137,9 @@ When a report opens (`MarkdownRenderer` + `version.references`), the `remarkGrap
 | `Claim` | `viewCitingEvidenceForClaim` / `viewCitingDbRecordForClaim` / `viewCitingSourceFileForClaim` / `viewContainingArtifact` | the Evidence backing this Claim (`supports` in, label-filtered to `Evidence`); the DbRecord backing it (`supports` in, label-filtered to `DbRecord`); the SourceFile backing it (`supports` in, label-filtered to `SourceFile`) — `supports`-in also reaches Artifact, which has no button here; the report Artifact it is `stated_in` |
 | `Artifact` | `viewContainedClaims` / `viewCitingClaimForArtifact` / `viewProducingCode` / `viewCitingEvidenceForArtifact` / `viewCitedPaper` / `viewRelatedTask` | claims `stated_in` this report; claims this Artifact `supports`; the producing `Code`; the multi-hop citation ancestry `stated_in→Claim→supports→Evidence`; the same `+extracts→Paper`; and the full task tail `produces→Code→ToolCall→next→ResearchGoal` |
 
-Directional, hop-by-hop walking keeps each chain short and on one directed path (the nodes each hop reaches seed the next hop, so it traces rather than fans out). A hop that finds nothing empties the whole chain (all-or-nothing), which is why the frontend calls `chain_exists` first to grey out buttons whose chain would be empty. `ResearchGoal` and `ToolCall` expose no chain buttons (they are endpoints of the walks above).
+Directional, hop-by-hop walking keeps each chain short and on one directed path (the nodes each hop reaches seed the next hop, so it traces rather than fans out). A hop that finds nothing empties the whole chain (all-or-nothing), so a client can call `chain_exists` first to test whether a chain would be empty. `ResearchGoal` and `ToolCall` have no chain kinds (they are endpoints of the walks above).
 
-Frontend entry: the **"View this {x} in ScienceMemory"** button in `ScientificArtifacts.tsx` / `EvidenceModal.tsx` (shown only when ScienceMemory is enabled) → opens `MemoryGraphExplorer` with `autoChain`, which on mount calls `getMemoryChain` to expand the entry node, and `chainExists` to light or grey each per-label button. Button text is bilingual, switching with the system language (i18n key prefix `chain.`; the `{x}` placeholder resolves to `chain.product` or `chain.evidence`).
+Current Desktop entry: clicking an evidence, source-file or database-record citation chip in a report or reply opens the **Scientific memory** card. There is no graph canvas, `MemoryGraphExplorer`, or "View this {x} in ScienceMemory" button in the current client; chain queries remain available through the API for programmatic use.
 
 ### 2.5 Artifact provenance tracing (trace_provenance, for reviewer specialist)
 
@@ -159,7 +161,7 @@ Key differences from `get_chain`:
 - Reaches `max_hops` (default 8) without reaching the target → `truncated:true` + `broken:false` (chain not broken, just not fully walked; distinct from a broken chain)
 - Start node does not exist → HTTP 404 (artifact has no memory at all, worse than broken)
 - Graph unreachable → `broken:true` + `reason:"memory_graph_unreachable"`, HTTP 200 (degrades without crashing, consistent with all read endpoints)
-- Sidecar refuses the query (non-2xx, e.g. HTTP 503 `memory_graph_query_limit` when the local work budget is exhausted) → `broken:true`, HTTP 200 to the browser, and `reason` carries the sidecar's `detail.code`; `memory_graph_unreachable` is reserved for a network failure, so a healthy-but-busy graph is not misreported as down. Consumers treat `memory_graph_query_limit` as a temporary unavailability, not as a missing node: the computation review reports the artifact inconclusive instead of raising "provenance marker missing", the desktop shows the retryable memory error instead of "missing" or an empty trace, and the web explorer reports a scope as busy instead of "no expandable child nodes".
+- Sidecar refuses the query (non-2xx, e.g. HTTP 503 `memory_graph_query_limit` when the local work budget is exhausted) → `broken:true`, HTTP 200 to the browser, and `reason` carries the sidecar's `detail.code`; `memory_graph_unreachable` is reserved for a network failure, so a healthy-but-busy graph is not misreported as down. Consumers treat `memory_graph_query_limit` as a temporary unavailability, not as a missing node: the computation review reports the artifact inconclusive instead of raising "provenance marker missing", and Desktop shows the retryable memory error instead of "missing" or an empty trace.
 
 The reviewer derives `decision` from the returned `broken`: `broken:false` → `ACCEPT_AND_PROCEED`; `broken:true` or `truncated:true` → `REVISE_AND_RETRY`. **The endpoint only outputs `broken`, not verdict/decision** — the latter is the reviewer agent's internal business, preserving the "only the endpoint, not the specialist's decision logic" boundary.
 
@@ -174,11 +176,12 @@ ScienceMemory adds three kinds of HTTP interfaces: **sidecar native routes** (Py
 | Method + path | Purpose |
 |-------------|------|
 | `POST /observe/execution` | Mirrors a code execution → ToolCall + Code; only declared versions replayed after `declare_artifact` carry Artifact + produces; rebuilds the next chain |
+| `POST /observe/artifact-version` | Rebuilds one Artifact version node from its Project-catalog record (idempotent MERGE on `(artifact_id, version)`; keeps the owning Session and restores `Code -[:produces]-> Artifact` when the Code node exists). Used for run-less registrations (uploads, MCP downloads, reader publishes) and any version the execution mirror never wrote |
 | `POST /observe/mcp-search` | Mirrors a literature search → ToolCall + Papers + produces |
 | `POST /observe/subagent` | Mirrors a subagent's lifecycle → a scope `Task` (`task_type='subagent'`); its child executions/searches hang off the scope via `contains` + `next` |
 | `POST /observe/session-first-message` | Writes Session + ResearchGoal + has_goal |
 | `POST /persist/evidence` | CREATE Evidence + extracts→Paper (Paper missing → 422 `source_paper_not_found`) |
-| `POST /persist/claim` | CREATE Claim + supports (Evidence/Artifact→Claim) + optional produces + optional stated_in; returns `chip_map`. No supporting target → 422 `no_cites_target` (triggered before the degrade branch, reported even if the graph is down) |
+| `POST /persist/claim` | CREATE Claim + supports (Evidence/Artifact→Claim) + optional produces + optional stated_in; returns `chip_map`. Cited Artifact versions may carry `cites_artifact_metadata` (their Project-catalog record): the sidecar MERGEs a missing Artifact node on `(artifact_id, version)` before the `supports` edge, so a cross-Session cite is not blocked by a mirror miss. A catalog miss is `artifact_version_not_found` (checked on the Node side); a graph miss with no record is `artifact_version_not_mirrored`. No supporting target → 422 `no_cites_target` (triggered before the degrade branch, reported even if the graph is down) |
 | `POST /persist/stated_in` | MERGE stated_in (Claim→report Artifact); the Artifact may not be mirrored yet, polls and waits up to 10×0.3s |
 | `POST /delete/node` | Physically delete one whitelisted node (currently `Evidence`) and all its edges; optional `session_id` scopes the match. Unknown node → HTTP 404 `node_not_found`; a type outside the whitelist → HTTP 400 `node_type_not_deletable`; unreachable graph → HTTP 200 `{status:"degraded",reason:"memory_graph_unreachable"}`. Other nodes/edges in the Session/project are untouched |
 | `POST /internal/backend` | Selects the storage backend (`local` or `neo4j`) |
@@ -212,14 +215,14 @@ ScienceMemory adds three kinds of HTTP interfaces: **sidecar native routes** (Py
 
 Browser is read-only, all reverse-proxied to the sidecar; feature off (client=null) returns an empty result + `reason:"memory_graph_disabled"`; a transport failure returns `reason:"memory_graph_unreachable"`; a refused internal token returns `reason:"memory_graph_unauthorized"`. The desktop memory card adds one write — deleting a single Evidence record — through an authenticated route with explicit refusals rather than an empty-payload degradation:
 
-| Method + path | Client method (`apps/web/src/api/`) |
+| Method + path | Client method (`apps/desktop/src/api/`) |
 |-------------|--------------------------------------|
 | `GET /api/memory/subgraph?session_id=` | `getMemorySubgraph` |
 | `POST /api/memory/query/match` | `queryMemoryMatch` |
 | `POST /api/memory/query/by-node-type` | `byMemoryNodeType` |
 | `POST /api/memory/query/by-edge-type` | `byMemoryEdgeType` |
 | `POST /api/memory/query/chain` | `getMemoryChain` |
-| `POST /api/memory/query/chain-exists` | `chainExists` (lights or greys per-label buttons) |
+| `POST /api/memory/query/chain-exists` | `chainExists` (API clients test whether a chain would be empty) |
 | `POST /api/memory/query/scope-expansion` | `getScopeExpansion` |
 | `POST /api/memory/query/group-expansion` | `getGroupExpansion` |
 | `POST /api/memory/trace/provenance` | `traceProvenance` (reviewer provenance; returns `broken`/`truncated`/`reason`) |
@@ -238,11 +241,12 @@ Browser is read-only, all reverse-proxied to the sidecar; feature off (client=nu
 | `query_graph` | `{query}` | Substring search on this Session's graph nodes; called at most once, only before the final report to resolve node ids to cite |
 | `declare_evidence` | `{content, source_paper_link, locator, evidence_type, confidence, strength}` | Creates Evidence + `extracts` (Paper→Evidence), returns `evidence_id` |
 | `declare_claim` | `{content, claim_type, confidence, locator, cites_node_ids[], cites_evidence_aliases{}, cites_artifact_aliases{}, cites_artifact_versions{}, artifact_id?, artifact_version?, task_id?}` | Creates Claim + `supports` (Evidence/Artifact→Claim) + optional produces/stated_in, returns `chip_map` (alias→{kind,id,label}) |
+| `declare_claims_batch` | `{claims: [declare_claim input, 1-50 items]}` | Records 1-50 claims in one call with per-claim results and one aggregated alias reminder; a failed claim does not stop the rest |
 | `trace_provenance` | `{node_id, target_label?, max_hops?}` | Traces artifact provenance: returns an ordered upstream chain + `broken`/`truncated`/`reason`. The reviewer specialist derives `decision` from it, no need to assemble the chain itself |
 
-These tools are grouped in `RunTimeline` under `GRAPH_TOOL_NAMES = {query_graph, declare_evidence, declare_claim}`. The system prompt also constrains: declare/query steps are **silent**, never narrated to the user.
+The system prompt tells the agent to use `query_graph` and the declaration tools without narrating those steps to the user.
 
-> **`trace_provenance` is visible differently from the other three**: `query_graph`/`declare_*` are registered for all workspaces when ScienceMemory is enabled; `trace_provenance` is registered only when the **reviewer specialist is active** (`reviewerSpecialistAvailable(enabled, message)` gating: the user message contains "reviewer specialist" + the toggle is on), invisible to the main agent otherwise. Its description also carries a RESTRICTED USE constraint (only for provenance review, no exploration) — double insurance against misuse, because the reviewer specialist is currently a "main agent + gated tool" model (not a separate subagent), so after activation the main agent can still see the tool.
+> **`trace_provenance` is visible differently from the other tools**: `query_graph`/`declare_*` are registered for all workspaces when ScienceMemory is enabled; `trace_provenance` is registered only when the **reviewer specialist is active** (`reviewerSpecialistAvailable(enabled, message)` gating: the user message contains "reviewer specialist" + the toggle is on), invisible to the main agent otherwise. Its description also carries a RESTRICTED USE constraint (only for provenance review, no exploration) — double insurance against misuse, because the reviewer specialist is currently a "main agent + gated tool" model (not a separate subagent), so after activation the main agent can still see the tool.
 
 ## 4. Storage
 
@@ -268,6 +272,6 @@ Connection, auth, and log variables for the sidecar and Node client:
 | `SCIENCE_AGENT_MEMORY_GRAPH_INTERNAL_TOKEN` | `sciencediscovery-memory-graph-local` | Sidecar Bearer token; verified by both Node and sidecar |
 | `SCIENCE_AGENT_MEMORY_GRAPH_LOG_LEVEL` | `INFO` | Log level shared by the sidecar and the Node side (propagated) |
 
-> Enabling ScienceMemory, the storage backend (Local files or Neo4j), and, for Neo4j, the connection address, user, and password are all managed in **System Settings → ScienceMemory** (single toggle; no `.env` edit or stack restart needed).
+> Enabling ScienceMemory is managed in **Settings → Scientific memory** (single toggle; no `.env` edit or stack restart needed). The storage backend (local files or Neo4j) and the Neo4j address, user and password are backend settings written through `PUT /api/memory/settings` (`backend`, `neo4jHttp`, `neo4jUser`, write-only `neo4jPassword`) or seeded by environment variables; the Desktop page does not edit them.
 
 Startup: `scripts/start-stack.sh` unconditionally launches the sidecar with `.sciencediscovery-data/envs/memory-graph/bin/python -m sciencediscovery_memory_graph.server` (the environment is provisioned unconditionally with the stack) and `wait_healthy` waits for `http://127.0.0.1:17674/health`. When the toggle is off the sidecar runs idle; sink writes and read paths short-circuit to return `memory_graph_disabled`.

@@ -24,7 +24,7 @@ const base = {
     apiEntry: "app/services/api/dist/server.js",
     root: "app",
     runnerEntry: "app/services/runner/dist/server.js",
-    webDir: "app/apps/web/dist",
+    webDir: "app/apps/desktop/dist",
   },
   architecture: "x86_64",
   node: { path: "node/bin/node", version: "v22.19.0" },
@@ -82,6 +82,44 @@ describe("payload manifest parsing", () => {
     assert.throws(
       () => parsePayloadManifest(JSON.stringify({ ...base, formatVersion: 3 }), "manifest.json"),
       /understands versions 1, 2/,
+    );
+  });
+
+  test("accepts a Hyperbot payload that declares the embedded runtime home", () => {
+    const hyperbot = { home: "hyperbot", profile: "app/config/hyperbot/profile.json" };
+    const manifest = parsePayloadManifest(JSON.stringify({
+      ...base, agentBackend: "hyperbot", formatVersion: 1, hyperbot,
+    }), "manifest.json");
+    assert.deepEqual(manifest.hyperbot, hyperbot);
+  });
+
+  test("rejects an embedded Hyperbot runtime without agentBackend=hyperbot", () => {
+    assert.throws(
+      () => parsePayloadManifest(JSON.stringify({
+        ...base, formatVersion: 1, hyperbot: { home: "hyperbot" },
+      }), "manifest.json"),
+      /embeds Hyperbot without agentBackend/,
+    );
+  });
+
+  test("accepts and validates the Linux updater build metadata fields", () => {
+    const manifest = parsePayloadManifest(JSON.stringify({
+      ...base,
+      appVersion: "0.4.3",
+      buildDate: "20261217",
+      builtAt: "2026-12-17T04:00:00.000Z",
+      formatVersion: 1,
+    }), "manifest.json");
+    assert.equal(manifest.appVersion, "0.4.3");
+    assert.equal(manifest.buildDate, "20261217");
+    assert.equal(manifest.builtAt, "2026-12-17T04:00:00.000Z");
+    assert.throws(
+      () => parsePayloadManifest(JSON.stringify({ ...base, formatVersion: 1, appVersion: 42 }), "manifest.json"),
+      /invalid appVersion field/,
+    );
+    assert.throws(
+      () => parsePayloadManifest(JSON.stringify({ ...base, formatVersion: 1, builtAt: "  " }), "manifest.json"),
+      /invalid builtAt field/,
     );
   });
 });

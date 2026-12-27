@@ -1,6 +1,6 @@
 # DeepResearchBench evaluation records
 
-The real browser case is `test/deepresearchbench-swarm.spec.ts`. By default it does not
+The real browser case is `apps/desktop/e2e-real/deepresearchbench.real.spec.ts`. By default it does not
 limit delegation count, sources per task or search depth. The Agent chooses
 its research strategy. Existing runtime limits still apply; removing test
 constraints does not disable production safety/resource budgets.
@@ -63,23 +63,42 @@ export JINA_API_KEY='your-jina-key'
 export E2E_DRB_EVALUATION=full
 ```
 
+FACT source fetching and validation use four concurrent URL groups by default.
+Set `E2E_DRB_FACT_WORKERS=1` for a serial comparison, or choose 1–8 workers
+(`evaluate.py --fact-workers` overrides the environment). This limit applies
+per evaluator process; concurrent research shards each have their own pool.
+Cleaning, RACE scoring, citation extraction and deduplication remain sequential.
+The upstream prompts, validation retries and scoring rules are unchanged.
+Scorecards record `fact_workers`; judge calls carry `evidence_id` linking their
+input/output/response files. FACT IDs use `fact-<source ordinal>-<attempt>` in
+deduplicated URL order, independent of completion order. Failed judge calls are
+retained with unknown usage when no usage was returned; absent responses are
+never fabricated. Only the coordinator writes the combined validation snapshot.
+
 Alternatively, use the upstream `openrouter` backend and its
 `OPENROUTER_API_KEY` / `OPENROUTER_BASE_URL` settings. Judge credentials are
 independent of the generator's credentials. Do not commit credentials.
 
-Use the existing isolated Swarm E2E stack/auth and generator settings documented
-in `../../../jiuwen_swarm/README.md` (from the repository root, see
-`jiuwen_swarm/README.md`). Then run from the repository root:
+For a local run, start an isolated JiuwenSwarm stack with task delegation
+enabled. Set `E2E_BASE_URL` and `E2E_API_TOKEN` for that stack and configure
+the generator as described in the [Desktop real suite](../../../apps/desktop/e2e-real/README.md).
+From the repository root, with workspace dependencies installed:
 
 ```bash
-E2E_RESEARCH=1 E2E_SWARM_TASK=1 npm --prefix .e2e run test:real -- deepresearchbench-swarm.spec.ts
+pnpm --filter '@sciencediscovery/desktop^...' build
+node test/sync-e2e.mjs --write
+npm ci --prefix .e2e
+node test/sync-e2e.mjs --link
+node .e2e/node_modules/playwright/cli.js install chromium
+E2E_TASK_DELEGATION=1 E2E_SWARM_TASK=1 node .e2e/node_modules/playwright/cli.js test \
+  --config apps/desktop/e2e-real/playwright.config.ts deepresearchbench.real.spec.ts
 ```
 
-These real cases are excluded from default test collection unless
-`E2E_RESEARCH=1`. The `swarm-research-mocked.spec.ts` journey remains in the
-default mocked PR gate. Do not enable the real research switch in PR gates;
-use an explicit local/manual benchmark run. Real evaluation additionally needs
-the real project and configured generator/Judge credentials.
+Nightly and Release select these real cases from the Desktop catalog. For a
+filtered CI run, use [**Full Hyperbot E2E**](../../../.github/workflows/full-hyperbot-e2e.yml)
+with `research-cases` (for example, `DRB-59,DRB-64`). The separate deterministic
+[`swarm-research.spec.ts`](../../../apps/desktop/e2e-stack/swarm-research.spec.ts)
+uses the Desktop stack suite, not the API-mocked PR suite.
 
 The default run budget is one hour (`E2E_DRB_RUN_TIMEOUT_MS=3600000`).
 DRB-58, DRB-62, and DRB-75 default to 90 minutes; DRB-59 and DRB-64 default

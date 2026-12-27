@@ -26,7 +26,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { PermissionRequest } from "../src/api/types.js";
 import { formatPermissionRequest } from "../src/permission-summary.js";
 import { setLanguage } from "../src/text.js";
-import { PermissionCard } from "../src/views/PermissionCard.js";
+import { EN } from "../src/text/en.js";
+import { ZH } from "../src/text/zh.js";
+import { PermissionCard, RefusedPermissionRow } from "../src/views/PermissionCard.js";
 
 // The language store is module state: leave it in the default for the next test
 // file the runner loads.
@@ -54,6 +56,18 @@ test("a zh-CN card says a shell request in Chinese, not the API's English senten
   assert.doesNotMatch(html, /Run a shell script/);
 });
 
+test("an environment install card names the environment instead of its id", () => {
+  const html = card(request({
+    environmentId: "external-f553f5d4-5167-461e-8b2c-04a97aff123b",
+    kind: "environment",
+    manager: "pip",
+    name: "mac-venv",
+    operation: "install",
+  }, "Install pip packages in named environment external-f553f5d4-5167-461e-8b2c-04a97aff123b"));
+  assert.match(html, /在命名环境 mac-venv 中安装 pip 软件包/);
+  assert.doesNotMatch(html, /external-f553f5d4/);
+});
+
 test("a direct-host request keeps its command and warning in Chinese", () => {
   const html = card(request({
     account: "user:1000:1000",
@@ -66,7 +80,7 @@ test("a direct-host request keeps its command and warning in Chinese", () => {
   }, "DIRECT HOST EXECUTION: Runner local, machine:instance, account user:1000:1000"));
   assert.match(html, /直接在主机上执行/);
   assert.match(html, /不会隔离文件系统、进程或网络/);
-  assert.match(html, /同类授权只覆盖本次 Agent 运行中的这条命令和这个范围/);
+  assert.match(html, /「允许同类操作」覆盖本会话内同一类命令/);
   assert.match(html, /账号 user:1000:1000/);
   // The command is the most consequential line of the card: its newline must
   // survive rendering, which needs the pre-wrap the summary used to lack.
@@ -149,6 +163,39 @@ test("a network card states the per-execution widening and that denial leaves th
   assert.match(english, /direct host execution is not subject to the sandbox network policy/);
 });
 
+test("a directory card states read-only scope and that denial keeps the paths invisible", () => {
+  const description: PermissionDescription = {
+    kind: "directory",
+    mode: "read-only",
+    paths: ["/data/reports", "/data/references"],
+    purpose: "Read the report the user named in the conversation.",
+    runnerId: "local",
+  };
+  const value = { ...request(description, "Mount host directories read-only"), action: "directory" as const };
+  const chinese = card(value);
+  assert.match(chinese, /只读方式挂载进 local 上的沙箱/);
+  assert.match(chinese, /\/data\/reports、\/data\/references/);
+  assert.match(chinese, /沙箱内可读取、不可写入（写入会失败）/);
+  assert.match(chinese, /本次批准不修改任何全局设置/);
+  assert.match(chinese, /拒绝则保持现状：这些路径在沙箱内不可见/);
+  // The store never auto-approves a directory action, so "allow matching" has
+  // nothing to skip: the card offers only the two answers that exist.
+  assert.match(chinese, /仅允许一次/);
+  assert.match(chinese, /拒绝/);
+  assert.doesNotMatch(chinese, /允许同类操作/);
+  // Other actions keep the full three answers — asserted while the Chinese
+  // language is still in force, before the switch below.
+  const shell = card(request({ kind: "shell" }, "Run a shell script"));
+  assert.match(shell, /允许同类操作/);
+  setLanguage("en");
+  const english = card(value);
+  assert.match(english, /Mount host directories read-only into the sandbox on local/);
+  assert.match(english, /readable inside the sandbox, never writable \(writes fail\)/);
+  assert.match(english, /Deny keeps the status quo: these paths stay invisible to the sandbox/);
+  assert.doesNotMatch(english, /Allow this kind/);
+  assert.match(card(request({ kind: "shell" }, "Run a shell script")), /Allow this kind/);
+});
+
 test("a direct-host card says the sandbox network policy and its allowlist do not apply", () => {
   const description: PermissionDescription = {
     account: "user:1000:1000",
@@ -167,4 +214,169 @@ test("a direct-host card says the sandbox network policy and its allowlist do no
   const english = card(value);
   assert.match(english, /sandbox network mode and domain allowlist do not apply/);
   assert.match(english, /a host just denied in the sandbox may still be reached/);
+});
+
+test("every permission card offers all three answers, including a host command (#2136)", () => {
+  const directHost = {
+    action: "direct_code",
+    createdAt: "2026-12-08T00:00:00Z",
+    description: {
+      account: "user:1000:1000",
+      command: "gh issue edit 2136",
+      cwd: "",
+      kind: "direct-host",
+      runnerId: "local",
+      target: "machine:instance",
+      workspaceRoot: "/data/projects/session-1/workspace",
+    },
+    id: "permission-direct",
+    resource: "direct:sha256:9f2c1d",
+    state: "pending",
+    summary: "DIRECT HOST EXECUTION",
+  } as const;
+  const specialist = {
+    action: "direct_code",
+    createdAt: "2026-12-08T00:00:00Z",
+    description: { kind: "specialist-runtime", runtime: "codex", workspaceRoot: "/data/specialists/codex-1" },
+    id: "permission-specialist",
+    resource: "specialist-runtime:codex-1:/data/specialists/codex-1",
+    state: "pending",
+    summary: "Run the specialist",
+  } as const;
+  const sandboxed = request({ kind: "shell" }, "Run a shell script");
+
+  // 「允许同类操作」 is honored again: the grant covers the command's class, so
+  // the card does not protest that the answer cannot keep its promise (#2136).
+  for (const value of [directHost, specialist, sandboxed]) {
+    const html = card(value as never);
+    assert.match(html, new RegExp(ZH.permission.allowOnce));
+    assert.match(html, new RegExp(ZH.permission.allowMatching));
+    assert.match(html, new RegExp(ZH.permission.deny));
+  }
+});
+
+test("the Full access description promises no direct-host exception (#2136)", () => {
+  // The exception was removed from the backend, so the copy must not keep
+  // announcing it: Always Allow means Always Allow.
+  assert.doesNotMatch(ZH.composer.permissionFullDesc, /仍会每次询问/u);
+  assert.doesNotMatch(EN.composer.permissionFullDesc, /still ask each time/u);
+});
+
+/** A refusal that already happened in the same turn, with the structured
+ *  description the product sends today. */
+function refused(id: string, description: PermissionDescription): PermissionRequest {
+  return { ...request(description, "refused in this turn"), decidedAt: "2026-01-01T00:00:10Z", decision: "denied", id, state: "denied" };
+}
+
+const SHELL: PermissionDescription = { kind: "shell" };
+const DIRECT_HOST: PermissionDescription = {
+  account: "user:1000:1000",
+  command: "printf hello",
+  cwd: "",
+  kind: "direct-host",
+  runnerId: "local",
+  target: "machine:instance",
+  workspaceRoot: "/data/projects/session-1/workspace",
+};
+
+test("a repeated ask says which request it is, and a first one says nothing", () => {
+  const first = renderToStaticMarkup(
+    <PermissionCard busy={false} interactive onDecision={() => {}} request={request(SHELL, "Run a shell script")} />,
+  );
+  assert.doesNotMatch(first, /次请求/u);
+  const second = renderToStaticMarkup(
+    <PermissionCard busy={false} count={2} interactive onDecision={() => {}} request={request(SHELL, "Run a shell script")} />,
+  );
+  assert.match(second, /<span class="permission-count">第 2 次请求：<\/span>/u);
+});
+
+test("the refusals of a turn are one folded line, not three buttons again", () => {
+  const html = renderToStaticMarkup(
+    <RefusedPermissionRow requests={[refused("permission-a", SHELL), refused("permission-b", DIRECT_HOST)]} />,
+  );
+  assert.match(html, /class="permission-refused"/u);
+  assert.match(html, /本回合已拒绝（2 次请求）/u);
+  // Each refusal still names the ask it was about.
+  assert.match(html, /Shell/u);
+  assert.match(html, /workspace-code/u);
+  // A direct-host refusal is a sentence plus a command: the newline the sentence
+  // introduces it with has to survive the row, or a multi-line script reads as one
+  // command (#1599 review F3).
+  assert.match(html, /命令：\n/);
+  // The row is a record: it offers no decision.
+  assert.doesNotMatch(html, /<button/u);
+
+  setLanguage("en");
+  const english = renderToStaticMarkup(<RefusedPermissionRow requests={[refused("permission-a", SHELL)]} />);
+  assert.match(english, /Refused this turn \(1 request\)/u);
+
+  assert.equal(renderToStaticMarkup(<RefusedPermissionRow requests={[]} />), "");
+});
+
+test("PTC approval summarizes read-only access and groups all tools in closed details", () => {
+  const tools = Array.from({ length: 32 }, (_, i) => `${["arxiv", "pubmed", "chembl", "other"][i % 4]}:read_${i}`);
+  const approval: PermissionRequest = {
+    ...request({
+      kind: "ptc", tools, command: "MY_TOKEN=[REDACTED] python query.py", cwd: "papers",
+      sandbox: "none", subagentId: "researcher", truncated: true,
+    }, "Short fallback"),
+    action: "connector", resource: "ptc:batch",
+  };
+  for (const language of ["zh-CN", "en"] as const) {
+    setLanguage(language);
+    const html = card(approval);
+    const [visible, details] = html.split("<details><summary>");
+    assert.ok(visible && details);
+    assert.match(visible, language === "en" ? /Allow the script to query research databases/ : /允许脚本查询科研数据库吗/);
+    assert.match(visible, language === "en" ? /Read-only access to 4 sources.*for this run only/ : /只读访问.*4 个数据源，仅限本次运行/);
+    assert.match(visible, /arXiv.*PubMed.*ChEMBL/);
+    assert.match(visible, language === "en" ? /without a sandbox.*external data sources/ : /无沙箱隔离.*外部数据源/);
+    assert.doesNotMatch(visible, /networking is disabled|沙箱禁网|API/);
+    assert.doesNotMatch(visible, /read_|papers|MY_TOKEN|PTC|run_shell|researcher/);
+    assert.match(details, /researcher/);
+    assert.match(details, language === "en" ? /API enforces.*permissions and limits/ : /API.*权限和额度/);
+    assert.doesNotMatch(details, /stays in the sandbox|仍在沙箱内/);
+    assert.match(details, language === "en" ? /32 tools/ : /32 个工具/);
+    assert.match(details, language === "en" ? /Command \(truncated\)/ : /命令（已截断）/);
+    assert.match(details, /MY_TOKEN=\[REDACTED\] python query\.py/);
+    assert.match(details, /papers/);
+    const refused = renderToStaticMarkup(<RefusedPermissionRow requests={[approval]} />);
+    assert.match(refused, /researcher/);
+    assert.doesNotMatch(refused, /sandbox|沙箱|run_shell/i);
+    const rows = [...details.matchAll(/<div><dt>([^<]+)<\/dt><dd>(.*?)<\/dd><\/div>/gu)];
+    assert.deepEqual(rows.map(row => row[1]), ["arXiv", "PubMed", "ChEMBL", "other"]);
+    for (const [i, row] of rows.entries()) {
+      assert.deepEqual([...String(row[2]).matchAll(/<code>([^<]+)<\/code>/gu)].map(match => match[1]),
+        tools.filter((_, index) => index % 4 === i));
+    }
+  }
+});
+
+test("Sandboxed PTC cards disclose external queries before expansion without implying host execution", () => {
+  for (const language of ["zh-CN", "en"] as const) {
+    setLanguage(language);
+    for (const sandbox of ["bubblewrap", "seatbelt"] as const) {
+      const approval = request({ kind: "ptc", sandbox, tools: ["pubmed:search"], command: "python query.py" }, "Fallback");
+      const html = card({ ...approval, action: "connector" });
+      const [visible, details] = html.split("<details><summary>");
+      assert.ok(visible && details);
+      assert.match(visible, language === "en" ? /Read-only access to PubMed for this run only/ : /只读访问 PubMed，仅限本次运行/);
+      assert.match(visible, language === "en"
+        ? /external data sources even when sandbox networking is disabled/
+        : /即使沙箱禁网.*外部数据源/);
+      assert.doesNotMatch(visible, /API|pubmed:search|python query/);
+      assert.doesNotMatch(html, /without a sandbox|无沙箱隔离|Subagent|子代理/i);
+      assert.match(details, language === "en" ? /stays in the sandbox.*network policy does not apply.*API/ : /仍在沙箱内.*API.*不受沙箱网络策略限制/);
+      assert.doesNotMatch(html, /arXiv|ChEMBL|truncated|已截断|工作目录|Working directory/);
+      assert.match(details, language === "en" ? /1 tool\)/ : /1 个工具/);
+      assert.match(details, /pubmed:search/);
+    }
+  }
+});
+
+test("Invalid PTC keys keep the connector fallback and never show a partial grant", () => {
+  const approval = request({ kind: "ptc", sandbox: "none", tools: ["pubmed:search", "broken"], command: "hidden" }, "Fallback");
+  const html = card({ ...approval, action: "connector" });
+  assert.match(html, /使用连接器/);
+  assert.doesNotMatch(html, /PubMed|hidden|ptc-permission/);
 });

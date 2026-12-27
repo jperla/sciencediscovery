@@ -17,6 +17,7 @@ const { after, test } = createTest(import.meta.url, { tags: ["category:ut", "os:
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { connect } from "node:net";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -253,6 +254,37 @@ async function recordingProxy(forwardPort: number): Promise<{
   };
 }
 
+for (const proxied of [false, true]) test(`gateway release closes an idle CONNECT tunnel (${proxied ? "proxy" : "direct"})`, async () => {
+  const directory = await scratchDirectory();
+  const target = await localTarget();
+  const proxy = proxied ? await recordingProxy(target.port) : undefined;
+  const gateway = new EgressGateway(access({ allowPrivateNetwork: true }), join(directory, "idle.sock"), {
+    resolveAddresses: async () => [{ address: "127.0.0.1", family: 4 }],
+    ...(proxy ? { proxy: { mode: "url" as const, url: `http://127.0.0.1:${proxy.port}` } } : {}),
+  });
+  await gateway.listen();
+  const client = connect(gateway.socketPath);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closing: Promise<void> | undefined;
+  try {
+    await once(client, "connect");
+    client.write(`CONNECT example.org:${target.port} HTTP/1.1\r\n\r\n`);
+    const [reply] = await once(client, "data");
+    assert.match(String(reply), /200 Connection Established/);
+    closing = gateway.close();
+    await Promise.race([closing, new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Idle CONNECT blocked gateway release")), 2_000);
+    })]);
+    // Closure must not depend on the sandbox client or origin closing first.
+  } finally {
+    clearTimeout(timer);
+    client.destroy();
+    await (closing ?? gateway.close());
+    await proxy?.close();
+    await target.close();
+  }
+});
+
 test("an allowed domain leaves through the configured proxy, by name", async () => {
   const directory = await scratchDirectory();
   const target = await localTarget();
@@ -456,7 +488,23 @@ test("malformed proxy credentials fail the request instead of killing the runner
   }
 });
 
-test("an IP literal target is rejected even when the allowlist looks permissive", async () => {
+test("a non-loopback IP literal target is rejected even when the allowlist looks permissive", async () => {
+  const directory = await scratchDirectory();
+  const gateway = new EgressGateway(
+    access({ allowPrivateNetwork: true, allowedDomains: ["example.org"] }),
+    join(directory, "egress.sock"),
+  );
+  await gateway.listen();
+  try {
+    const decision = await gateway.decide("10.0.0.1", 4310);
+    assert.equal(decision.allowed, false);
+    assert.match(decision.reason ?? "", /IP address/);
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("a loopback target without a loopback entry is denied with allowlist guidance", async () => {
   const directory = await scratchDirectory();
   const gateway = new EgressGateway(
     access({ allowPrivateNetwork: true, allowedDomains: ["example.org"] }),
@@ -466,7 +514,7 @@ test("an IP literal target is rejected even when the allowlist looks permissive"
   try {
     const decision = await gateway.decide("127.0.0.1", 4310);
     assert.equal(decision.allowed, false);
-    assert.match(decision.reason ?? "", /IP address/);
+    assert.match(decision.reason ?? "", /is loopback; sandbox network access allows loopback only through an allowed-domains entry/);
   } finally {
     await gateway.close();
   }

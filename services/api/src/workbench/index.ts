@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { INBOX_PROJECT_KIND, type ChatMessage, type ComposerReference, type Project, type Session, type WorkbenchSearchResponse, type WorkbenchSearchResult } from "@sciencediscovery/schema";
+import { INBOX_PROJECT_KIND, MAX_CONTEXT_REFERENCES, MAX_MESSAGE_ATTACHMENTS, type ChatMessage, type ComposerReference, type Project, type Session, type WorkbenchSearchResponse, type WorkbenchSearchResult } from "@sciencediscovery/schema";
+import { isAbsolute, win32 } from "node:path";
 
 import { SkillCatalog } from "@sciencediscovery/specialist";
 import { MAX_SCAN_ARTIFACTS, scanArtifacts, type ArtifactScanCandidate } from "../search/artifact-scan.js";
 import type { ArtifactTextReader } from "../search/artifact-text.js";
 import { artifactSearchability } from "../search/searchability.js";
 import { snippetFor } from "../search/snippet.js";
-import { SessionStore } from "../store.js";
+import { INTERRUPTED_DRAFT_NOTE, SessionStore } from "../store.js";
 
 const MAX_SEARCH_RESULTS = 250;
 /** A name hit reads no body, but saying *why* its body was not searched costs
@@ -133,7 +134,7 @@ export async function searchWorkbench(
   // stored English label of the bucket it lives in.
   const scopeName = (project: Project) => (project.kind === INBOX_PROJECT_KIND ? "" : project.name);
   const titleMatches = (session: Session, project: Project) => matches(session.title, scopeName(project), session.id);
-  // An exact Session id is the web client's "open this Session" lookup, not a
+  // An exact Session id is the Desktop client's "open this Session" lookup, not a
   // request to search what was said: the id hit already answers it.
   const idLookup = needle !== "" && [...sessionsByProject.values()].some((sessions) => sessions.some((session) => session.id.toLocaleLowerCase() === needle));
   const snippets = needle && !idLookup
@@ -293,6 +294,44 @@ export async function searchWorkbench(
   };
 }
 
+/** Whether a path names an absolute host path on any supported desktop
+ *  platform. The API may validate a reference submitted by Windows while tests
+ *  or a remote runner read the same stored record on another OS, so both path
+ *  grammars are recognised here; the OS itself still enforces what it can open. */
+function isAbsoluteLocalPath(path: string): boolean {
+  return isAbsolute(path) || win32.isAbsolute(path);
+}
+
+/** The display label for a local path when the caller supplied none. */
+function localPathBaseName(path: string): string {
+  const parts = path.split(/[\\/]+/u).filter((part) => part !== "");
+  return parts.at(-1) ?? path;
+}
+
+/** Validate the shape of a local-path reference. Mount authorization (realpath,
+ *  sensitive roots, the <=16 session mount list and dedup) lives with the
+ *  session-level mount chain; this admission only refuses malformed transport
+ *  values and keeps the read-only path reference exact. */
+function resolveLocalPathReference(reference: ComposerReference): { label: string; path: string; pathKind?: "file" | "directory" } {
+  const requested = reference.path ?? reference.id;
+  if (typeof requested !== "string" || requested.trim() === "") {
+    throw new Error("Local context path is missing or malformed");
+  }
+  if (requested.includes("\0")) throw new Error("Local context path contains a NUL byte");
+  if (!isAbsoluteLocalPath(requested)) throw new Error("Local context path must be absolute");
+  if (reference.pathKind !== undefined && reference.pathKind !== "file" && reference.pathKind !== "directory") {
+    throw new Error("Local context path kind must be file or directory");
+  }
+  const label = typeof reference.label === "string" && reference.label.trim() !== ""
+    ? reference.label.trim()
+    : localPathBaseName(requested);
+  return {
+    label,
+    path: requested,
+    ...(reference.pathKind === undefined ? {} : { pathKind: reference.pathKind }),
+  };
+}
+
 export async function resolveComposerReferences(
   references: ComposerReference[] | undefined,
   sessionId: string,
@@ -300,13 +339,37 @@ export async function resolveComposerReferences(
   skillCatalog: SkillCatalog,
 ): Promise<ComposerReference[]> {
   if (!references?.length) return [];
-  if (references.length > 16) throw new Error("A message can contain at most 16 context references");
+  const attachmentCount = references.filter((reference) => reference?.kind === "workspace_file").length;
+  if (references.length - attachmentCount > MAX_CONTEXT_REFERENCES) {
+    throw new Error(`A message can contain at most ${MAX_CONTEXT_REFERENCES} context references`);
+  }
+  if (attachmentCount > MAX_MESSAGE_ATTACHMENTS) throw new Error(`A message can contain at most ${MAX_MESSAGE_ATTACHMENTS} workspace attachments`);
   const resolved: ComposerReference[] = [];
   const currentSession = store.getSession(sessionId);
   if (!currentSession) throw new Error("Session not found");
   for (const reference of references) {
     if (!reference || typeof reference.id !== "string" || typeof reference.kind !== "string") {
       throw new Error("Composer reference is malformed");
+    }
+    if (reference.kind === "workspace_file") {
+      const requestedPath = reference.path ?? reference.id;
+      if (typeof requestedPath !== "string") throw new Error("Workspace attachment path is malformed");
+      const provenance = store.getWorkspaceFileProvenance(sessionId, requestedPath);
+      if (!provenance) throw new Error(`Attached file is unavailable in this Session: ${requestedPath}`);
+      const { id, path } = provenance.file;
+      resolved.push({ id, kind: "workspace_file", label: path, path, sessionId });
+      continue;
+    }
+    if (reference.kind === "local_path") {
+      const local = resolveLocalPathReference(reference);
+      resolved.push({
+        id: local.path,
+        kind: "local_path",
+        label: local.label,
+        path: local.path,
+        ...(local.pathKind === undefined ? {} : { pathKind: local.pathKind }),
+      });
+      continue;
     }
     if (reference.kind === "artifact") {
       const artifact = store.getProjectArtifact(currentSession.projectId, reference.id)
@@ -349,16 +412,35 @@ export async function resolveComposerReferences(
     values.findIndex((candidate) => candidate.kind === reference.kind && candidate.id === reference.id) === index);
 }
 
-export function messagePromptContent(message: Pick<ChatMessage, "annotations" | "content" | "references" | "runtimeNotice">): string {
+export function messagePromptContent(
+  message: Pick<ChatMessage, "annotations" | "content" | "interrupted" | "references" | "runtimeNotice">,
+): string {
   // Runtime records are stored beside the message body, never inside it. The
   // model input is the only place they are re-attached.
-  const body = message.runtimeNotice
+  const withNotice = message.runtimeNotice
     ? [message.content, message.runtimeNotice.prompt].filter((part) => part.trim()).join("\n\n")
     : message.content;
+  // The same rule for a stopped answer: its draft text is stored alone so the
+  // transcript draws exactly what the reader saw, and the sentence that tells
+  // the model this paragraph is a draft rather than a conclusion is added here.
+  const body = message.interrupted ? [INTERRUPTED_DRAFT_NOTE, "", withNotice].join("\n") : withNotice;
   if (!message.references?.length && !message.annotations?.length) return body;
   const lines = (message.references ?? []).map((reference) => {
+    if (reference.kind === "workspace_file") {
+      return `- Uploaded workspace file: ${JSON.stringify(reference.path ?? reference.label)} (pass this exact path to read_file to inspect it)`;
+    }
+    if (reference.kind === "local_path") {
+      const kind = reference.pathKind === "directory" ? "folder" : "file";
+      // The label is a user-controlled file name: JSON-encode it so a newline,
+      // quote or structured-context marker cannot inject another prompt line.
+      const label = JSON.stringify(String(reference.label ?? ""));
+      const mountNote = process.platform === "win32"
+        ? "read-only cannot be OS-enforced on Windows; do not modify it"
+        : "mounted read-only on the local Runner for this Session (write attempts are denied; not mounted on remote machines); do not modify it";
+      return `- Local path context: ${JSON.stringify(reference.path ?? reference.id)} (${label}, ${kind}); referenced in place, not copied into the workspace; ${mountNote}`;
+    }
     if (reference.kind === "artifact") {
-      return `- Artifact: ${reference.label} (artifact_id=${reference.id}, origin=${reference.origin ?? "unknown"}, created in session ${reference.createdInSessionTitle ?? reference.sessionId ?? "unknown"}); use read_artifact to read its content`;
+      return `- Artifact: ${reference.label} (artifact_id=${reference.id}, origin=${reference.origin ?? "unknown"}, created in session ${reference.createdInSessionTitle ?? reference.sessionId ?? "unknown"}); use the Project artifact reader to read its content`;
     }
     if (reference.kind === "session") return `- Session: ${reference.label} (id: ${reference.id})`;
     return `- Attached skill: ${reference.label} (id: ${reference.id})`;

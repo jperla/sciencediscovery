@@ -14,6 +14,10 @@
 
 import type {
   RunnerCheckResult,
+  RunnerRecoveryResult,
+  RunnerRecoveryPolicy,
+  SandboxKind,
+  SandboxPtcBridge,
   AgentShellExecution,
   Environment,
   KernelMode,
@@ -23,25 +27,62 @@ import type {
 } from "@sciencediscovery/schema";
 import type { WorkspaceAgentOptions } from "@sciencediscovery/workspace";
 import { RunnerUnavailableError } from "@sciencediscovery/workspace";
-import { epochSandboxNetworkAccess } from "@sciencediscovery/schema";
+import { epochDirectoryMounts, epochSandboxNetworkAccess, normalizePermissionDescription, redactPermissionCommand } from "@sciencediscovery/schema";
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { resolve as resolvePath } from "node:path";
-import { createOperationalLogger } from "@sciencediscovery/operational-logging";
+import { createOperationalLogger, shortErrorMessage } from "@sciencediscovery/operational-logging";
 
 import { prepareShellExecutionContext, type ProvenanceRecorder } from "@sciencediscovery/provenance";
+import type { McpGovernanceBroker } from "@sciencediscovery/data-source";
+import { listPtcAllowedTools, ptcToolKey, type McpSourceRegistry } from "@sciencediscovery/mcp-sources";
 import type { RunnerClient } from "@sciencediscovery/executor";
 import type { SessionStore } from "../store.js";
 import { resolveEnvironmentInstallRequest } from "../environment-sources.js";
 import type { AgentPermissionRuntime } from "@sciencediscovery/governance";
+import { defaultPtcSocketDir, startPtcBridge, type PtcBridgeOptions } from "../mcp/ptc-bridge.js";
 import { createSandboxNetworkConsent } from "./sandbox-network-consent.js";
+import { createDirectoryConsent } from "./directory-consent.js";
+import { permissionEpochForRunner } from "./local-context-mounts.js";
 import { syncScientificEnvironmentCatalog } from "../scientific-environment-catalog.js";
 import { readPreparedSkillBundle, readPreparedSkillManifest } from "../skill-sandbox.js";
+import { ScheduleError } from "../schedule/errors.js";
 
 type ExecutionBindings = Pick<
   WorkspaceAgentOptions,
-  "sandboxNetwork" | "directExecution" | "environmentManagement" | "executePython" | "executeScientific" | "executeShell" | "npuBroker" | "observeNpuJob" | "workspaceTransfers" | "shellExecutions" | "timers" | "runnerReadiness"
+  "sandboxNetwork" | "directoryAccess" | "directExecution" | "environmentManagement" | "executePython" | "executeScientific" | "executeShell" | "npuBroker" | "observeNpuJob" | "workspaceTransfers" | "shellExecutions" | "sandboxKindFor" | "timers" | "schedules" | "runnerReadiness"
 >;
+
+// Only dispatched executions own a listener. Admission can reject, replay an
+// existing record, or stop before dispatch, and background acceptance is not completion.
+async function withPtcBridge<T>(
+  options: PtcBridgeOptions | undefined,
+  execute: (bridge: { ptcBridge?: SandboxPtcBridge }) => Promise<T>,
+): Promise<T> {
+  if (!options) return execute({});
+  const handle = await startPtcBridge(options);
+  try {
+    const { endpoint, token } = handle;
+    const ptcBridge: SandboxPtcBridge = endpoint.kind === "unix"
+      ? { kind: "unix", socketPath: endpoint.socketPath, token }
+      : { kind: "tcp", port: endpoint.port, token };
+    return await execute({ ptcBridge });
+  } finally {
+    await handle.close();
+  }
+}
+
+function scheduleToolError(error: unknown): never {
+  if (error instanceof ScheduleError) throw new Error(`${error.code}: ${error.message}`);
+  throw error;
+}
+
+function scheduleTimingSummary(timing: { kind: string; seconds?: number; expression?: string; rrule?: string; timezone?: string }): string {
+  if (timing.kind === "after" || timing.kind === "every") return `${timing.kind} ${timing.seconds ?? "?"}s`;
+  if (timing.kind === "cron") return `cron "${timing.expression ?? ""}" (${timing.timezone ?? "missing timezone"})`;
+  if (timing.kind === "rrule") return `rrule ${String(timing.rrule ?? "").replace(/\s+/gu, " ").slice(0, 300)}`;
+  return timing.kind;
+}
 
 /**
  * A remote machine this Session is allowed to use. Resolution happens per call
@@ -58,7 +99,11 @@ export interface RemoteExecutionTarget {
 }
 
 export interface WorkspaceExecutionBindingOptions {
+  /** Lifetime of a child agent, independent of individual tool waits. */
+  ownerSignal?: AbortSignal;
   explicitHandoff?: boolean;
+  /** Only ask opts into automatic UI decisions; fail/absent preserve legacy failure delivery. */
+  runnerRecovery?: RunnerRecoveryPolicy;
   beginExternalWait?: () => (() => void);
   agentId: string;
   rootRunId?: string;
@@ -90,11 +135,30 @@ export interface WorkspaceExecutionBindingOptions {
   sessionId: string;
   store: SessionStore;
   workspaceRoot: string;
+  /** The validated external Project root when the workspace is the user's own
+   *  folder. Sent with every execution so the Runner can authorize it (and
+   *  exempt it from the product workspace quota). */
+  workspaceExternalRoot?: string;
+  /** Optional governed PTC bridge dependencies for `run_shell(ptc_sources=...)`. */
+  ptc?: {
+    broker: Pick<McpGovernanceBroker, "invoke">;
+    enabledSourceIds: readonly string[];
+    projectId: string;
+    registry: McpSourceRegistry;
+  };
   /** When set, this workspace runs inside a subagent: passed through to
    * provenanceRecorder.execute* so products hang off the subagent's child
    * SubTask instead of a per-execution SubTask. Absent in main-agent context. */
   parentSubagentId?: string;
 }
+
+/**
+ * How long `run_shell` waits to learn a target Runner's sandbox kind (#2071).
+ * The answer only decides how one path is spelled, and the Runner serves it
+ * from its cached capability, so waiting anywhere near the minute a first
+ * capability probe may take would only hold up the Shell's permission card.
+ */
+const SANDBOX_KIND_TIMEOUT_MS = 5_000;
 
 /** Build the shared governed handlers; only identity and observability policy differ. */
 export function createWorkspaceExecutionBindings(
@@ -135,6 +199,27 @@ export function createWorkspaceExecutionBindings(
     return resolved ? { sandboxEgressProxy: resolved } : {};
   };
   /**
+   * The read-only GitHub token the local Runner exports as GH_TOKEN to a
+   * sandboxed shell. Read per execution so a settings change lands on the next
+   * run without an epoch rotation; a remote Runner never receives it (the token
+   * belongs to this host and is not shipped to another machine). Spread into
+   * the recorder options, which strips it from the persisted execution context
+   * and removes it from the restart-safe digest. A token that cannot be read
+   * degrades to no injection instead of failing the shell.
+   */
+  const githubReadToken = async (runnerId: string): Promise<{ githubReadToken?: string }> => {
+    if (runnerId !== "local") return {};
+    const read = options.store.getGithubSandboxToken;
+    if (typeof read !== "function") return {};
+    try {
+      const token = await read.call(options.store);
+      return token ? { githubReadToken: token } : {};
+    } catch (error) {
+      executionLogger().warn("github_read_token_unavailable", { errorMessage: shortErrorMessage(error) });
+      return {};
+    }
+  };
+  /**
    * The NPU cards the operator ticked for whichever Runner this execution
    * lands on. Resolved per execution rather than per Session: the selection is
    * a property of the machine, and a Session that switches machines must get
@@ -166,6 +251,9 @@ export function createWorkspaceExecutionBindings(
         ...(options.skillPackagesRoot ? { skillPackagesRoot: options.skillPackagesRoot } : {}),
       };
     }
+    if (options.workspaceExternalRoot) {
+      throw new Error("An external workspace Project can only run on the local machine; its folder exists only there");
+    }
     const target = options.remoteTargets?.find((candidate) => candidate.runnerId === requested);
     if (!target) {
       const allowed = options.remoteTargets?.map((candidate) => candidate.runnerId) ?? [];
@@ -182,6 +270,27 @@ export function createWorkspaceExecutionBindings(
       runnerWorkspaceKey: target.workspaceKey,
     };
   };
+  // The catalog carries the user-facing name; a permission card that shows the
+  // id instead cannot be matched to the environment the user chose. A remote
+  // Runner's catalog is read from that Runner: it is deliberately not copied
+  // into the local store. That read must not hold the approval card forever, so
+  // an unresponsive Runner falls back to the id.
+  const environmentDisplayName = async (
+    environmentId: string,
+    target: ReturnType<typeof resolveExecutionTarget>,
+  ): Promise<string | undefined> => {
+    if (target.runnerWorkspaceKey) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const environments = await Promise.race([
+        // The lazy client getter throws synchronously for a disconnected
+        // remote, so the call must happen inside a promise to reach the catch.
+        Promise.resolve().then(() => target.runnerClient.listEnvironments()).catch(() => []),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2_000); }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      return environments?.find(item => item.id === environmentId)?.name;
+    }
+    return options.store.listEnvironments?.().find(item => item.id === environmentId)?.name;
+  };
   /**
    * The execution's machine, with this run's frozen Skill packages already on
    * it. A remote Runner cannot mount this machine's staging root, so the
@@ -189,11 +298,35 @@ export function createWorkspaceExecutionBindings(
    * mount path; a failed sync fails the execution rather than running without
    * the Skills the Session selected.
    */
-  // These records describe FAILED calls, not scheduled executions. They only
-  // let this agent explicitly ask the user about an operation it attempted.
+  // These records describe pre-dispatch blockers, never scheduled executions.
+  // Ask policy waits for the user; fail policy returns the blocker immediately.
   const blockedOperations = new Map<string, { runner: RunnerCheckResult; toolCallId?: string; summary: string;
     requiresShell?: boolean }>();
   const waitingOperations = new Set<string>();
+  /**
+   * Which sandbox the target Runner runs, for the tool layer's path spelling
+   * (#2071). The capability probe is a round trip, so the answer is cached per
+   * Runner for this run; it only changes when the machine is replaced. A
+   * failure is not cached: an unreachable Runner answers later, when it is
+   * reachable. The tool layer asks only for a command that names the workspace
+   * by its host path, and asks before the user's Shell decision, so the wait
+   * ends with the run and is bounded by SANDBOX_KIND_TIMEOUT_MS.
+   */
+  const sandboxKinds = new Map<string, SandboxKind>();
+  const sandboxKindFor = async (runnerId?: string, signal?: AbortSignal): Promise<SandboxKind | undefined> => {
+    const key = runnerId?.trim() || "local";
+    const known = sandboxKinds.get(key);
+    if (known) return known;
+    try {
+      const bounded = AbortSignal.timeout(SANDBOX_KIND_TIMEOUT_MS);
+      const capability = await resolveExecutionTarget(key).runnerClient
+        .executionCapability(false, signal ? AbortSignal.any([signal, bounded]) : bounded);
+      sandboxKinds.set(key, capability.sandbox);
+      return capability.sandbox;
+    } catch {
+      return undefined;
+    }
+  };
   /**
    * `requiresShell` narrows readiness to the managed Shell as well, so a
    * `wait_for_runner` recheck and its alternative machines answer the same
@@ -256,6 +389,55 @@ export function createWorkspaceExecutionBindings(
     options.store.assertSessionAllowsRunner(options.sessionId, runnerId);
     return result;
   };
+  const waitForRunner = async (operationId: string, signal?: AbortSignal, waitToolCallId?: string): Promise<RunnerRecoveryResult> => {
+    signal?.throwIfAborted();
+    const operation = blockedOperations.get(operationId);
+    if (!operation || waitingOperations.has(operationId)) throw new Error("Unknown, expired or already waiting operation for this Agent run");
+    options.store.assertSessionWritable(options.sessionId);
+    options.store.assertSessionAllowsRunner(options.sessionId, operation.runner.runnerId);
+    waitingOperations.add(operationId);
+    let release: (() => void) | undefined;
+    try {
+      release = options.beginExternalWait?.();
+      const alternatives = [];
+      for (const runnerId of options.store.effectiveRunnerIds(options.sessionId)) {
+        if (runnerId === operation.runner.runnerId) continue;
+        try {
+          if ((await checkRunner(runnerId, signal, false, operation.requiresShell)).ready) alternatives.push({ runnerId, label: runnerId });
+        } catch { signal?.throwIfAborted(); }
+      }
+      const blocked = { sessionId: options.sessionId, executionId: options.executionId,
+        agentId: options.agentId, operationId, toolCallId: operation.toolCallId,
+        runnerId: operation.runner.runnerId, reason: operation.runner.reason,
+        suggestions: operation.runner.suggestions, summary: operation.summary, alternatives };
+      executionLogger().info("runner_wait_requested", { ...blocked, waitToolCallId });
+      const decision = await options.store.executionBlocks.wait(blocked, signal);
+      blockedOperations.delete(operationId);
+      signal?.throwIfAborted();
+      options.store.assertSessionWritable(options.sessionId);
+      executionLogger().info("execution_decision", { ...blocked, decision });
+      if (decision.action === "cancel") return { action: "cancel", operationId, dispatched: false,
+        // No fresh check runs on this branch, so naming `check_runner` as
+        // the way to recheck a blocker it cannot report would send the
+        // caller in a circle (#1108 criterion 7). Also forbid waiting again
+        // because this operationId has already been removed.
+        instruction: "This operation was cancelled or the wait expired. The decision is final: do not call wait_for_runner or resubmit it without a new user request. You may continue unrelated work." };
+      const runner = await checkRunner(decision.action === "switch" ? decision.runnerId : operation.runner.runnerId,
+        signal, true, operation.requiresShell);
+      operation.runner = runner;
+      if (!runner.ready) blockedOperations.set(operationId, operation);
+      // Never execute here: a completed failed call cannot come back to life.
+      return { action: decision.action, operationId, dispatched: false, runner,
+        instruction: runner.ready
+          ? "Runner is ready. No code was executed. Decide whether to issue a NEW execution call. For a switched Runner prepare its workspace, inputs and environment first; normal permissions still apply."
+          : "Runner is still unavailable. No code was executed. Decide whether to wait again, do other work or finish; do not automatically retry." };
+    } finally {
+      release?.(); waitingOperations.delete(operationId);
+      // Failed rechecks can be discussed and explicitly waited on again.
+      if (signal?.aborted) blockedOperations.delete(operationId);
+    }
+  };
+
   /**
    * `requiresShell` blocks a Shell call when the Runner explicitly reports its
    * managed Shell as unavailable. An absent `shell` field means an older
@@ -264,6 +446,14 @@ export function createWorkspaceExecutionBindings(
    */
   const prepareExecutionTarget = async (machine: string | undefined, signal?: AbortSignal, toolCallId?: string,
     summary = "Scientific execution", requiresShell = false) => {
+    if (options.workspaceExternalRoot) {
+      // Say the folder is gone before spending a Runner readiness probe or
+      // creating an execution record the user would see as a mystery failure.
+      const status = await options.store.projectWorkspaceStatus(options.store.getSession(options.sessionId)!.projectId);
+      if (!status.exists || !status.writable) {
+        throw new Error(`${status.reason ?? "The external workspace folder is unavailable"}. Choose the folder again for this Project.`);
+      }
+    }
     const runner = await checkRunner(machine, signal, false, requiresShell);
     if (!runner.ready) {
       const shellUnavailable = requiresShell && runner.capability?.shell?.available === false;
@@ -274,11 +464,21 @@ export function createWorkspaceExecutionBindings(
         else throw new Error("Too many pending Runner decisions; resolve existing requests first");
       }
       blockedOperations.set(operationId, { runner, toolCallId, summary: summary.slice(0, 500), requiresShell });
-      throw new RunnerUnavailableError({ code: "RUNNER_UNAVAILABLE", dispatched: false, operationId, runner,
+      let recovery: RunnerRecoveryResult | undefined;
+      if (options.runnerRecovery === "ask") {
+        recovery = await waitForRunner(operationId, signal);
+        // Only explicit user rechecks drive recovery; no polling or model turn.
+        while (recovery.action !== "cancel" && recovery.runner?.ready === false) {
+          recovery = await waitForRunner(operationId, signal);
+        }
+      }
+      signal?.throwIfAborted();
+      throw new RunnerUnavailableError({ code: "RUNNER_UNAVAILABLE", dispatched: false, operationId, runner, ...(recovery ? { recovery } : {}),
         instruction: (shellUnavailable
           ? "This call has finished without dispatching code: the target Runner reports its managed Shell as unavailable, so no Shell execution record was created. The independent Python execution channel is unaffected; python -c through run_shell still requires Bash. Report the Shell blocker with its repair steps. "
           : "This call has finished without dispatching code. ")
-          + "Decide whether to continue other work, explain the blocker and finish, or wait for user help. If you decide to wait, including when the user requested a pause for their decision, call wait_for_runner(operation_id); text saying 'paused' or 'waiting' does not create a pending operation or interactive card. Showing the card does not repair, install, switch machines or execute code and needs no extra confirmation merely to display the requested choices. Preserve the user's constraints after receiving their decision. check_runner is diagnostic only. Do not repeatedly retry unchanged failures. Nothing will execute automatically." });
+          + (recovery ? "The framework paused this operation for a Runner decision. " + recovery.instruction
+            : "Decide whether to continue other work, explain the blocker and finish, or call wait_for_runner(operation_id) for user help. Nothing executes automatically. Preserve the user's constraints and do not repeatedly retry unchanged failures.") });
     }
     let target = resolveExecutionTarget(machine);
     if (target.runnerId !== "local" && options.skillPackagesRoot) {
@@ -299,16 +499,79 @@ export function createWorkspaceExecutionBindings(
   const networkConsent = createSandboxNetworkConsent({ ...options,
     assertRunner: (runnerId) => { resolveExecutionTarget(runnerId); },
   });
+  /**
+   * The environment a user pinned for this Session, before the model's own
+   * `environment_id`. `undefined` follows the global default; `null` forces the
+   * managed environment; a string names an external one.
+   */
+  const sessionEnvironment = (runnerId: string): { environmentId?: string } | undefined => {
+    // The catalog behind the control plane belongs to the local Runner. A
+    // remote Runner has its own environments and would fail on an id it never
+    // registered, so the override only applies where it can be resolved.
+    if (runnerId !== "local") return undefined;
+    const override = options.store.getSessionSettings?.(options.sessionId)?.effective?.externalEnvironmentId;
+    const selected = override !== undefined ? override : options.store.getDefaultExternalEnvironmentId?.();
+    if (selected === undefined) return undefined;
+    if (selected === null) return { environmentId: undefined };
+    const environment = options.store.listEnvironments?.().find((candidate) => candidate.id === selected);
+    if (!environment || environment.kind !== "external" || environment.status !== "ready") {
+      throw new Error(`The selected external environment is missing or not ready: ${selected}`);
+    }
+    return { environmentId: selected };
+  };
+  const directoryConsent = createDirectoryConsent({ ...options,
+    assertRunner: (runnerId) => { resolveExecutionTarget(runnerId); },
+  });
+  const preflightPtc = async (
+    runnerId: string, requestedPtcSources: string[], code: string, cwd?: string, signal?: AbortSignal,
+  ) => {
+    if (runnerId !== "local") {
+      throw new Error("PTC_UNSUPPORTED: Programmatic Tool Calling is not supported on remote SSH Runners");
+    }
+    if (!options.ptc) {
+      throw new Error("PTC_UNSUPPORTED: Programmatic Tool Calling is not enabled on this runtime");
+    }
+    const enabledSet = new Set(options.ptc.enabledSourceIds);
+    const selectedSources = [...new Set(requestedPtcSources)].filter((sourceId) => enabledSet.has(sourceId));
+    const allowedTools = listPtcAllowedTools(options.ptc.registry, selectedSources);
+    if (allowedTools.length === 0) {
+      throw new Error(
+        `PTC_TOOL_NOT_ALLOWED: No enabled built-in read-only PTC tools match requested sources (${requestedPtcSources.join(", ")}). `
+        + "Custom MCP connectors and artifact-plan/download tools are excluded from PTC.",
+      );
+    }
+    const grantedToolKeys = allowedTools.map((tool) => ptcToolKey(tool.sourceId, tool.toolId));
+    const targetSandbox = await sandboxKindFor(runnerId, signal);
+    signal?.throwIfAborted();
+    if (targetSandbox !== "bubblewrap" && targetSandbox !== "seatbelt" && targetSandbox !== "none") {
+      throw new Error("PTC_UNSUPPORTED: Unable to determine target Runner sandbox kind for PTC bridge transport");
+    }
+    const description = normalizePermissionDescription({
+      kind: "ptc",
+      command: redactPermissionCommand(code),
+      cwd,
+      ...permissionScope(),
+      sandbox: targetSandbox,
+      tools: grantedToolKeys,
+    });
+    if (description?.kind !== "ptc") {
+      throw new Error("PTC_TOOL_NOT_ALLOWED: Cannot represent the requested scope on the approval card");
+    }
+    return { config: options.ptc, description, grantedToolKeys, selectedSources, targetSandbox };
+  };
   const prepareShell = async (
       code: string,
       kernelMode: KernelMode,
       signal?: AbortSignal,
       toolCallId?: string,
       machine?: string,
-      environment?: { environmentId?: string; cwd?: string; networkAuthorizationId?: string } & import("@sciencediscovery/schema").ShellRecoveryOptions,
+      environment?: { environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string; ptcSources?: string[] } & import("@sciencediscovery/schema").ShellRecoveryOptions,
     ) => {
       options.store.assertSessionWritable(options.sessionId);
       let target = resolveExecutionTarget(machine);
+      const ptc = environment?.ptcSources?.length
+        ? await preflightPtc(target.runnerId, environment.ptcSources, code, environment.cwd, signal)
+        : undefined;
       const scope = { code, cwd: environment?.cwd ?? "" };
       // A one-use network token issued for the execution the user just approved
       // (same code, cwd and Runner, and not an Always Allow auto-approval)
@@ -330,6 +593,8 @@ export function createWorkspaceExecutionBindings(
           ...(toolCallId ? { toolCallId } : {}),
           summary: `Run a shell script ${target.remoteHostAlias ? `on ${target.remoteHostAlias} ` : ""}${options.permissionScopeLabel}`,
           description: {
+            command: redactPermissionCommand(code),
+            ...(environment?.cwd ? { cwd: environment.cwd } : {}),
             kind: "shell",
             ...(target.remoteHostAlias ? { remoteHostAlias: target.remoteHostAlias } : {}),
             ...permissionScope(),
@@ -338,13 +603,83 @@ export function createWorkspaceExecutionBindings(
         shellApprovalSource = authorization?.source;
       }
       target = await prepareExecutionTarget(machine, signal, toolCallId, "Run shell: " + code, true);
-      const permissionEpoch = await networkConsent.consume(environment?.networkAuthorizationId, target.runnerId, signal);
-      return { prepared: {
+      // One authorization kind per call keeps the epoch derivation single-source:
+      // both tokens are one-use, so burning one then rejecting the other would
+      // strand a spent approval behind a failed call.
+      if (environment?.networkAuthorizationId !== undefined && environment?.directoryAuthorizationId !== undefined) {
+        throw new Error("Pass at most one authorization kind per run_shell call");
+      }
+      // Resolve the pinned environment before spending a one-use network
+      // ticket: a stale pin must fail without destroying the approval the
+      // user just gave.
+      const selection = sessionEnvironment(target.runnerId);
+      const environmentId = selection ? selection.environmentId : environment?.environmentId;
+      let ptcOptions: PtcBridgeOptions | undefined;
+      if (ptc) {
+        const { grantedToolKeys, selectedSources, targetSandbox } = ptc;
+        const directNotice = targetSandbox === "none"
+          ? " Direct (unsandboxed) execution enforces PTC governance at the API boundary (token, allowlist, pre-authorization, budgets, audit), not via OS isolation."
+          : "";
+        const parentToolCallId = toolCallId ?? `ptc-shell-${randomUUID()}`;
+        // Keep the hash in segment 2 because `permissionMatcherResource` and
+        // Desktop `permissionMatchingKey` match connectors on the first two
+        // colon-separated segments; `ptc:read-only:<hash>` would collapse
+        // distinct PTC executions onto one shared `ptc:read-only` key.
+        const ptcResource = `ptc:${createHash("sha256").update(JSON.stringify({
+          executionId: options.executionId,
+          parentToolCallId,
+          tools: grantedToolKeys,
+        })).digest("hex").slice(0, 24)}`;
+        const toolList = grantedToolKeys.join(", ");
+        const toolSummary = toolList.length <= 200 ? toolList : `${grantedToolKeys.length} tools (see permission details)`;
+        const ptcAuthorization = await options.permission.requirePrivilege({
+          action: "connector",
+          executionId: options.executionId,
+          resource: ptcResource,
+          signal,
+          ...(toolCallId ? { toolCallId } : {}),
+          summary: `Allow PTC for this run_shell execution. Independent of sandbox networkPolicy.${directNotice} Read-only tools: ${toolSummary}.`,
+          description: ptc.description,
+        });
+        if (ptcAuthorization.action !== "connector" || ptcAuthorization.resource !== ptcResource || ptcAuthorization.outcome !== "allowed") {
+          throw new Error("PTC authorization does not match the requested connector access");
+        }
+        ptcOptions = {
+          authorization: ptcAuthorization,
+          broker: ptc.config.broker,
+          enabledSourceIds: selectedSources,
+          grantedToolKeys,
+          ...(options.parentSubagentId ? { parentSubagentId: options.parentSubagentId } : {}),
+          parentToolCallId,
+          projectId: ptc.config.projectId,
+          registry: ptc.config.registry,
+          sessionId: options.sessionId,
+          signal: options.ownerSignal ?? signal,
+          transport: targetSandbox === "bubblewrap"
+            ? { kind: "unix", socketDir: defaultPtcSocketDir(options.store.dataDir) }
+            : { kind: "tcp" },
+          turnId: options.executionId,
+        };
+      }
+      // D1: consume the directory ticket after the shell approval so a
+      // blocked/denied shell card never burns a one-use mount authorization.
+      // The mounts ride the epoch, not the request: the derived epoch is the
+      // standing snapshot the Runner validates and binds.
+      // Spend a one-use ticket only after every required approval has succeeded.
+      const permissionEpoch = permissionEpochForRunner(
+        environment?.directoryAuthorizationId !== undefined
+          ? await directoryConsent.consume(environment.directoryAuthorizationId, target.runnerId, signal)
+          : await networkConsent.consume(environment?.networkAuthorizationId, target.runnerId, signal),
+        target.runnerId,
+      );
+      return {
+        ptcOptions,
+        prepared: {
         agentId: options.agentId,
         code,
         ...(environment?.recoveryMetadataPath ? { recoveryMetadataPath: environment.recoveryMetadataPath } : {}),
         ...(environment?.recoveryContext ? { recoveryContext: environment.recoveryContext } : {}),
-        ...(environment?.environmentId ? { environmentId: environment.environmentId } : {}),
+        ...(environmentId ? { environmentId } : {}),
         ...(environment?.cwd !== undefined ? { cwd: environment.cwd } : {}),
         artifactPathPrefix: options.artifactPathPrefix,
         executionTimeoutMs: options.executionTimeoutMs,
@@ -360,7 +695,9 @@ export function createWorkspaceExecutionBindings(
         ...npuDevices(target.runnerId),
         ...(target.remoteHostAlias ? { remoteHostAlias: target.remoteHostAlias } : {}),
         ...(target.runnerWorkspaceKey ? { runnerWorkspaceKey: target.runnerWorkspaceKey } : {}),
+        ...(!target.runnerWorkspaceKey && options.workspaceExternalRoot ? { workspaceExternalRoot: options.workspaceExternalRoot } : {}),
         ...sandboxEgressProxy(permissionEpoch),
+        ...await githubReadToken(target.runnerId),
         sessionId: options.sessionId,
         signal,
         ...(toolCallId ? { toolCallId } : {}),
@@ -391,6 +728,13 @@ export function createWorkspaceExecutionBindings(
    */
   const delivered = <T extends Pick<AgentShellExecution, "id" | "state">>(record: T): T => {
     if (!pending(record)) options.store.notifications.markRead(executionOwner, "execution", record.id);
+    const result = (record as Partial<AgentShellExecution>).result;
+    const authorizationId = result?.networkPermission?.authorizationId;
+    if (authorizationId && !networkConsent.isAuthorizationActive(authorizationId)) {
+      const view = structuredClone(record);
+      delete (view as Partial<AgentShellExecution>).result!.networkPermission!.authorizationId;
+      return view;
+    }
     return record;
   };
   const readSessionNpuJob = async (jobId: string) => {
@@ -413,6 +757,9 @@ export function createWorkspaceExecutionBindings(
   };
   const directScope = async (runnerId: string, cwdValue: string, signal?: AbortSignal) => {
     signal?.throwIfAborted();
+    if (options.workspaceExternalRoot) {
+      throw new Error("Direct host execution is not available for an external workspace Project; run the command in the sandboxed workspace instead");
+    }
     const target = resolveExecutionTarget(runnerId);
     options.store.assertSessionWritable(options.sessionId);
     if (!options.rootRunId) throw new Error("Direct execution requires an active owning run");
@@ -438,6 +785,7 @@ export function createWorkspaceExecutionBindings(
   };
   const common: ExecutionBindings = {
     sandboxNetwork: { request: networkConsent.request },
+    directoryAccess: { request: directoryConsent.request },
     directExecution: {
       request: async (input, signal, toolCallId) => {
         const blocked = input.operationId === undefined ? undefined : blockedOperations.get(input.operationId);
@@ -450,7 +798,7 @@ export function createWorkspaceExecutionBindings(
           run: options.executionId, agent: options.agentId, session: options.sessionId, command: input.command })).digest("hex");
         const authorization = await options.permission.requirePrivilege({ action: "direct_code", executionId: options.executionId,
           toolCallId, resource, signal,
-          summary: `DIRECT HOST EXECUTION: Runner ${scope.runnerId}, ${scope.target}, account ${scope.account}, workspace ${scope.workspaceRoot}, cwd ${scope.cwd}. No sandbox filesystem, process or network isolation; host credentials may be accessible. Host effects cannot all be tracked or rolled back. Matching consent covers only this exact command and scope during this Agent run, with no fixed TTL. Approval does not execute. Command:\n${input.command}`,
+          summary: `DIRECT HOST EXECUTION: Runner ${scope.runnerId}, ${scope.target}, account ${scope.account}, workspace ${scope.workspaceRoot}, cwd ${scope.cwd}. No sandbox filesystem, process or network isolation; host credentials may be accessible. Host effects cannot all be tracked or rolled back. Allow similar covers this kind of command — the program plus its declared subcommands, or the exact line for a program with no declared subcommand — for the rest of this Session on this same Runner, target, account, workspace and cwd, until it is revoked; a flag before the subcommand is complete, a chained line or a wrapped line is covered only as itself. There is no fixed TTL. Approval does not execute. Command:\n${input.command}`,
           description: {
             account: scope.account, command: input.command, cwd: scope.cwd, kind: "direct-host",
             runnerId: scope.runnerId, target: scope.target, workspaceRoot: scope.workspaceRoot, ...permissionScope(),
@@ -491,6 +839,7 @@ export function createWorkspaceExecutionBindings(
         signal?.throwIfAborted();
         const directAuthorization = { authorizationId: input.authorizationId, ...scope, runId: options.executionId, agentId: options.agentId };
         return delivered(await options.store.shellExecutions.start(executionOwner, {
+          ownerSignal: options.ownerSignal,
           runnerId: ticket.runnerId, turnId: options.executionId, workspaceId: options.store.workspaceIdentity(options.sessionId, options.agentId, ticket.runnerId).id,
         }, () => resolveExecutionTarget(ticket.runnerId).runnerClient,
         (id, dispatch, completionStatus) => options.provenanceRecorder.executeShell({
@@ -498,7 +847,7 @@ export function createWorkspaceExecutionBindings(
           executionId: id, dispatch, completionStatus, executionTimeoutMs: options.executionTimeoutMs,
           maxOutputBytes: options.maxOutputBytes, maxWorkspaceBytes: options.maxWorkspaceBytes,
           artifactPathPrefix: options.artifactPathPrefix, parentSubagentId: options.parentSubagentId, explicitHandoff: options.explicitHandoff,
-          permissionEpoch: options.permission.getEpoch(), runnerId: ticket.runnerId, runnerClient: resolveExecutionTarget(ticket.runnerId).runnerClient,
+          permissionEpoch: permissionEpochForRunner(options.permission.getEpoch(), ticket.runnerId), runnerId: ticket.runnerId, runnerClient: resolveExecutionTarget(ticket.runnerId).runnerClient,
           ...(ticket.runnerWorkspaceKey ? { runnerWorkspaceKey: ticket.runnerWorkspaceKey } : {}),
           ...(resolveExecutionTarget(ticket.runnerId).remoteHostAlias ? { remoteHostAlias: resolveExecutionTarget(ticket.runnerId).remoteHostAlias } : {}),
           sessionId: options.sessionId, toolCallId, turnId: options.executionId, workspaceRoot: ticket.workspaceRoot,
@@ -507,53 +856,7 @@ export function createWorkspaceExecutionBindings(
     },
     runnerReadiness: {
       check: (machine, signal) => checkRunner(machine, signal),
-      wait: async (operationId, signal, waitToolCallId) => {
-        signal?.throwIfAborted();
-        const operation = blockedOperations.get(operationId);
-        if (!operation || waitingOperations.has(operationId)) throw new Error("Unknown, expired or already waiting operation for this Agent run");
-        options.store.assertSessionWritable(options.sessionId);
-        options.store.assertSessionAllowsRunner(options.sessionId, operation.runner.runnerId);
-        waitingOperations.add(operationId);
-        let release: (() => void) | undefined;
-        try {
-          release = options.beginExternalWait?.();
-          const alternatives = [];
-          for (const runnerId of options.store.effectiveRunnerIds(options.sessionId)) {
-            if (runnerId === operation.runner.runnerId) continue;
-            try {
-              if ((await checkRunner(runnerId, signal, false, operation.requiresShell)).ready) alternatives.push({ runnerId, label: runnerId });
-            } catch { signal?.throwIfAborted(); }
-          }
-          const blocked = { sessionId: options.sessionId, executionId: options.executionId,
-            agentId: options.agentId, operationId, toolCallId: operation.toolCallId,
-            runnerId: operation.runner.runnerId, reason: operation.runner.reason,
-            suggestions: operation.runner.suggestions, summary: operation.summary, alternatives };
-          executionLogger().info("runner_wait_requested", { ...blocked, waitToolCallId });
-          const decision = await options.store.executionBlocks.wait(blocked, signal);
-          blockedOperations.delete(operationId);
-          signal?.throwIfAborted();
-          options.store.assertSessionWritable(options.sessionId);
-          executionLogger().info("execution_decision", { ...blocked, decision });
-          if (decision.action === "cancel") return { action: "cancel", operationId, dispatched: false,
-            // No fresh check runs on this branch, so naming `check_runner` as
-            // the way to recheck a blocker it cannot report would send the
-            // caller in a circle (#1108 criterion 7).
-            instruction: "This operation was cancelled or the wait expired. Do not resubmit it without a new user request. You may continue unrelated work." };
-          const runner = await checkRunner(decision.action === "switch" ? decision.runnerId : operation.runner.runnerId,
-            signal, true, operation.requiresShell);
-          operation.runner = runner;
-          if (!runner.ready) blockedOperations.set(operationId, operation);
-          // Never execute here: a completed failed call cannot come back to life.
-          return { action: decision.action, operationId, dispatched: false, runner,
-            instruction: runner.ready
-              ? "Runner is ready. No code was executed. Decide whether to issue a NEW execution call. For a switched Runner prepare its workspace, inputs and environment first; normal permissions still apply."
-              : "Runner is still unavailable. No code was executed. Decide whether to wait again, do other work or finish; do not automatically retry." };
-        } finally {
-          release?.(); waitingOperations.delete(operationId);
-          // Failed rechecks can be discussed and explicitly waited on again.
-          if (signal?.aborted) blockedOperations.delete(operationId);
-        }
-      },
+      wait: waitForRunner,
     },
     timers: {
       create: async (input) => {
@@ -571,6 +874,90 @@ export function createWorkspaceExecutionBindings(
         const owner = { sessionId: options.sessionId, agentId: options.agentId };
         options.store.notifications.cancelTimer(owner, id);
         return options.store.notifications.timers(owner).find((timer) => timer.id === id);
+      },
+    },
+    schedules: {
+      create: async (input, signal) => {
+        options.store.assertSessionWritable(options.sessionId);
+        const session = options.store.getSession(options.sessionId);
+        if (!session) throw new Error("Session not found");
+        const owner = { sessionId: options.sessionId, agentId: options.agentId };
+        const summary = `Create scheduled task "${input.title}" (${scheduleTimingSummary(input.timing)}, target ${input.target}) in this Session`;
+        await options.permission.requirePrivilege({
+          action: "host", executionId: options.executionId,
+          resource: `schedule:create:${options.sessionId}`,
+          ...(signal ? { signal } : {}),
+          summary,
+          description: { kind: "tool-call", toolName: "schedule_create", detail: `${summary}; prompt: ${input.prompt.slice(0, 500)}` },
+        });
+        signal?.throwIfAborted();
+        try {
+          return options.store.schedules.create(owner, {
+            projectId: session.projectId, title: input.title, prompt: input.prompt,
+            timing: input.timing, target: input.target,
+          });
+        } catch (error) { return scheduleToolError(error); }
+      },
+      list: (query) => {
+        try {
+          return options.store.schedules.list({ sessionId: options.sessionId, agentId: options.agentId }, query);
+        } catch (error) { return scheduleToolError(error); }
+      },
+      view: (id) => {
+        try {
+          return options.store.schedules.view({ sessionId: options.sessionId, agentId: options.agentId }, id);
+        } catch (error) { return scheduleToolError(error); }
+      },
+      edit: async (input, signal) => {
+        options.store.assertSessionWritable(options.sessionId);
+        const owner = { sessionId: options.sessionId, agentId: options.agentId };
+        try {
+          if (input.action === "pause") {
+            // The creator/owner may stop a running task without another prompt.
+            return options.store.schedules.pause(owner, input.id, input.expectedUpdatedAt);
+          }
+          if (input.action === "delete") {
+            return options.store.schedules.delete(owner, input.id, input.expectedUpdatedAt);
+          }
+          if (input.action === "resume") {
+            await options.permission.requirePrivilege({
+              action: "host", executionId: options.executionId,
+              resource: `schedule:resume:${options.sessionId}:${input.id}`,
+              ...(signal ? { signal } : {}),
+              summary: `Resume scheduled task ${input.id} in this Session`,
+              description: { kind: "tool-call", toolName: "schedule_edit", detail: `Resume scheduled task ${input.id}` },
+            });
+            signal?.throwIfAborted();
+            return options.store.schedules.resume(owner, input.id, input.expectedUpdatedAt);
+          }
+          const onlyPause = input.active === false && input.title === undefined && input.prompt === undefined
+            && input.timing === undefined && input.target === undefined;
+          if (onlyPause) return options.store.schedules.pause(owner, input.id, input.expectedUpdatedAt);
+          const changes = [
+            ...(input.title !== undefined ? [`title "${input.title}"`] : []),
+            ...(input.prompt !== undefined ? ["prompt"] : []),
+            ...(input.timing !== undefined ? [`timing ${scheduleTimingSummary(input.timing)}`] : []),
+            ...(input.target !== undefined ? [`target ${input.target}`] : []),
+            ...(input.active !== undefined ? [`active=${String(input.active)}`] : []),
+          ].join(", ") || "task settings";
+          const summary = `Update scheduled task ${input.id}: ${changes}`;
+          await options.permission.requirePrivilege({
+            action: "host", executionId: options.executionId,
+            resource: `schedule:update:${options.sessionId}:${input.id}`,
+            ...(signal ? { signal } : {}),
+            summary,
+            description: { kind: "tool-call", toolName: "schedule_edit", detail: summary.slice(0, 600) },
+          });
+          signal?.throwIfAborted();
+          return options.store.schedules.update(owner, input.id, {
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+            ...(input.timing !== undefined ? { timing: input.timing } : {}),
+            ...(input.target !== undefined ? { target: input.target } : {}),
+            ...(input.active !== undefined ? { active: input.active } : {}),
+            ...(input.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: input.expectedUpdatedAt } : {}),
+          });
+        } catch (error) { return scheduleToolError(error); }
       },
     },
     workspaceTransfers: {
@@ -697,6 +1084,7 @@ export function createWorkspaceExecutionBindings(
         ...(toolCallId ? { toolCallId } : {}),
         summary: `Run Python code ${target.remoteHostAlias ? `on ${target.remoteHostAlias} ` : ""}${options.permissionScopeLabel}`,
         description: {
+          command: redactPermissionCommand(code),
           kind: "python",
           ...(target.remoteHostAlias ? { remoteHostAlias: target.remoteHostAlias } : {}),
           ...permissionScope(),
@@ -711,7 +1099,7 @@ export function createWorkspaceExecutionBindings(
         kernelIdleTimeoutMs: options.kernelIdleTimeoutMs,
         maxOutputBytes: options.maxOutputBytes,
         maxWorkspaceBytes: options.maxWorkspaceBytes,
-        permissionEpoch: options.permission.getEpoch(),
+        permissionEpoch: permissionEpochForRunner(options.permission.getEpoch(), target.runnerId),
         ...(options.readOnlyWorkspaceRoot ? { readOnlyWorkspaceRoot: options.readOnlyWorkspaceRoot } : {}),
         ...(target.skillPackagesRoot ? { skillPackagesRoot: target.skillPackagesRoot } : {}),
         runnerId: target.runnerId,
@@ -719,6 +1107,7 @@ export function createWorkspaceExecutionBindings(
         ...npuDevices(target.runnerId),
         ...(target.remoteHostAlias ? { remoteHostAlias: target.remoteHostAlias } : {}),
         ...(target.runnerWorkspaceKey ? { runnerWorkspaceKey: target.runnerWorkspaceKey } : {}),
+        ...(!target.runnerWorkspaceKey && options.workspaceExternalRoot ? { workspaceExternalRoot: options.workspaceExternalRoot } : {}),
         ...sandboxEgressProxy(),
         sessionId: options.sessionId,
         signal,
@@ -729,32 +1118,39 @@ export function createWorkspaceExecutionBindings(
       });
     },
     executeShell: async (...args) => {
-      const { prepared, shellApprovalSource } = await prepareShell(...args);
-      return networkConsent.observe(await options.provenanceRecorder.executeShell(prepared), prepared.runnerId, args[2],
-        { code: prepared.code, cwd: prepared.cwd ?? "" }, shellApprovalSource);
+      const { ptcOptions, prepared, shellApprovalSource } = await prepareShell(...args);
+      return withPtcBridge(ptcOptions, async (bridge) =>
+        networkConsent.observe(await options.provenanceRecorder.executeShell({ ...prepared, ...bridge }), prepared.runnerId, args[2],
+          { code: prepared.code, cwd: prepared.cwd ?? "" }, shellApprovalSource));
     },
+    sandboxKindFor,
     shellExecutions: {
       start: async (code, environment, signal, toolCallId, runnerId) => {
-        const { prepared, shellApprovalSource } = await prepareShell(code, "ephemeral", signal, toolCallId, runnerId, environment);
+        const { ptcOptions, prepared, shellApprovalSource } = await prepareShell(code, "ephemeral", signal, toolCallId, runnerId, environment);
         const workspaceId = options.store.workspaceIdentity(options.sessionId, options.agentId, prepared.runnerId).id;
         return delivered(await options.store.shellExecutions.start(executionOwner, {
+          background: environment.background,
+          ownerSignal: options.ownerSignal,
           runnerId: prepared.runnerId!, turnId: options.executionId,
           workspaceId,
         }, () => resolveExecutionTarget(runnerId).runnerClient,
-        async (id, dispatch, completionStatus) => networkConsent.observe(await options.provenanceRecorder.executeShell({ ...prepared, signal: undefined, executionId: id, dispatch, completionStatus }), prepared.runnerId, undefined,
-          { code: prepared.code, cwd: prepared.cwd ?? "" }, shellApprovalSource),
+        (id, dispatch, completionStatus) => withPtcBridge(ptcOptions, async (bridge) =>
+          networkConsent.observe(await options.provenanceRecorder.executeShell({ ...prepared, ...bridge, signal: undefined, executionId: id, dispatch, completionStatus }), prepared.runnerId, undefined,
+              { code: prepared.code, cwd: prepared.cwd ?? "" }, shellApprovalSource)),
         (id) => prepareShellExecutionContext({ ...prepared, executionId: id }),
         (context, failure) => options.provenanceRecorder.commitExistingShellExecutionFailure(context, failure),
         environment.recoveryContext ? { context: environment.recoveryContext,
           requestDigest: createHash("sha256").update(JSON.stringify({
-            code, cwd: environment.cwd ?? ".", environmentId: environment.environmentId ?? null,
+            code, cwd: environment.cwd ?? ".", environmentId: prepared.environmentId ?? null,
             recoveryMetadataPath: environment.recoveryMetadataPath ?? null,
             context: { parentExecutionId: environment.recoveryContext.parentExecutionId,
               recoveryPointId: environment.recoveryContext.recoveryPointId, manifestDigest: environment.recoveryContext.manifestDigest },
             runnerId: prepared.runnerId, workspaceRoot: prepared.workspaceRoot, runnerWorkspaceKey: prepared.runnerWorkspaceKey ?? null,
+            workspaceExternalRoot: prepared.workspaceExternalRoot ?? null,
             readOnlyWorkspaceRoot: prepared.readOnlyWorkspaceRoot ?? null, skillPackagesRoot: prepared.skillPackagesRoot ?? null,
             npuDevices: prepared.npuDevices ?? [], networkAccess: epochSandboxNetworkAccess(prepared.permissionEpoch),
             mounts: prepared.permissionEpoch.mounts, explicitHandoff: prepared.explicitHandoff ?? false,
+            directoryMounts: epochDirectoryMounts(prepared.permissionEpoch),
             maxOutputBytes: prepared.maxOutputBytes ?? null, maxWorkspaceBytes: prepared.maxWorkspaceBytes ?? null,
           })).digest("hex") } : undefined));
       },
@@ -798,9 +1194,12 @@ export function createWorkspaceExecutionBindings(
           return environment;
         },
         delete: async (environmentId: string, signal?: AbortSignal, runnerId?: string) => {
-          resolveExecutionTarget(runnerId);
+          const nameTarget = resolveExecutionTarget(runnerId);
+          const name = await environmentDisplayName(environmentId, nameTarget);
           await requireEnvironmentMutation(`Delete named environment ${environmentId}`,
-            { kind: "environment", operation: "delete", environmentId }, signal, runnerId);
+            { kind: "environment", operation: "delete", environmentId, ...(name ? { name } : {}) }, signal, runnerId);
+          // Re-resolve after the wait: the Session or Project may have dropped
+          // this Runner while the approval card was pending.
           const target = resolveExecutionTarget(runnerId);
           await target.runnerClient.deleteEnvironment(environmentId);
           if (!target.runnerWorkspaceKey) await refreshEnvironmentCatalog();
@@ -811,10 +1210,11 @@ export function createWorkspaceExecutionBindings(
           signal?: AbortSignal,
           runnerId?: string,
         ) => {
-          resolveExecutionTarget(runnerId);
+          const nameTarget = resolveExecutionTarget(runnerId);
           const manager = input.manager ?? "conda";
+          const name = await environmentDisplayName(environmentId, nameTarget);
           await requireEnvironmentMutation(`Install ${manager} packages in named environment ${environmentId}`,
-            { kind: "environment", operation: "install", environmentId, manager }, signal, runnerId);
+            { kind: "environment", operation: "install", environmentId, manager, ...(name ? { name } : {}) }, signal, runnerId);
           const target = resolveExecutionTarget(runnerId);
           const resolved = resolveEnvironmentInstallRequest(input, options.store.getEnvironmentSourceSettings(),
             target.runnerWorkspaceKey ? undefined : options.workspaceRoot);
@@ -844,9 +1244,10 @@ export function createWorkspaceExecutionBindings(
           signal?: AbortSignal,
           runnerId?: string,
         ) => {
-          resolveExecutionTarget(runnerId);
+          const nameTarget = resolveExecutionTarget(runnerId);
+          const name = await environmentDisplayName(environmentId, nameTarget);
           await requireEnvironmentMutation(`Uninstall packages from named environment ${environmentId}`,
-            { kind: "environment", operation: "uninstall", environmentId }, signal, runnerId);
+            { kind: "environment", operation: "uninstall", environmentId, ...(name ? { name } : {}) }, signal, runnerId);
           const target = resolveExecutionTarget(runnerId);
           const revision = await target.runnerClient.uninstallEnvironment(environmentId, input);
           if (!target.runnerWorkspaceKey) await refreshEnvironmentCatalog();
@@ -879,18 +1280,24 @@ export function createWorkspaceExecutionBindings(
           },
         });
         target = await prepareExecutionTarget(machine, signal, toolCallId, "Run scientific code: " + code);
+        const selection = sessionEnvironment(target.runnerId);
+        const selectedRevisionId = selection
+          ? selection.environmentId
+            ? options.store.listEnvironments().find((environment) => environment.id === selection.environmentId)?.currentRevisionId
+            : undefined
+          : environmentRevisionId;
         return options.provenanceRecorder.executeScientific({
           agentId: options.agentId,
           code,
           artifactPathPrefix: options.artifactPathPrefix,
-          environmentRevisionId,
+          environmentRevisionId: selectedRevisionId,
           executionTimeoutMs: options.executionTimeoutMs,
           kernelIdleTimeoutMs: options.kernelIdleTimeoutMs,
           maxOutputBytes: options.maxOutputBytes,
           maxWorkspaceBytes: options.maxWorkspaceBytes,
           kernelMode,
           language,
-          permissionEpoch: options.permission.getEpoch(),
+          permissionEpoch: permissionEpochForRunner(options.permission.getEpoch(), target.runnerId),
           ...(options.readOnlyWorkspaceRoot ? { readOnlyWorkspaceRoot: options.readOnlyWorkspaceRoot } : {}),
           ...(target.skillPackagesRoot ? { skillPackagesRoot: target.skillPackagesRoot } : {}),
           runnerId: target.runnerId,
@@ -898,6 +1305,7 @@ export function createWorkspaceExecutionBindings(
           ...npuDevices(target.runnerId),
           ...(target.remoteHostAlias ? { remoteHostAlias: target.remoteHostAlias } : {}),
           ...(target.runnerWorkspaceKey ? { runnerWorkspaceKey: target.runnerWorkspaceKey } : {}),
+          ...(!target.runnerWorkspaceKey && options.workspaceExternalRoot ? { workspaceExternalRoot: options.workspaceExternalRoot } : {}),
           ...sandboxEgressProxy(),
           sessionId: options.sessionId,
           signal,

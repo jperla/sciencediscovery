@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { createHash, randomUUID } from "node:crypto";
+import { blockedWebContentReason } from "./web/content-quality.js";
 
 import {
   DEFAULT_MCP_RATE_LIMIT_QUEUE,
@@ -32,7 +33,7 @@ import {
   type ToolGraphProduct,
   toolGraphSpec,
 } from "@sciencediscovery/schema";
-import { filterEnabledMcpSources, type McpSourceRegistry } from "@sciencediscovery/mcp-sources";
+import { filterEnabledMcpSources, isPtcToolAllowed, type McpSourceRegistry } from "@sciencediscovery/mcp-sources";
 import { CasStore } from "@sciencediscovery/cas";
 
 import type {
@@ -81,9 +82,15 @@ export interface InvokeMcpToolRequest {
    * do not mirror search results into the Memory Graph.
    */
   suppressMemoryGraphMirror?: boolean;
+  /** PTC reserves a prefix in call order and waits for that write before returning. */
+  reserveGraphRecords?: (count: number) => Promise<number>;
   toolCallId: string;
   toolId: string;
   turnId: string;
+  /** Owning model-level tool call (e.g., `run_shell`) for nested PTC calls. */
+  parentToolCallId?: string;
+  /** Per-execution PTC bridge identifier when invoked from `run_shell`. */
+  ptcExecutionId?: string;
   /** When set, this search ran inside a subagent: products hang off the
    * subagent's child SubTask instead of a per-search SubTask. Absent in
    * main-agent context — behavior unchanged. */
@@ -93,6 +100,11 @@ export interface InvokeMcpToolRequest {
 export interface InvokeMcpToolResponse {
   invocation: McpInvocation;
   result: McpToolResult;
+}
+
+/** Argument validation precedes authorization and has no invocation to attach. */
+export class McpInputValidationError extends Error {
+  override name = "McpInputValidationError";
 }
 
 export class McpInvocationError extends Error {
@@ -327,7 +339,7 @@ export async function mcpRecordToProduct(
       };
     case "web_page": {
       let contentHash: string | undefined;
-      if (rawText && rawText.length > 0) {
+      if (rawText && rawText.length > 0 && !blockedWebContentReason(rawText)) {
         try {
           contentHash = (await dataCas.put(rawText)).hash;
         } catch (error) {
@@ -443,6 +455,8 @@ export class McpGovernanceBroker {
       ...(source.manifest.transport.mcpServerId ? { mcpServerId: source.manifest.transport.mcpServerId } : {}),
       ...(tool.mcpToolName ? { mcpToolName: tool.mcpToolName } : {}),
       ...(options.permissionAuthorizationId ? { permissionAuthorizationId: options.permissionAuthorizationId } : {}),
+      ...(options.request.parentToolCallId ? { parentToolCallId: options.request.parentToolCallId } : {}),
+      ...(options.request.ptcExecutionId ? { ptcExecutionId: options.request.ptcExecutionId } : {}),
       projectId: options.request.projectId,
       ...(options.queueWaitMs !== undefined ? { queueWaitMs: options.queueWaitMs } : {}),
       ...(options.rawResponse ? { rawResponse: options.rawResponse } : {}),
@@ -473,7 +487,7 @@ export class McpGovernanceBroker {
     }
     const validated = source.validateInput(request.toolId, request.input);
     if (!validated.valid) {
-      throw new Error(validated.issues.map((issue) => `${issue.path || "input"}: ${issue.message}`).join("; "));
+      throw new McpInputValidationError(validated.issues.map((issue) => `${issue.path || "input"}: ${issue.message}`).join("; "));
     }
     const input = validated.input;
     const policy = cachePolicy(source.manifest.cache, tool.cachePolicy);
@@ -529,6 +543,8 @@ export class McpGovernanceBroker {
           license: source.manifest.governance.license,
           normalizedResult: cached.normalizedResult,
           ...(permissionAuthorizationId ? { permissionAuthorizationId } : {}),
+          ...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
+          ...(request.ptcExecutionId ? { ptcExecutionId: request.ptcExecutionId } : {}),
           projectId: request.projectId,
           rawResponse: cached.rawResponse,
           request: requestRef,
@@ -544,47 +560,8 @@ export class McpGovernanceBroker {
           turnId: request.turnId,
         };
         await this.store.appendMcpInvocation(invocation);
-        // A cache hit still returns records the LLM will cite, so mirror it
-        // to the memory graph exactly like the uncached path below — otherwise
-        // a re-run of the same search produces no Paper/WebPage/DbRecord nodes
-        // and downstream declare_* calls 422 on missing nodes. Gating is
-        // driven by the registry (``toolGraphSpec(fullName)``), not by
-        // ``tool.kind === "search"`` — the registry is the single source of
-        // truth for which MCP tools enter the graph. A cached get_page /
-        // get_pages also re-lands its page body (the raw response JSON comes
-        // back from CAS; content addressing makes the re-put a no-op).
-        const fullName = `mcp__${request.sourceId.replace(/[^A-Za-z0-9_-]/g, "_")}__${request.toolId.replace(/[^A-Za-z0-9_-]/g, "_")}`;
-        const spec = toolGraphSpec(fullName);
-        if (spec !== undefined && !request.suppressMemoryGraphMirror) {
-          try {
-            let raw: Parameters<typeof extractRawTexts>[0] | undefined;
-            if (request.toolId === "get_page" || request.toolId === "get_pages") {
-              try {
-                raw = JSON.parse((await this.cas.read(cached.rawResponse.hash)).toString("utf8"));
-              } catch {
-                // Raw response unreadable → mirror without a page body.
-              }
-            }
-            const products = await this.buildMirrorProducts(
-              cached.result.records, spec.product, raw, request.toolId,
-            );
-            this.memoryGraphSink?.observeToolCall({
-              taskId: `subtask:mcp:${invocation.id}`,
-              sessionId: request.sessionId,
-              turnId: request.turnId,
-              toolName: fullName,
-              toolType: spec.type,
-              source: request.sourceId,
-              resultCount: cached.result.records.length,
-              products,
-              parentSubagentId: request.parentSubagentId,
-            });
-          } catch (error) {
-            console.warn("memory-graph mirror (cached) failed: %s",
-              error instanceof Error ? error.message : String(error));
-          }
-        }
-        return { invocation, result: structuredClone(cached.result) };
+        // A cached result still needs its own session-scoped products for declare_*.
+        return this.mirrorResult(request, invocation, cached.result);
       }
     }
 
@@ -664,13 +641,16 @@ export class McpGovernanceBroker {
       if (error instanceof ResourceRateLimitQueueFullError
         || error instanceof ResourceRateLimitQueueTimeoutError) {
         const full = error instanceof ResourceRateLimitQueueFullError;
+        const batchHint = !request.ptcExecutionId && isPtcToolAllowed(request.sourceId, tool)
+          ? " For multiple outstanding lookups, use one authorized local run_shell with ptc_sources and sd_tools.batch_call if available. Retry only unresolved items."
+          : "";
         const rateError: McpError = {
           code: full ? "RATE_LIMIT_QUEUE_FULL" : "RATE_LIMIT_QUEUE_TIMEOUT",
           message: full
             ? `${request.sourceId} is receiving too many parallel requests and its wait queue is full. `
-              + "Reduce parallel calls to this source and retry later."
+              + "Reduce parallel calls to this source and retry later." + batchHint
             : `${request.sourceId} is rate limited and no slot became free within the wait window. `
-              + "The source is busy; retry later or reduce parallel calls.",
+              + "The source is busy. Retry later or reduce parallel calls." + batchHint,
           retryable: true,
         };
         const invocation = await this.appendFailure({
@@ -709,7 +689,9 @@ export class McpGovernanceBroker {
       const response = await this.gateway.invoke({
         arguments: input,
         context: {
+          ...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
           projectId: request.projectId,
+          ...(request.ptcExecutionId ? { ptcExecutionId: request.ptcExecutionId } : {}),
           sessionId: request.sessionId,
           toolCallId: request.toolCallId,
           turnId: request.turnId,
@@ -860,6 +842,8 @@ export class McpGovernanceBroker {
       ...(tool.mcpToolName ? { mcpToolName: tool.mcpToolName } : {}),
       normalizedResult,
       ...(permissionAuthorizationId ? { permissionAuthorizationId } : {}),
+      ...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
+      ...(request.ptcExecutionId ? { ptcExecutionId: request.ptcExecutionId } : {}),
       projectId: request.projectId,
       queueWaitMs,
       rawResponse,
@@ -876,41 +860,67 @@ export class McpGovernanceBroker {
       turnId: request.turnId,
     };
     await this.store.appendMcpInvocation(invocation);
-    // Mirror the search to the memory graph (fire-and-forget): one auto-inferred
-    // ToolCall per search + product nodes deduped + produces edges. Gating
-    // is driven by the registry (``toolGraphSpec(fullName)``), not by
-    // ``tool.kind === "search"`` — the registry is the single source of truth
-    // for which MCP tools enter the graph. get_page / get_pages products
-    // additionally carry content_hash (body → CAS data pool). Disabled/
-    // unreachable memory-graph never breaks the search (the sink no-ops); the
-    // try/catch keeps a mirror failure off the tool call too.
+    return this.mirrorResult(request, invocation, result, rawResult);
+  }
+
+  /** Never change the audited result or cache when reporting graph coverage. */
+  private async mirrorResult(
+    request: InvokeMcpToolRequest,
+    invocation: McpInvocation,
+    original: McpToolResult,
+    raw?: Parameters<typeof extractRawTexts>[0],
+  ): Promise<InvokeMcpToolResponse> {
+    const result = structuredClone(original);
+    const response = { invocation, result };
     const fullName = `mcp__${request.sourceId.replace(/[^A-Za-z0-9_-]/g, "_")}__${request.toolId.replace(/[^A-Za-z0-9_-]/g, "_")}`;
     const spec = toolGraphSpec(fullName);
-    if (spec !== undefined && !request.suppressMemoryGraphMirror) {
-      try {
-        const products = await this.buildMirrorProducts(
-          result.records, spec.product, rawResult, request.toolId,
-        );
-        this.memoryGraphSink?.observeToolCall({
-          taskId: `subtask:mcp:${invocation.id}`,
-          sessionId: request.sessionId,
-          turnId: request.turnId,
-          toolName: fullName,
-          toolType: spec.type,
-          source: request.sourceId,
-          resultCount: result.records.length,
-          products,
-          parentSubagentId: request.parentSubagentId,
-        });
-      } catch (error) {
-        console.warn("memory-graph mirror failed: %s",
-          error instanceof Error ? error.message : String(error));
+    if (!spec || request.suppressMemoryGraphMirror) return response;
+
+    const reserve = request.reserveGraphRecords;
+    const unavailable = "PTC could not confirm Memory Graph registration. Check query_graph before citing these records.";
+    try {
+      const total = result.records.length;
+      const count = reserve ? await reserve(total) : total;
+      if (count < total) {
+        result.warnings.push(`PTC graph limit: only the first ${count} of ${total} records were selected for registration. Retrieve other records separately before citing them.`);
       }
+      if (reserve && count === 0) return response;
+      if (!this.memoryGraphSink || (reserve && !this.memoryGraphSink.enabled)) {
+        if (reserve) result.warnings.push(unavailable);
+        return response;
+      }
+      if (invocation.cache.hit && invocation.rawResponse && (request.toolId === "get_page" || request.toolId === "get_pages")) {
+        try {
+          raw = JSON.parse((await this.cas.read(invocation.rawResponse.hash)).toString("utf8"));
+        } catch {
+          // An unreadable raw response can still produce a snippet-only WebPage.
+        }
+      }
+      const records = count === total ? result.records : result.records.slice(0, count);
+      const products = await this.buildMirrorProducts(records, spec.product, raw, request.toolId);
+      const payload = {
+        taskId: `subtask:mcp:${invocation.id}`,
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        toolName: fullName,
+        toolType: spec.type,
+        source: request.sourceId,
+        resultCount: total,
+        products,
+        parentSubagentId: request.parentSubagentId,
+      };
+      if (reserve) {
+        const timeout = AbortSignal.timeout(3_000);
+        const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+        if (!await this.memoryGraphSink.observeToolCallAndWait(payload, { signal })) result.warnings.push(unavailable);
+      } else {
+        this.memoryGraphSink.observeToolCall(payload);
+      }
+    } catch (error) {
+      if (reserve) result.warnings.push(unavailable);
+      console.warn("memory-graph mirror failed: %s", error instanceof Error ? error.message : String(error));
     }
-    return {
-      invocation,
-      result: structuredClone(result),
-    };
+    return response;
   }
 
   /** Build the mirrored products for one tool call. Shared by the cached

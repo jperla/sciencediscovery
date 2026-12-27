@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { createTest } from '../test/support/tagged/compat.mjs';
 
-const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64'] });
+const { test } = createTest(import.meta.url, { tags: ['category:ut', 'os:linux', 'arch:amd64', 'arch:arm64'] });
 
 const workflow = readFileSync(
   new URL('../.github/workflows/issue-source.yml', import.meta.url),
@@ -98,6 +98,17 @@ test('an autonomous nightly bot issue is labelled bot', async () => {
 
 test('a relay bot issue carrying source:in-app receives source:user-feedback, channel:in-app, and needs-triage', async () => {
   const calls = await run(issue({ type: 'Bot', labels: [{ name: 'source:in-app' }] }));
+  assert.deepEqual(names(calls[0].labels), ['source:user-feedback', 'channel:in-app', 'needs-triage']);
+});
+
+test('a relay bot issue carrying the sd-feedback body marker receives source:user-feedback, channel:in-app, and needs-triage', async () => {
+  const calls = await run(
+    issue({
+      type: 'Bot',
+      labels: [{ name: 'kind:bug' }],
+      body: '<!-- sd-feedback:v1 -->\n\n### 用户描述\n...',
+    }),
+  );
   assert.deepEqual(names(calls[0].labels), ['source:user-feedback', 'channel:in-app', 'needs-triage']);
 });
 

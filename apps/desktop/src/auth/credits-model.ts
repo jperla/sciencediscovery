@@ -23,9 +23,6 @@ import type { UserSession } from "./session.js";
 /** Fixed name so the provider can be recognized across launches. */
 export const CREDITS_PROVIDER_NAME = "华为账号积分";
 
-/** LiteLLM deployment this gateway fronts; used when the gateway lists it. */
-const PREFERRED_MODEL = "deepseek-v4.1-flash-1017";
-
 interface ModelsResponse {
   data?: Array<{ id?: unknown }>;
 }
@@ -46,8 +43,75 @@ function gatewayBaseUrl(): string {
   return accountsBaseUrl() || window.location.origin;
 }
 
-function preferredModel(ids: string[]): string | undefined {
-  return ids.includes(PREFERRED_MODEL) ? PREFERRED_MODEL : ids[0];
+const normalizeBase = (value: string | undefined) => (value ?? "").trim().replace(/\/+$/, "");
+
+/** True when a provider URL is the managed account gateway's `/v1` root. */
+export function isManagedCreditsBase(providerBaseUrl: string | undefined, accountsBase = accountsBaseUrl()): boolean {
+  const accounts = normalizeBase(accountsBase);
+  return Boolean(accounts) && normalizeBase(providerBaseUrl) === `${accounts}/v1`;
+}
+
+/**
+ * True for the provider that stands for the signed-in HUAWEI account.
+ *
+ * The display name is only a first-launch label the user may rename, so the
+ * gateway URL identifies it too; otherwise a renamed (or duplicated) provider
+ * would stop receiving the rotated account token and fail with 401 forever.
+ */
+export function isCreditsProvider(
+  provider: { name?: string; baseUrl?: string } | undefined,
+  accountsBase = accountsBaseUrl(),
+): boolean {
+  if (!provider) return false;
+  if (provider.name === CREDITS_PROVIDER_NAME) return true;
+  return isManagedCreditsBase(provider.baseUrl, accountsBase);
+}
+
+/**
+ * True for a model profile the signed-in account's credits pay for.
+ *
+ * The provider record answers it when the row still points at one, but a
+ * profile does not have to carry a `providerId`: a standalone profile — one the
+ * service wrote without a provider half, or one whose provider record is gone —
+ * mirrors the gateway URL in its own `baseUrl` (`ModelProfile.baseUrl`), and
+ * that URL is then the only evidence left (#2474). Either half is enough.
+ *
+ * Neither half matches a model name or version, so a provider the user renamed
+ * and a gateway that lists whatever it likes both stay recognised.
+ *
+ * `accountsBase` is the account service this build talks to; the default is the
+ * build's own, and passing it lets a test state which gateway it means.
+ */
+export function isCreditsModel(
+  model: { baseUrl?: string },
+  provider: { name?: string; baseUrl?: string } | undefined,
+  accountsBase = accountsBaseUrl(),
+): boolean {
+  return isManagedCreditsBase(model.baseUrl, accountsBase) || isCreditsProvider(provider, accountsBase);
+}
+
+/**
+ * True for a credits model the gateway no longer offers.
+ *
+ * The gateway's list is the only authority on which model the account's
+ * credits buy: when a deployment is retired, the profile written for it stays
+ * on the user's machine and every run through it fails. Such a profile is the
+ * one credits model a user may delete.
+ */
+export function isStaleCreditsModel(
+  model: { model: string; baseUrl?: string },
+  provider: { name?: string; baseUrl?: string } | undefined,
+  gatewayModelIds: readonly string[],
+  accountsBase = accountsBaseUrl(),
+): boolean {
+  return isCreditsModel(model, provider, accountsBase) && !gatewayModelIds.includes(model.model);
+}
+
+/** What one credits sync learned; `models` is set only when the list changed. */
+export interface CreditsSync {
+  models?: ModelProfile[];
+  /** The model ids the gateway listed, in the gateway's order. */
+  gatewayModelIds: string[];
 }
 
 /**
@@ -55,33 +119,37 @@ function preferredModel(ids: string[]): string | undefined {
  * stored token when it already exists. Other providers do not keep it out of
  * the catalog: a signed-in user can always pick the credits model.
  *
- * Returns the reloaded model list when the UI state must change, and
- * `undefined` when nothing visible changed.
+ * The model to offer is whichever the gateway lists first: no deployment name
+ * is held here, so a retired model needs no client release.
  */
 export async function ensureCreditsModel(
   client: ApiClient,
   session: UserSession,
-): Promise<ModelProfile[] | undefined> {
+): Promise<CreditsSync> {
   const [models, registry] = await Promise.all([listModels(client), listProviders(client)]);
-  const existing = registry.providers.find((provider: ModelProvider) => provider.name === CREDITS_PROVIDER_NAME);
+  const managed = registry.providers.filter((provider: ModelProvider) => isCreditsProvider(provider));
+  const existing = managed[0];
   const modelsOfProvider = existing ? models.filter((model) => model.providerId === existing.id) : [];
 
-  const gatewayModels = await listGatewayModels(session);
-  const model = preferredModel(gatewayModels);
+  const gatewayModelIds = await listGatewayModels(session);
+  const model = gatewayModelIds[0];
   if (!model) throw new Error("the account gateway listed no model");
 
   if (existing) {
     // The token rotates on every sign-in, so the stored copy is refreshed
-    // instead of asking the user to edit the provider by hand.
-    await updateProvider(client, existing.id, {
-      apiProtocol: "openai-chat-completions",
-      apiToken: session.accessToken,
-      baseUrl: existing.baseUrl,
-      name: existing.name,
-    });
-    if (modelsOfProvider.some((entry) => entry.model === model)) return undefined;
+    // instead of asking the user to edit the provider by hand. Write every
+    // copy: a duplicated provider must not keep the previous account token.
+    for (const provider of managed) {
+      await updateProvider(client, provider.id, {
+        apiProtocol: "openai-chat-completions",
+        apiToken: session.accessToken,
+        baseUrl: provider.baseUrl,
+        name: provider.name,
+      });
+    }
+    if (modelsOfProvider.some((entry) => entry.model === model)) return { gatewayModelIds };
     await addProviderModel(client, existing.id, { label: model, model });
-    return listModels(client);
+    return { models: await listModels(client), gatewayModelIds };
   }
 
   const provider = await createProvider(client, {
@@ -91,5 +159,5 @@ export async function ensureCreditsModel(
     name: CREDITS_PROVIDER_NAME,
   });
   await addProviderModel(client, provider.id, { label: model, model });
-  return listModels(client);
+  return { models: await listModels(client), gatewayModelIds };
 }

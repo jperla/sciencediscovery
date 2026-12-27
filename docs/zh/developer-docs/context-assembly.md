@@ -1,6 +1,6 @@
 # 动态上下文组装
 
-本文描述 **Node native executor**。默认的 JiuwenSwarm executor 自行管理模型历史、压缩与动态上下文；下述 native 装配模式不会切换 JiuwenSwarm 的实现。详见 [Agent 后端](../reference/agent-backends.md)。
+本文描述 **Node native executor**。JiuwenSwarm 与 Hyperbot executor 自行管理模型历史、压缩与动态上下文；下述 native 装配模式不会切换它们的实现。详见 [Agent 后端](../reference/agent-backends.md)。
 
 ScienceDiscovery 完全在 Node 进程内组装模型上下文。`packages/runtime-core` 只依赖稳定的
 `ContextAssembler` 端口；提示词策略、动态 contributor、预算、历史窗口和校验则由
@@ -76,10 +76,12 @@ Session 历史。
 Plan、Skill、Delegation、Artifact、Review 和 Memory 运行时状态。Identity、Governance 和
 RunContract section 受保护，不能被静默截断。
 
-Skill 正文仍使用渐进式披露。稳定的 System Prompt 只含已选择的 Skill 目录。完整正文只通过规范的
-`read_skill` 结果进入一次上下文，动态组装不会将它复制进 System Prompt。持久的 Skill reference
-记录冻结 revision。若压缩移除了原始结果，运行时数据通道会将指令标为不可用，让 Agent 再次调用
-`read_skill`。延迟 MCP 工具直到 ToolRegistry promotion 前仍不存在，并会在下一轮模型调用中出现。
+Skill 正文仍使用渐进式披露。稳定的 System Prompt 只含已选择的 Skill 目录。完整正文只通过一次完整的
+指令读取进入上下文——规范的 `read_skill` 结果，或通过 `read_file` 完整读取
+`<package_path>/SKILL.md`——动态组装不会将它复制进 System Prompt。持久的 Skill reference 记录冻结
+revision 和已放入的包路径。若压缩移除或截断了原始结果，运行时数据通道会将指令标为不可用，并在提醒中
+让 Agent 重新加载（用 `read_file` 读取 `<package_path>/SKILL.md`，未提供包路径时调用
+`read_skill`）。延迟 MCP 工具直到 ToolRegistry promotion 前仍不存在，并会在下一轮模型调用中出现。
 
 ## 持久状态和 authority
 
@@ -91,11 +93,11 @@ Skill 正文仍使用渐进式披露。稳定的 System Prompt 只含已选择�
 | --- | --- | --- |
 | Goal/constraints | 不可变的 RunContract | 受保护的 RunContract section；store 保留结构化快照 |
 | Plan | `update_plan` 的完整快照替换 | 受保护的 `plan_state` system section |
-| Skill activation | `read_skill` | 隐藏且有界的 `active_skills` reference/reminder；绝不含第二份 Skill 正文 |
+| Skill activation | `read_skill` 或完整读取 `<package_path>/SKILL.md` 的 `read_file` | 隐藏且有界的 `active_skills` reference/reminder；绝不含第二份 Skill 正文 |
 | Delegation | `task` | 隐藏且有界的 `delegations` data message |
 | Artifact | 下载、抽取和 `declare_artifact` | 隐藏且有界的 `artifacts` data message |
 | Review | `review_checkpoint`、`trace_provenance` | 隐藏且有界的 `reviews` data message |
-| Memory | `query_graph`、`declare_evidence`、`declare_claim` | 隐藏且有界的 `memory` data message |
+| Memory | `query_graph`、`declare_evidence`、`declare_claim`、`declare_claims_batch` | 隐藏且有界的 `memory` data message |
 
 System section 只包含运行时 authority 和稳定的能力策略。工具/模型派生的观察使用标记
 `authority="data_only"` 的隐藏用户消息；它们的值是数据，不能替代 system、governance、permission
@@ -149,7 +151,7 @@ factory ID、Contributor ID、section ID 和 attachment ID 必须唯一。运行
 | `SCIENCE_AGENT_CONTEXT_CONTRIBUTED_MESSAGE_BUDGET_CHARS` | `100000` | contributed message 中字符串内容的总字符数 |
 | `SCIENCE_AGENT_CONTEXT_MAX_CONTRIBUTED_MESSAGES` | `50` | contributed message 的最大数量 |
 | `SCIENCE_AGENT_CONTEXT_MODEL_MAX_TOKENS` | 已解析模型上下文；回退为 `131072` | 模型上下文容量的可选覆盖值，包含预留输出 |
-| `SCIENCE_AGENT_CONTEXT_OUTPUT_RESERVE_TOKENS` | 模型策略 `maxTokens`，默认 `16384` | 为下一次模型响应保留的容量 |
+| `SCIENCE_AGENT_CONTEXT_OUTPUT_RESERVE_TOKENS` | 模型策略 `maxTokens`，默认 `65536` | 为下一次模型响应保留的容量 |
 | `SCIENCE_AGENT_CONTEXT_COMPACTION_PRESSURE_PERCENT` | `80` | 在有效模型输入上限达到该百分比时开始历史压力处理 |
 | `SCIENCE_AGENT_CONTEXT_COMPACTION_RETAIN_PERCENT` | `16` | 总结时原样保留的近期规范历史后缀，必须低于压力百分比 |
 | `SCIENCE_AGENT_CONTEXT_COMPACTION_TOOL_PREVIEW_BYTES` | `2048` | 压缩已存工具结果时保留的 head/tail 总字节数 |
@@ -183,11 +185,14 @@ assistant 工具调用和紧随其后的工具结果保持为一个原子单元�
 若失败则保留确定性裁剪，不会用更大的总结替换历史。
 
 即使 Provider 仍以 context-window overflow 拒绝请求，adapter 也会归一化该错误。Runtime Core 会让
-Assembler 执行一次强制压力处理，并恰好重试同一 LLM 轮次一次。第二次 overflow 会直接暴露，不能造成
-无限重试循环。
+Assembler 执行一次强制压力处理，并恰好重试同一 LLM 轮次一次；Assembler 自己基于模型窗口的输入预算
+拒绝也进入同一条一次性恢复路径。第二次 overflow 会直接暴露，不能造成无限重试循环。trace 记录生效窗口、
+输出预留、各自来源和输入估算；每条落盘的 `model.usage` 记录同时携带这些数值、Provider 实际计费的
+inputTokens 以及估算偏差。
 
-内置的 `ConservativeTokenEstimator` 有意高估中英文混合科研文本。Model Provider 可以通过
-`TokenEstimator` 接口注入精确 tokenizer，而无需改变 Assembler。
+内置的 `ConservativeTokenEstimator` 有意保持与 Provider 无关：ASCII 文本（英文、JSON 工具 schema、
+源码）约按 4 字符/token 估算，中文等非 ASCII 文本按 1 token/码点估算，避免低估中文为主的输入。
+Model Provider 可以通过 `TokenEstimator` 接口注入精确 tokenizer，而无需改变 Assembler。
 
 ## Context trace
 

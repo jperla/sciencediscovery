@@ -14,13 +14,13 @@ These presets help users get started quickly, but the inventory is not itself a 
 
 Bundled integration does not guarantee service availability, unrestricted downloads, or full-text access. An installed Skill also does not prove that the model read or used it in a particular run. Inspect the Session tool scope, execution record, and delivered artifacts.
 
-![Scientific connectors](../../images/connector-en.png)
+![MCP](../../images/connector-en.png)
 
 ## Bring your laboratory's resources into the workflow
 
 Connect a private database, an existing MCP service, or a specialized computing interface. Package recurring SOPs, analysis scripts, and delivery standards as Skills. Tools and methods can evolve separately: changing a data interface need not rewrite the whole procedure, and improving a procedure need not add a service.
 
-User extension paths include local STDIO and remote HTTP/SSE MCP servers, plus skill imports from files, folders, ZIPs, and Git. An Agent can draft a Skill for human confirmation. Manage credentials in settings rather than public skill instructions.
+User extension paths include local STDIO and remote HTTP/SSE MCP servers, plus skill imports from Markdown files, ZIP or `.skill` packages, and Git. An Agent can also draft a Skill; reviewing and publishing that draft is API-only today. Manage credentials in settings rather than public skill instructions.
 
 The advanced guides provide the actual setup steps:
 

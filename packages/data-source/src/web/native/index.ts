@@ -38,6 +38,7 @@ import { fetchExa, fetchJina, fetchTavily } from "./fetch.js";
 import { fetchDeepSeek, searchDeepSeek } from "./deepseek.js";
 import { searchBing, searchBraveHtml, searchDuckDuckGoWithRelay, searchKeenable } from "./free-engines.js";
 import { searchBraveApi, searchExa, searchTavily } from "./search.js";
+export { normalizeJinaResults, searchJina } from "./search.js";
 import { PublicUrlError, assertPublicUrl } from "./url-guard.js";
 import type { ProviderCallOptions, SearchRow } from "./types.js";
 
@@ -122,7 +123,8 @@ export function errorDocumentCode(content: string): ProviderErrorCode {
   const message = content.toLowerCase();
   if (message.includes("timed out") || message.includes("timeout")) return "timeout";
   if (["401", "403", "unauthor", "forbidden"].some((marker) => message.includes(marker))) return "unauthorized";
-  if (["429", "rate limit", "too many requests"].some((marker) => message.includes(marker))) return "rate-limited";
+  const messageWithoutUrls = message.replace(/https?:\/\/[^\s"'<>]+/g, "");
+  if (/(?<!\d)429(?!\d)/.test(messageWithoutUrls) || ["rate limit", "too many requests"].some((marker) => message.includes(marker))) return "rate-limited";
   if (["500", "502", "503", "504", "server error"].some((marker) => message.includes(marker))) return "server-error";
   return "semantic-error";
 }
@@ -130,6 +132,17 @@ export function errorDocumentCode(content: string): ProviderErrorCode {
 /** Render rows as the JSON document the model reads. */
 export function renderSearchDocument(query: string, rows: SearchRow[]): string {
   return JSON.stringify({ query, total_results: rows.length, results: rows }, null, 2);
+}
+
+/** Return structured rows for a search tool that already handles its own presentation. */
+export async function searchWebProviderRows(
+  provider: WebSearchProvider,
+  query: string,
+  options: ProviderCallOptions,
+): Promise<SearchRow[]> {
+  const runner = PAID_RUNNERS[provider as PaidSearchProvider] ?? FREE_RUNNERS[provider as FreeSearchEngine];
+  if (!runner) throw new WebProviderError(`${provider} does not support search`, "invalid-input", false);
+  return runner(validateQuery(query), options);
 }
 
 export class NativeWebProviderClient {
@@ -174,12 +187,7 @@ export class NativeWebProviderClient {
 
     try {
       if (input.operation === "search") {
-        const runner = PAID_RUNNERS[input.provider as PaidSearchProvider]
-          ?? FREE_RUNNERS[input.provider as FreeSearchEngine];
-        if (!runner) {
-          throw new WebProviderError(`${input.provider} does not support search`, "invalid-input", false);
-        }
-        const rows = await runner(argument, options);
+        const rows = await searchWebProviderRows(input.provider as WebSearchProvider, argument, options);
         if (!rows.length) {
           if (input.provider === "deepseek") return { content: "", durationMs: Date.now() - started, errorCode: "no-results", errorMessage: "No search results found", isError: true };
           throw new ProviderRequestError("No results found", "semantic-error");

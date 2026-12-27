@@ -96,22 +96,15 @@ describe("launcher option parsing", () => {
     assert.deepEqual(messages, []);
   });
 
-  test("defaults to JiuwenSwarm, opt-out via SCIENCE_AGENT_EXECUTOR=native or --no-jiuwenswarm", () => {
-    assert.equal(defaultSettings({}, cwd).jiuwenswarm, true);
-    assert.equal(defaultSettings({ SCIENCE_AGENT_EXECUTOR: "jiuwenswarm" }, cwd).jiuwenswarm, true);
-    assert.equal(defaultSettings({ SCIENCE_AGENT_EXECUTOR: "native" }, cwd).jiuwenswarm, false);
-    assert.equal(parseInvocation(["serve"], {}, cwd).settings.jiuwenswarm, true);
-    assert.equal(parseInvocation(["serve", "--no-jiuwenswarm"], {}, cwd).settings.jiuwenswarm, false);
-    assert.equal(
-      parseInvocation(["serve", "--no-jiuwenswarm", "--jiuwenswarm"], {}, cwd).settings.jiuwenswarm,
-      true,
-      "the last flag wins",
-    );
-    assert.equal(
-      parseInvocation(["serve", "--no-jiuwenswarm"], { SCIENCE_AGENT_EXECUTOR: "jiuwenswarm" }, cwd).settings.jiuwenswarm,
-      false,
-      "a CLI flag overrides the environment",
-    );
+  test("uses the packaged executor unless an environment variable or CLI flag overrides it", () => {
+    assert.equal(defaultSettings({}, cwd).executor, undefined);
+    assert.equal(defaultSettings({ SCIENCE_AGENT_EXECUTOR: "jiuwenswarm" }, cwd).executor, "jiuwenswarm");
+    assert.equal(defaultSettings({ SCIENCE_AGENT_EXECUTOR: "native" }, cwd).executor, "native");
+    assert.equal(defaultSettings({ SCIENCE_AGENT_EXECUTOR: "hyperbot" }, cwd).executor, "hyperbot");
+    assert.equal(parseInvocation(["serve"], {}, cwd).settings.executor, undefined);
+    assert.equal(parseInvocation(["serve", "--no-jiuwenswarm"], {}, cwd).settings.executor, "native");
+    assert.equal(parseInvocation(["serve", "--no-jiuwenswarm", "--jiuwenswarm"], {}, cwd).settings.executor, "jiuwenswarm");
+    assert.equal(parseInvocation(["serve", "--hyperbot"], { SCIENCE_AGENT_EXECUTOR: "jiuwenswarm" }, cwd).settings.executor, "hyperbot");
   });
 
   test("accepts an explicit macOS Seatbelt launcher", () => {
@@ -141,6 +134,44 @@ describe("launcher option parsing", () => {
   test("extract demands a destination", () => {
     assert.throws(() => parseInvocation(["extract"], {}, cwd), /requires --to/);
     assert.equal(parseInvocation(["extract", "--to", "out"], {}, cwd).extractTo, "/opt/sciencediscovery/out");
+  });
+
+  test("parses update options and defaults to release with --check and --json off", () => {
+    const invocation = parseInvocation(["update"], {}, cwd);
+    assert.equal(invocation.command, "update");
+    assert.deepEqual(invocation.updateSettings, { check: false, json: false });
+    assert.equal(invocation.settings.dataDir, "/opt/sciencediscovery/.sciencediscovery-data");
+    assert.match(USAGE, /^  update \[options\]/m);
+    assert.match(USAGE, /--channel <name>/);
+    assert.match(USAGE, /--json\s+Print one machine-readable JSON result/);
+    assert.match(USAGE, /SCIENCE_DISCOVERY_UPDATE_MANIFEST_URL/);
+  });
+
+  test("update --channel validates and persists through the invocation, --check/--json are update-only", () => {
+    const invocation = parseInvocation(
+      ["update", "--channel", "daily", "--check", "--json", "--data-dir", "state"],
+      { SCIENCE_DISCOVERY_DATA_DIR: "/srv/ignored" },
+      cwd,
+    );
+    assert.deepEqual(invocation.updateSettings, { channel: "daily", check: true, json: true });
+    assert.equal(invocation.settings.dataDir, "/opt/sciencediscovery/state");
+    assert.equal(invocation.usesDefaultDataDir, false);
+    const envInvocation = parseInvocation(["update", "--channel", "release"], { SCIENCE_DISCOVERY_DATA_DIR: "/srv/data" }, cwd);
+    assert.equal(envInvocation.settings.dataDir, "/srv/data");
+    assert.equal(envInvocation.updateSettings?.channel, "release");
+    assert.equal(envInvocation.updateSettings?.check, false);
+    assert.equal(envInvocation.updateSettings?.json, false);
+    assert.equal(parseInvocation(["update", "--help"], {}, cwd).command, "help");
+  });
+
+  test("rejects invalid update channels and update-only flags on other commands", () => {
+    assert.throws(() => parseInvocation(["update", "--channel", "beta"], {}, cwd), /--channel must be one of release, daily/);
+    assert.throws(() => parseInvocation(["update", "--channel"], {}, cwd), /--channel requires a value/);
+    assert.throws(() => parseInvocation(["serve", "--channel", "daily"], {}, cwd), /--channel is only valid for the update command/);
+    assert.throws(() => parseInvocation(["serve", "--check"], {}, cwd), /--check is only valid for the update command/);
+    assert.throws(() => parseInvocation(["serve", "--json"], {}, cwd), /--json is only valid for the update command/);
+    assert.throws(() => parseInvocation(["version", "--check"], {}, cwd), /--check is only valid for the update command/);
+    assert.throws(() => parseInvocation(["version", "--json"], {}, cwd), /--json is only valid for the update command/);
   });
 });
 

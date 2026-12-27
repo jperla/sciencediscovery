@@ -1,12 +1,12 @@
 # REST API Reference
 
-This page records the key HTTP interfaces used by the current Web UI, based on `services/api/src/http/index.ts` and types under `packages/schema/src/`. The API has no version prefix or separate stability promise; repository routes and shared schemas are authoritative. External integrations should pin a ScienceDiscovery commit or release and re-check the contract when upgrading.
+This page records the key HTTP interfaces used by the current Desktop client, based on `services/api/src/http/index.ts` and types under `packages/schema/src/`. The API has no version prefix or separate stability promise; repository routes and shared schemas are authoritative. External integrations should pin a ScienceDiscovery commit or release and re-check the contract when upgrading.
 
 ## Address, authentication, and common responses
 
 - Local default base and bind address: `http://127.0.0.1:4310`.
 - Docker default published address: `http://127.0.0.1:4310`.
-- With the default JiuwenSwarm backend, `:4310` is the adapter front door; it proxies product routes to the API on `:4410`. Authenticated `GET /agent/info` reports the executor and gateway reachability. In native mode, the API owns `:4310` directly. See [Agent backends](agent-backends.md).
+- With the JiuwenSwarm backend, `:4310` is the adapter front door; it proxies product routes to the API on `:4410`. Authenticated `GET /agent/info` reports the executor and gateway reachability. With Hyperbot (the default in Docker and official 0.4.x packages) or native, the API owns `:4310` directly. See [Agent backends](agent-backends.md).
 - `GET /health` and `GET /api/health` do not require authentication.
 - The MCP OAuth browser callback `GET /api/mcp/oauth/callback` does not use the local bearer token; it validates a pending, one-time OAuth state and exchanges the authorization code with PKCE.
 - Other `/api/*` requests require `Authorization: Bearer <SCIENCE_AGENT_AUTH_TOKEN>`. There is no default token: when the variable is unset the server generates a local service access token on its first start, prints the `Open to sign in` URL and token, and stores it in `<data-dir>/secrets/auth-token`.
@@ -92,6 +92,7 @@ Project and Session deletion is not a bodyless DELETE. First request the corresp
 | `GET /api/sessions/:sessionId/runs/:runId` | none | `200`, `SessionRun` |
 | `GET /api/sessions/:sessionId/runs/:runId/events?after=0` | `Accept: application/json` or `text/event-stream` | `200`, event array or SSE; `after` is non-negative |
 | `POST /api/sessions/:sessionId/runs/:runId/cancel` | none | `200`, cancellation result |
+| `POST /api/sessions/:sessionId/runs/:runId/send-now` | none | `200`, the `SessionRun`; `404` if unknown, `409` in a read-only Session |
 | `GET /api/sessions/:sessionId/artifacts` | none | `200`, Session Artifact array |
 
 A minimal Run requires only `content`:
@@ -102,7 +103,20 @@ A minimal Run requires only `content`:
 }
 ```
 
-`SendMessageRequest` may also contain `annotationIds`, `references`, and `webForceRefresh`. `SessionRun.status` can be `queued`, `running`, `blocked`, `completed`, `failed`, `cancelled`, or `interrupted`.
+`SendMessageRequest` may also contain `annotationIds`, `references`, `webForceRefresh`, and `uiLocale` (`"zh-CN"` or `"en"`; any other value is rejected with `400`). `uiLocale` is the desktop interface locale used for report language when the request does not explicitly ask for one. `SessionRun.status` can be `queued`, `running`, `blocked`, `completed`, `failed`, `cancelled`, or `interrupted`.
+
+Stop (`POST /api/sessions/:sessionId/runs/current/cancel`) cancels only the current `running`/`blocked` run: the `queued` messages behind it stay in the queue as `queued` and do not start on their own; on an idle queue, Stop only holds the queue (returning `{ "cancelled": false, "sessionId": "..." }`) without touching any waiting row. While the queue is held (`SessionDetail.queuePaused === true`), sending a message delivers and runs it directly (marked `directSend: true`), not behind the old queue; the old waiting rows stay held. `POST /api/sessions/:sessionId/runs/:runId/send-now` backs the desktop queue row's **Send now** when the queue is held and idle: it marks only that waiting row `directSend: true` and schedules it, leaving the other waiting rows held; on a non-waiting row it is idempotent and returns the row. Neither Stop nor `send-now` withdraws a message already written to the conversation, and a directly sent message is answered once. The queue is persisted with the Session, so the held state survives a restart.
+
+## Handwriting and sketches
+
+The composer's sketchpad uses these routes; see [Handwriting and sketches](../core/handwriting.md).
+
+| Method and path | Request/query | Success |
+|---|---|---|
+| `GET /api/ink` | none | `200`, `InkStatus`: `available`, the `profiles` to choose from, and `why` when reading is not installed |
+| `POST /api/sessions/:sessionId/ink/read` | `InkReadRequest` | `200`, `InkReading`; `ok: false` with `why` when the model's answer could not be read |
+
+`InkReadRequest` is `{ modelId, profile?, items?, language?, source }`, where `language` (`zh-CN` or `en`) is the language a drawing is described and the items written in, and `source` is `{ kind: "strokes", strokes }` (at most 400 strokes, 4000 points each and 40 000 in all; a point is `[x, y, pressure, tiltX, tiltY, dt]`) or `{ kind: "workspace-file", path }` (a PNG or JPEG of at most 5 MB inside the Session's workspace). The model must be marked as reading images (`vision`) and have a saved key. Refusals carry a `code`: `400 INK_REQUEST_INVALID`, `404 INK_MODEL_NOT_FOUND` or `INK_FILE_NOT_FOUND`, `409 INK_MODEL_NOT_VISION`, `INK_MODEL_NO_TOKEN` or `INK_BUSY` (one reading per Session at a time), `413 INK_IMAGE_TOO_LARGE`, `502 INK_WORKER_FAILED`, `503 INK_UNAVAILABLE` (the library is not installed), `504 INK_TIMEOUT` (two minutes). The model's spend is recorded in the Session's usage as `ink-reading`.
 
 ## Evolution searches
 

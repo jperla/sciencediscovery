@@ -5,9 +5,10 @@ This page records the command-line behavior of the ScienceDiscovery single-file 
 ## Commands
 
 ```text
-ScienceDiscovery serve [options]       Start the Web UI, API, runner, and default JiuwenSwarm/adapter
+ScienceDiscovery serve [options]       Start the Desktop client, control API and sandbox runner
 ScienceDiscovery run [input] [options] Run an Agent task against an already running serve
 ScienceDiscovery extract --to <dir>    Extract the embedded runtime without starting services
+ScienceDiscovery update [options]      Check for and install a newer build (Linux binary)
 ScienceDiscovery version               Print the build and embedded Node / CPython / micromamba versions
 ScienceDiscovery help                  Show help
 ```
@@ -25,17 +26,20 @@ Common options:
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--data-dir <path>` | `./.sciencediscovery-data` | Runtime data directory |
-| `--host <address>` | `127.0.0.1` | Web UI / API bind address |
-| `--port <port>` | `4310` | Web UI / API port |
+| `--host <address>` | `127.0.0.1` | Desktop client / API bind address |
+| `--port <port>` | `4310` | Desktop client / API port |
 | `--runner-port <port>` | `4311` | Runner port, loopback only |
 | `--env-file <path>` | — | Read `KEY=VALUE` before startup; existing environment values win |
 | `--bwrap <path>` | `bwrap` on PATH | Bubblewrap executable |
+| `--seatbelt <path>` | `/usr/bin/sandbox-exec` | macOS Seatbelt launcher |
+| `--sandbox-provider <p>` | `auto` | `auto`, `bubblewrap`, or `seatbelt` |
 | `--skip-sandbox-check` | off | Start the UI without Bubblewrap; sandbox execution is unavailable |
 | `--no-scientific-envs` | off | Do not initialize managed scientific environments |
-| `--jiuwenswarm` | on | Use JiuwenSwarm; this is currently already the default |
+| `--jiuwenswarm` | off | Use the embedded JiuwenSwarm runtime (overrides the package default) |
+| `--hyperbot` | off | Use Hyperbot (starts the bundled runtime when the package embeds it; overrides the package default) |
 | `--no-jiuwenswarm` | off | Use the native Agent loop; equivalent to `SCIENCE_AGENT_EXECUTOR=native` |
 
-See [Configuration reference](configuration.md) for complete environment variables, ports, and storage layout.
+Without `--jiuwenswarm`, `--hyperbot`, or `--no-jiuwenswarm`, `serve` uses the backend declared by the package (Hyperbot in the official 0.4.x installers and Linux binaries); local source started through `scripts/start-stack.sh` also defaults to Hyperbot. See [Configuration reference](configuration.md) for complete environment variables, ports, and storage layout.
 
 The API and Runner bind to loopback by default. If you must expose the API, replace `SCIENCE_AGENT_AUTH_TOKEN` first and use `--host 0.0.0.0` only on a protected network.
 
@@ -124,6 +128,8 @@ against the service started by `start-stack.sh`. Address and data-directory rule
 
 ### Docker
 
+`docker compose up` starts the bundled Hyperbot, and the API listens directly on container port `4310`. To use JiuwenSwarm, set `SCIENCE_AGENT_EXECUTOR=jiuwenswarm` in the Compose `.env`. The client still connects through the published port, which then reaches the adapter on `4310` and the API behind it on `4410`.
+
 There is normally no reason to run `run` inside the container. A host-side client can connect to the published port and use the bind-mounted data directory or an explicit token.
 
 ## `extract`
@@ -133,6 +139,14 @@ There is normally no reason to run `run` inside the container. A host-side clien
 ```
 
 Extracts the runtime embedded in the single file without starting services. It is mainly useful for debugging, inspecting release contents, or preparing a runtime in advance.
+
+## `update`
+
+```bash
+./ScienceDiscovery update [--channel release|daily] [--check] [--json] [--data-dir <dir>]
+```
+
+Available only in the Linux single-file binary: checks for and installs a newer build. `--channel` selects `release` (default) or `daily`; the choice is saved to `<data-dir>/update-channel` for later runs that omit it. `--check` reports whether an update is available without downloading or replacing anything; `--json` prints one machine-readable result. On other platforms, reinstall from the [official download page](https://sciencediscoveryai.com/) or Releases.
 
 ## `version`
 

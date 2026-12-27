@@ -12,15 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { mkdir, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { ArtifactPublicationError, type ArtifactPublicationFailure } from "./publication-error.js";
 import { RunnerUnavailableError, runnerBlockedModelText } from "./runner-readiness.js";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+
+const UNVERIFIED_CITATION_WARNING = "These report references matched neither a successfully read page nor a source in the evidence graph. Remove them, replace them with verified sources, or state explicitly that they were not read.";
 
 import type { AgentTool } from "@sciencediscovery/tools";
 import { invalidToolArguments, missingRequiredArguments } from "@sciencediscovery/tools";
-import type { WorkspaceTransfer, WorkspaceTransferInput } from "@sciencediscovery/schema";
+import type { SandboxKind, WorkspaceTransfer, WorkspaceTransferInput } from "@sciencediscovery/schema";
 import {
+  executionOutcome,
+  DEFAULT_PTC_LIMITS,
+  DEFAULT_SHELL_FOREGROUND_WAIT_MS,
+  MAX_SHELL_FOREGROUND_WAIT_MS,
+  DEFAULT_EXECUTION_STATUS_WAIT_MS,
+  MAX_EXECUTION_STATUS_WAIT_MS,
   SANDBOX_SKILL_EXTENSIONS_ROOT,
   SANDBOX_SKILL_PACKAGES_ROOT,
   SKILL_EXTENSIONS_WORKSPACE_PATH,
@@ -28,8 +37,11 @@ import {
   SKILL_PACKAGES_ENVIRONMENT_VARIABLE,
   SKILL_PACKAGES_PORTABLE_ROOT,
   skillRootAliases,
+  type ExecutionOutcome,
 } from "@sciencediscovery/schema";
 import { detectBinaryFile, guessMediaType, readTextFilePage } from "./file-page.js";
+import { documentKind, extractDocumentText } from "./document-text.js";
+import { imageMediaTypeForPath, registerVisionImage, registerVisionImageBytes } from "./vision-image.js";
 import type {
   ArtifactDownloadResult,
   ArtifactReadResult,
@@ -39,11 +51,13 @@ import type {
   CreateEnvironmentRequest,
   CreateNpuJobRequest,
   DeclareClaimInput,
+  DeclareClaimOk,
   DeclareClaimResult,
   DeclareEvidenceInput,
   DeclareResult,
   Subagent,
   SubagentInput,
+  SubagentStopReason,
   Environment,
   EnvironmentRevision,
   InstallEnvironmentRequest,
@@ -114,10 +128,31 @@ export function filterTools<T extends { name: string }>(tools: readonly T[], pol
 }
 
 const MAX_DECLARE_ARTIFACT_PATHS = 50;
+const MAX_DECLARE_CLAIMS_BATCH = 50;
 const SUBAGENT_RESULT_TEXT_LIMIT = 20_000;
 
 const SANDBOX_NETWORK_PURPOSE_ERROR = /network purpose must be 1[–-]100 characters/i;
 const SANDBOX_NETWORK_AUTHORIZATION_ERROR = /(?:unknown|consumed|foreign).*sandbox network authorization|sandbox network authorization.*(?:unknown|consumed|foreign)/i;
+const DIRECTORY_PURPOSE_ERROR = /directory purpose must be 1[–-]100 characters/i;
+const DIRECTORY_AUTHORIZATION_ERROR = /(?:unknown|consumed|foreign).*directory authorization|directory authorization.*(?:unknown|consumed|foreign)|directory grant was revoked/i;
+
+function directoryArgumentRecovery(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (DIRECTORY_PURPOSE_ERROR.test(message)) {
+    return invalidToolArguments(
+      "Invalid request_directory_access arguments: purpose must be a short reason from 1 to 100 characters. "
+      + "Shorten the purpose and issue a new request; do not reuse the failed call.",
+    );
+  }
+  if (DIRECTORY_AUTHORIZATION_ERROR.test(message)) {
+    return invalidToolArguments(
+      "The directory authorization is unknown, consumed, revoked, or belongs to another run. "
+      + "Discard the old directory_authorization_id, call request_directory_access again for the complete path set, "
+      + "then use the new token in one new run_shell call.",
+    );
+  }
+  return undefined;
+}
 
 function sandboxNetworkArgumentRecovery(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
@@ -140,20 +175,33 @@ function sandboxNetworkArgumentRecovery(error: unknown) {
 /** Keep the model-facing Shell result focused on facts it can act on.
  * The execution ledger and provenance store retain the complete record. */
 function shellExecutionModelView(execution: Pick<AgentShellExecution,
-  "error" | "finalization" | "id" | "recovery" | "result" | "state">): Record<string, unknown> {
+  "error" | "finalization" | "id" | "outcome" | "recovery" | "result" | "state">): Record<string, unknown> {
   const result = execution.result;
   const pending = execution.state === "queued" || execution.state === "running";
+  // Records written before `outcome` existed carry none, so derive it from the
+  // same rule the runner used rather than treating a non-zero exit as failure.
+  const outcome = execution.outcome ?? executionOutcome(execution.state, result);
   const instruction = execution.state === "unknown"
     ? "Original execution outcome is unconfirmed. Use execution_status to re-synchronize the same ID and execution_logs for retained output. Do not create a replacement or resume from a checkpoint while its process state is unknown."
     : pending
-      ? "Execution is still running or queued. The wait ended, not the command. Use execution_status, execution_logs or execution_cancel; do not resubmit it."
-      : undefined;
+      ? `Execution is still running or queued. The wait ended, not the command. Wait with execution_status(execution_id="${execution.id}", wait_ms=120000) (up to ${MAX_EXECUTION_STATUS_WAIT_MS}) or do independent non-shell work first; read logs without a shell lock via read_file or execution_logs. Never run sleep, tail, sed, or another run_shell to check on it, and do not resubmit it.`
+      : outcome === "command-failed"
+        // The distinction #2058 asked for: the runner worked, the command said no.
+        ? "The command ran to completion and exited non-zero. That is the command's own result, not an execution failure: read exitCode, stdout and stderr before deciding what to do next, and do not retry the same command unchanged."
+        : outcome === "network-denied"
+          ? "The command exited 0, but the sandbox refused at least one outbound host, so its output may be incomplete. Inspect networkDeniedHosts and networkPermission before trusting the result."
+          : undefined;
   const networkPermission = result?.networkPermission;
   return {
     executionId: execution.id,
     state: execution.state,
+    ...(outcome ? { outcome } : {}),
     ...(result ? {
       exitCode: result.exitCode,
+      // The effective policy is a fact the model needs to explain a blocked
+      // command (#1593): without it a `none`-mode resolver error reads as a
+      // DNS outage. `host` marks unrestricted direct execution.
+      ...(result.networkPolicy !== undefined ? { networkPolicy: result.networkPolicy } : {}),
       ...(result.stdout !== undefined ? { stdout: result.stdout } : {}),
       ...(result.stderr !== undefined ? { stderr: result.stderr } : {}),
       ...(result.diagnostic ? { diagnostic: {
@@ -164,10 +212,17 @@ function shellExecutionModelView(execution: Pick<AgentShellExecution,
       } } : {}),
       ...(result.createdFiles !== undefined ? { createdFiles: result.createdFiles } : {}),
       ...(result.modifiedFiles !== undefined ? { modifiedFiles: result.modifiedFiles } : {}),
+      ...(result.writableRoots?.length ? { writable_roots: result.writableRoots } : {}),
       ...(result.networkDeniedHosts?.length ? { networkDeniedHosts: result.networkDeniedHosts } : {}),
       ...(networkPermission ? { networkPermission: {
         state: networkPermission.state,
         hosts: networkPermission.hosts,
+        // An approved denial issues its one-use token here, and the instruction
+        // below tells the model to pass it to a NEW run_shell call. No other
+        // surface carries that token, so leaving it out made the approval
+        // unusable; a blocked consent has no token to show.
+        ...(networkPermission.state === "allowed" && networkPermission.authorizationId
+          ? { authorizationId: networkPermission.authorizationId } : {}),
         ...(networkPermission.blockedHosts?.length ? { blockedHosts: networkPermission.blockedHosts } : {}),
         instruction: networkPermission.instruction,
       } } : {}),
@@ -182,6 +237,21 @@ function shellExecutionModelView(execution: Pick<AgentShellExecution,
   };
 }
 
+/**
+ * Whether a finished execution should be reported to the model as a tool error.
+ *
+ * A command that ran and exited non-zero carries its verdict in `exitCode`, so
+ * it is not a tool failure — reporting it as one made `find` returning 1 look
+ * like a broken sandbox and sent the model into retry loops (#2058). A run that
+ * produced no result, was cancelled, or had part of its network refused is
+ * still reported as an error: in those cases the output cannot be trusted as a
+ * complete answer.
+ */
+function shellExecutionIsError(state: AgentShellExecution["state"], outcome: ExecutionOutcome | undefined): boolean {
+  return state === "unknown" || outcome === "infrastructure-failed" || outcome === "cancelled"
+    || outcome === "network-denied";
+}
+
 /** Keep streams as real lines so the shared output bounder can count, preview,
  * retain and page them accurately instead of seeing one JSON-escaped line. */
 function shellExecutionModelText(view: Record<string, unknown>): string {
@@ -193,11 +263,20 @@ function shellExecutionModelText(view: Record<string, unknown>): string {
   ].join("\n");
 }
 
+/** The model view minus the one-use network token: the model needs it for the
+ * next call, an audit record or trajectory does not. */
+function withoutNetworkAuthorization(view: Record<string, unknown>): Record<string, unknown> {
+  const permission = view.networkPermission as { authorizationId?: string } | undefined;
+  if (!permission?.authorizationId) return view;
+  const { authorizationId: _authorizationId, ...networkPermission } = permission;
+  return { ...view, networkPermission };
+}
+
 /** Preserve complete actionable output for audit without copying credentials,
  * authorization receipts or Runner-internal snapshots into the trajectory. */
 function shellExecutionAuditView(execution: AgentShellExecution, modelView: Record<string, unknown>): Record<string, unknown> {
   return {
-    ...modelView,
+    ...withoutNetworkAuthorization(modelView),
     id: execution.id,
     ...(execution.agentId ? { agentId: execution.agentId } : {}),
     ...(execution.runnerId ? { runnerId: execution.runnerId } : {}),
@@ -208,11 +287,23 @@ function shellExecutionAuditView(execution: AgentShellExecution, modelView: Reco
 }
 
 /** Status and cancellation responses point callers at execution_logs instead
- * of repeatedly copying retained stdout/stderr and the complete Runner record. */
+ * of repeatedly copying retained stdout/stderr and the complete Runner record.
+ * Timing is carried alongside the state so callers can tell how long a finished
+ * command took without re-running it (#2406). */
 function shellExecutionStatusView(execution: AgentShellExecution): Record<string, unknown> {
   const view = shellExecutionModelView(execution);
   const { stdout: _stdout, stderr: _stderr, ...status } = view;
-  return status;
+  const startedAt = execution.startedAt ?? execution.result?.startedAt;
+  const finishedAt = execution.finishedAt ?? execution.result?.finishedAt;
+  const started = startedAt ? Date.parse(startedAt) : Number.NaN;
+  const finished = finishedAt ? Date.parse(finishedAt) : Number.NaN;
+  const durationMs = Number.isFinite(started) && Number.isFinite(finished) ? Math.max(0, finished - started) : undefined;
+  return {
+    ...status,
+    ...(startedAt ? { startedAt } : {}),
+    ...(finishedAt ? { finishedAt } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
 }
 
 function workspaceTransferView(transfer: WorkspaceTransfer): Record<string, unknown> {
@@ -264,19 +355,6 @@ function skillReviewDraftView(draft: SkillReviewDraftSummary): SkillReviewDraftS
   };
 }
 
-/** Why a delegated child stopped. The union lists only values something can
- *  produce: `loop_capped` and `token_capped` were declared here but no path ever
- *  assigned them, so a consumer could not tell "did not happen" from "not
- *  implemented" (#1893). */
-type SubagentStopReason =
-  | "cancelled"
-  | "completed"
-  | "failed"
-  | "result_validation_failed"
-  | "timed_out"
-  | "turn_capped"
-  | "wall_clock_capped";
-
 function subagentTokenUsage(usage: Subagent["usage"]): {
   input_tokens: number;
   output_tokens: number;
@@ -297,7 +375,19 @@ function subagentTurnBudgetSpent(subagent: Subagent): boolean {
   return budget !== undefined && subagent.turnCount >= budget;
 }
 
-function subagentStopReason(subagent: Subagent): SubagentStopReason {
+/** True when the error is the gateway idle-watchdog wording, which carries no
+ *  "timeout" substring. Keep in sync with `classifySubagentFailure` and
+ *  `services/api/src/timeouts` (gateway_idle). */
+function isGatewayIdleError(subagent: Pick<Subagent, "error">): boolean {
+  return subagent.error !== undefined && /\bno gateway progress for \d+ ms\b/i.test(subagent.error);
+}
+
+/**
+ * Derive why a child stopped from its persisted outcome. `gateway_idle` is
+ * distinguished before the generic timed-out split, so an idle-watchdog stop
+ * is not reported as a wall-clock cap (#2702).
+ */
+export function subagentStopReason(subagent: Subagent): SubagentStopReason {
   if (subagent.resultValidation?.status === "failed") return "result_validation_failed";
   if (subagent.status === "cancelled") return "cancelled";
   if (subagent.status === "failed") return "failed";
@@ -306,6 +396,7 @@ function subagentStopReason(subagent: Subagent): SubagentStopReason {
     // used to be sniffed out of `/maxTurns=/` in the error string, so a
     // wall-clock expiry reported the same token as its own status and the
     // difference lived only in prose (#1893).
+    if (isGatewayIdleError(subagent)) return "gateway_idle";
     return subagentTurnBudgetSpent(subagent) ? "turn_capped" : "wall_clock_capped";
   }
   // A child that spent its whole turn budget still reports `completed` upstream.
@@ -377,7 +468,7 @@ async function summarizeSubagentResult(subagent: Subagent, saveSubagentResult?: 
   if (truncated) {
     try { resultRef = (await saveSubagentResult?.(fullFinalText))?.ref; } catch { resultRef = undefined; }
   }
-  const stopReason = subagentStopReason(subagent);
+  const stopReason = subagent.stopReason ?? subagentStopReason(subagent);
   const tokenUsage = subagentTokenUsage(subagent.usage);
   const modelName = subagent.model?.model ?? subagent.model?.name;
   return {
@@ -422,7 +513,43 @@ async function summarizeSubagentResult(subagent: Subagent, saveSubagentResult?: 
   };
 }
 
+export type ScheduleToolTimingInput =
+  | { kind: "after"; seconds: number }
+  | { kind: "every"; seconds: number }
+  | { kind: "cron"; expression: string; timezone: string }
+  | { kind: "rrule"; rrule: string; timezone?: string };
+
+/** Turn the flat schedule tool timing fields into one explicit timing input.
+ *  Exactly one timing family is required; the Host service validates ranges
+ *  and timezone presence with its own structured errors. */
+function scheduleTimingFromParams(params: {
+  rrule?: string;
+  cron?: string;
+  every_seconds?: number;
+  after_seconds?: number;
+  timezone?: string;
+}): ScheduleToolTimingInput {
+  const selected = [
+    params.rrule !== undefined,
+    params.cron !== undefined,
+    params.every_seconds !== undefined,
+    params.after_seconds !== undefined,
+  ].filter(Boolean).length;
+  if (selected !== 1) throw new Error("Provide exactly one explicit timing: rrule, cron, every_seconds or after_seconds");
+  if (params.rrule !== undefined) {
+    return { kind: "rrule", rrule: params.rrule, ...(params.timezone !== undefined ? { timezone: params.timezone } : {}) };
+  }
+  if (params.cron !== undefined) {
+    if (params.timezone === undefined) throw new Error("cron requires an explicit timezone (IANA name such as Asia/Shanghai or UTC)");
+    return { kind: "cron", expression: params.cron, timezone: params.timezone };
+  }
+  if (params.every_seconds !== undefined) return { kind: "every", seconds: params.every_seconds };
+  return { kind: "after", seconds: params.after_seconds! };
+}
+
 export interface WorkspaceToolOptions {
+  /** Model-facing name when the executor has a native attachment reader. */
+  projectArtifactReadTool?: "read_project_artifact";
   /** Persist a child's oversized final text so the parent can read it back.
    *  `read_tool_output(ref, offset, limit)` already exists on the tool-output
    *  store; this is the only seam the workspace layer needs to publish a ref
@@ -432,9 +559,36 @@ export interface WorkspaceToolOptions {
     summary: string;
     decide(action: "continue" | "wait" | "check", reason: string, sourceIds: string[], signal?: AbortSignal, toolCallId?: string): Promise<unknown>;
     invoke(sourceId: string, toolId: string, input: JsonValue, signal: AbortSignal | undefined, toolCallId: string): Promise<unknown>;
+    /** Tools of enabled but unready sources. An executor that supports discovery
+     *  offers them as searchable placeholders so the model can find the connector,
+     *  learn that it needs authorization, and ask for it instead of guessing. */
+    omitted?(): ReadonlyArray<{ description: string; name: string; parameters: unknown; sourceId: string; toolId: string }>;
   };
+  /**
+   * Session-scoped memory of deferred tools whose schema a rejection already
+   * handed to the model. Only the Hyperbot gateway has a disclosure step, so
+   * every other executor ignores this.
+   *
+   * Keyed by agent identity rather than by session: a reviewer's disclosure
+   * must never authorize the lead agent, whose catalog is a different one.
+   * Losing an entry costs one extra rejection, never correctness.
+   */
+  toolDisclosure?: {
+    disclosed(agentId: string): ReadonlySet<string>;
+    record(agentId: string, toolName: string): void;
+  };
+  /**
+   * Skill ids whose instructions this run has loaded. Executors that load
+   * Skills natively (Hyperbot's read_skill) share their set here so
+   * create_skill's "read skill-creator first" guard observes the same calls.
+   */
+  loadedSkillIds?: Set<string>;
   sandboxNetwork?: {
     request(input: { hosts: string[]; purpose: string; runnerId?: string }, signal?: AbortSignal, toolCallId?: string): Promise<import("@sciencediscovery/schema").SandboxNetworkPermissionResult>;
+  };
+  /** D1: in-conversation read-only host-directory authorization. */
+  directoryAccess?: {
+    request(input: { paths: string[]; purpose: string; runnerId?: string }, signal?: AbortSignal, toolCallId?: string): Promise<import("@sciencediscovery/schema").DirectoryAccessPermissionResult>;
   };
 
   directExecution?: {
@@ -450,8 +604,30 @@ export interface WorkspaceToolOptions {
     list(): unknown;
     cancel(id: string): unknown;
   };
+  /** Host scheduled tasks (recurring or one-shot prompts). Only provided when
+   *  the Host schedule service is available. */
+  schedules?: {
+    create(input: {
+      title: string;
+      prompt: string;
+      target: "this_session" | "new_once" | "new";
+      timing: ScheduleToolTimingInput;
+    }, signal?: AbortSignal): Promise<unknown>;
+    list(query: { active?: boolean; limit?: number; offset?: number }): unknown;
+    view(id: string): unknown;
+    edit(input: {
+      id: string;
+      action: "update" | "pause" | "resume" | "delete";
+      title?: string;
+      prompt?: string;
+      target?: "this_session" | "new_once" | "new";
+      timing?: ScheduleToolTimingInput;
+      active?: boolean;
+      expectedUpdatedAt?: string;
+    }, signal?: AbortSignal): Promise<unknown>;
+  };
   shellExecutions?: {
-    start(code: string, input: { environmentId?: string; cwd?: string; networkAuthorizationId?: string } & import("@sciencediscovery/schema").ShellRecoveryOptions, signal?: AbortSignal, toolCallId?: string, runnerId?: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
+    start(code: string, input: { background?: boolean; environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string; ptcSources?: string[] } & import("@sciencediscovery/schema").ShellRecoveryOptions, signal?: AbortSignal, toolCallId?: string, runnerId?: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
     wait(id: string, waitMs: number, signal?: AbortSignal): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
     list(): import("@sciencediscovery/schema").AgentShellExecution[];
     get(id: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
@@ -459,6 +635,18 @@ export interface WorkspaceToolOptions {
     cancel(id: string): Promise<import("@sciencediscovery/schema").AgentShellExecution>;
   };
   createSkill?: (input: CreateSkillPackageRequest, signal?: AbortSignal) => Promise<SkillReviewDraftSummary>;
+  /**
+   * The sandbox the target Runner runs. It decides how a path is spelled for
+   * that backend: `/workspace` where the sandbox mounts the workspace there,
+   * the host path where it mounts nothing (#2071). It is asked only for a
+   * dispatch that names the workspace by its host path, because a relative
+   * path is spelled the same everywhere. An absent answer keeps the
+   * mounted-path assumption; only Seatbelt and direct execution (`none`) mount
+   * nothing and keep the host path. The answer only spells a path, so the
+   * callee must give up promptly rather than leave the dispatch waiting, and
+   * must stop waiting when `signal` aborts.
+   */
+  sandboxKindFor?: (runnerId?: string, signal?: AbortSignal) => Promise<SandboxKind | undefined>;
   /** Run-scoped capabilities supplied by the API composition layer. */
   extraTools?: AgentTool[];
   materializeArtifact?: (input: { artifactId: string; version: number; path: string }, signal?: AbortSignal) => Promise<{ artifact_id: string; version: number; version_id: string; path: string; sha256: string; size: number }>;
@@ -472,6 +660,9 @@ export interface WorkspaceToolOptions {
   }) => Promise<{
     artifact: ScientificArtifact;
     continuedFrom?: { sessionId: string; sessionTitle: string; version: number };
+    /** Report references that matched neither a successfully read source nor a
+     *  registered evidence node. Reported as a warning; publication still succeeds. */
+    unverifiedCitations?: string[];
     version: ScientificArtifactVersion;
     instruction?: string;
   }>;
@@ -484,7 +675,7 @@ export interface WorkspaceToolOptions {
     signal?: AbortSignal,
     toolCallId?: string,
     machine?: string,
-    environment?: { environmentId?: string; cwd?: string; networkAuthorizationId?: string },
+    environment?: { environmentId?: string; cwd?: string; networkAuthorizationId?: string; directoryAuthorizationId?: string; ptcSources?: string[] },
   ) => Promise<ShellExecutionResult>;
   executeScientific?: (
     language: ScientificLanguage,
@@ -517,6 +708,8 @@ export interface WorkspaceToolOptions {
     name: string;
     /** Trusted MCP manifest classified this operation as a read-only lookup or search. */
     parallelSafe?: boolean;
+    /** Trusted allowlist eligibility only. The local Runner still requires authorization. */
+    ptcEligible?: boolean;
     routing: {
       keywords: string[];
       mode: "off" | "prefer";
@@ -529,6 +722,9 @@ export interface WorkspaceToolOptions {
   readOnlyWorkspaceRoot?: string;
   /** Host root of this Agent run's complete frozen Skill packages. */
   skillPackagesRoot?: string;
+  /** Hide mounted Skill packages from list_files and refuse them in read_file
+   *  while keeping them runnable through run_shell scriptPath. */
+  restrictSkillPackageReads?: boolean;
   npuBroker?: {
     cancel: (jobId: string, signal?: AbortSignal) => Promise<NpuJob>;
     get: (jobId: string, signal?: AbortSignal) => Promise<NpuJob>;
@@ -563,7 +759,7 @@ export interface WorkspaceToolOptions {
   recordWebResult?: (toolCallId: string, result:
     | { kind: "search"; toolName: string; rows: Array<{ url: string; title?: string; snippet?: string }> }
     | { kind: "fetch"; toolName: string; url: string; content: string }) => Promise<void>;
-  approvalMode?: "always_allow" | "ask_for_dangerous";
+  approvalMode?: "always_allow" | "ask_for_dangerous" | "auto";
   runSubagent?: (input: SubagentInput, signal?: AbortSignal) => Promise<Subagent>;
   /**
    * Remote machines this Session is allowed to use. Being allowed is not being
@@ -601,6 +797,8 @@ export interface WorkspaceToolOptions {
    * report body. */
   declareClaim?: (input: DeclareClaimInput) => Promise<DeclareClaimResult>;
   listArtifacts?: () => Promise<ScientificArtifact[]>;
+  /** Exact artifact versions declared inside one subagent turn, including new versions appended to an existing Artifact. */
+  listSubagentArtifacts?: (subagentId: string) => Promise<Array<{ artifactId: string; name: string; version: number }>>;
   getFileProvenance?: (path: string) => Promise<WorkspaceFileProvenance>;
   readArtifact?: (input: {
     artifactId?: string;
@@ -652,6 +850,7 @@ export interface WorkspaceToolOptions {
     version: string;
   }>;
   specialists?: Array<{
+    allowedTools?: readonly string[];
     builtIn?: boolean;
     connectorIds: readonly ConnectorId[];
     description: string;
@@ -659,6 +858,9 @@ export interface WorkspaceToolOptions {
     id: string;
     name: string;
   }>;
+  /** Expose phase arguments when an active or available workflow can require preflight. */
+  analysisPreflightEnabled?: boolean;
+  workflowProfiles?: Array<{ skillId: string; profiles: Array<{ id: string; description: string }> }>;
   toolPolicy?: ToolFilterPolicy;
 }
 
@@ -714,6 +916,43 @@ function assertWorkspacePath(workspaceRoot: string, path: string): string {
   return candidate;
 }
 
+async function resolveWritableWorkspacePath(
+  workspaceRoot: string,
+  path: string,
+): Promise<{ fullPath: string; relativePath: string }> {
+  const root = resolve(workspaceRoot);
+  const fullPath = assertWorkspacePath(root, path);
+  if (fullPath === root) {
+    throw new Error("Workspace paths must name a file, not the workspace root");
+  }
+  const realRoot = await realpath(root);
+  let probe = fullPath;
+  while (true) {
+    try {
+      await lstat(probe);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        const parent = dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+        continue;
+      }
+      throw error;
+    }
+    const resolvedProbe = await realpath(probe).catch(() => {
+      throw new Error(`Path cannot be resolved safely inside workspace: ${path}`);
+    });
+    if (resolvedProbe !== realRoot && !resolvedProbe.startsWith(`${realRoot}${sep}`)) {
+      throw new Error(`Path escapes the workspace: ${path}`);
+    }
+    break;
+  }
+  return {
+    fullPath,
+    relativePath: relative(root, fullPath).split(sep).join("/"),
+  };
+}
+
 /**
  * A Shell cwd as the Runner takes it: relative to the workspace. An absolute path that names the
  * workspace itself (its host path, or the sandbox's `/workspace`) is made relative; the JiuwenSwarm
@@ -734,12 +973,28 @@ export function workspaceRelativeCwd(workspaceRoot: string, cwd: string | undefi
 /**
  * A command written with the Agent Workspace's host path, as the sandbox sees it: mounted at `/workspace`.
  * JiuwenSwarm tells the model its project directory by that host path, which the sandbox does not have.
+ *
+ * Bubblewrap mounts the workspace at `/workspace`; Seatbelt and direct execution (`none`, including the
+ * Windows desktop Shell) mount nothing, so `/workspace` does not exist there: rewriting a host path into
+ * it would produce a spelling no command can resolve, while the host path itself works. Those backends
+ * therefore keep the command as written (#2071, #2283).
  */
-export function sandboxWorkspacePaths(workspaceRoot: string, command: string): string {
+export function sandboxWorkspacePaths(workspaceRoot: string, command: string, sandbox?: SandboxKind): string {
+  if (!sandboxMountsWorkspace(sandbox)) return command;
   const root = resolve(workspaceRoot);
   if (root === "/" || !command.includes(root)) return command;
   const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return command.replace(new RegExp(`${escaped}(?=$|[/\\s'"\`;:|&()<>])`, "g"), "/workspace");
+}
+
+/**
+ * Whether this backend mounts the workspace at `/workspace` and spells a host
+ * path that way. Bubblewrap does. Seatbelt and direct execution (`none`) mount
+ * nothing and keep the host path (#2071, #2283). An unknown answer keeps the
+ * mounted-path assumption, because that is the common backend shape.
+ */
+function sandboxMountsWorkspace(sandbox: SandboxKind | undefined): boolean {
+  return sandbox !== "seatbelt" && sandbox !== "none";
 }
 
 function descendantPath(parent: string, child: string): string | undefined {
@@ -753,7 +1008,8 @@ async function resolveSandboxScriptPath(
   readOnlyWorkspaceRoot: string | undefined,
   skillPackagesRoot: string | undefined,
   requestedPath: string,
-): Promise<{ environmentVariable?: string; path: string }> {
+  sandbox?: SandboxKind,
+): Promise<{ environmentVariable?: string; hostPath: string; path: string }> {
   const mounted = normalizeMountedReadPath(requestedPath);
   const mountedRoot = mounted.root === "skills"
     ? skillPackagesRoot
@@ -782,11 +1038,16 @@ async function resolveSandboxScriptPath(
 
   const relativeScriptPath = relative(canonicalRoot, canonicalScript).split(sep).join("/");
   if (mounted.root === "skills") {
-    return { environmentVariable: SKILL_PACKAGES_ENVIRONMENT_VARIABLE, path: relativeScriptPath };
+    return { environmentVariable: SKILL_PACKAGES_ENVIRONMENT_VARIABLE, hostPath: canonicalScript, path: relativeScriptPath };
   }
   if (mounted.root === "extensions") {
-    return { environmentVariable: SKILL_EXTENSIONS_ENVIRONMENT_VARIABLE, path: relativeScriptPath };
+    return { environmentVariable: SKILL_EXTENSIONS_ENVIRONMENT_VARIABLE, hostPath: canonicalScript, path: relativeScriptPath };
   }
+
+  // A backend that mounts nothing addresses the script by the path the file
+  // really has on the host: Seatbelt and direct execution (`none`, including the
+  // Windows desktop Shell) have no `/workspace` to point at (#2071, #2283).
+  if (!sandboxMountsWorkspace(sandbox)) return { hostPath: canonicalScript, path: canonicalScript };
 
   let sandboxRoot = "/workspace";
   if (readOnlyWorkspaceRoot) {
@@ -794,7 +1055,125 @@ async function resolveSandboxScriptPath(
     const writablePath = descendantPath(canonicalParent, canonicalRoot);
     if (writablePath) sandboxRoot = `${sandboxRoot}/${writablePath}`;
   }
-  return { path: `${sandboxRoot}/${relativeScriptPath}` };
+  return { hostPath: canonicalScript, path: `${sandboxRoot}/${relativeScriptPath}` };
+}
+
+const BASH_SHEBANG_INTERPRETER = /^(?:bash|sh)(?:\.exe)?$/iu;
+const NON_BASH_SCRIPT_KINDS: Readonly<Record<string, { commandPrefix?: string; label: string }>> = {
+  ".awk": { commandPrefix: "awk -f", label: "awk" },
+  ".bat": { label: "Windows batch" },
+  ".cjs": { commandPrefix: "node", label: "JavaScript" },
+  ".cmd": { label: "Windows batch" },
+  ".csh": { commandPrefix: "csh", label: "csh" },
+  ".fish": { commandPrefix: "fish", label: "fish" },
+  ".jl": { commandPrefix: "julia", label: "Julia" },
+  ".js": { commandPrefix: "node", label: "JavaScript" },
+  ".ksh": { commandPrefix: "ksh", label: "KornShell" },
+  ".lua": { commandPrefix: "lua", label: "Lua" },
+  ".mjs": { commandPrefix: "node", label: "JavaScript" },
+  ".php": { commandPrefix: "php", label: "PHP" },
+  ".pl": { commandPrefix: "perl", label: "Perl" },
+  ".pm": { commandPrefix: "perl", label: "Perl" },
+  ".ps1": { commandPrefix: "pwsh", label: "PowerShell" },
+  ".psm1": { commandPrefix: "pwsh", label: "PowerShell" },
+  ".py": { commandPrefix: "python", label: "Python" },
+  ".pyw": { commandPrefix: "python", label: "Python" },
+  ".r": { commandPrefix: "Rscript", label: "R" },
+  ".rb": { commandPrefix: "ruby", label: "Ruby" },
+  ".rscript": { commandPrefix: "Rscript", label: "R" },
+  ".sed": { commandPrefix: "sed -f", label: "sed" },
+  ".tcsh": { commandPrefix: "tcsh", label: "tcsh" },
+  ".ts": { commandPrefix: "node", label: "TypeScript" },
+  ".tsx": { commandPrefix: "node", label: "TypeScript" },
+  ".zsh": { commandPrefix: "zsh", label: "Zsh" },
+};
+
+function nonBashExtensionKind(hostPath: string): { commandPrefix?: string; label: string } | undefined {
+  return NON_BASH_SCRIPT_KINDS[extname(hostPath).toLowerCase()];
+}
+
+function shebangInterpreter(firstLine: string): string | undefined {
+  if (!firstLine.startsWith("#!")) return undefined;
+  const tokens = firstLine.slice(2).trim().split(/\s+/u).filter(Boolean);
+  if (!tokens.length) return "";
+  let interpreter = tokens[0]!;
+  if (/(?:^|[\\/])env$/u.test(interpreter)) {
+    interpreter = tokens.slice(1).find((token) => !token.startsWith("-") && !token.includes("=")) ?? "";
+  }
+  return interpreter.split(/[\\/]/u).pop() ?? "";
+}
+
+function shebangSuggestedCommand(interpreter: string): string | undefined {
+  const base = interpreter.toLowerCase().replace(/\.exe$/u, "");
+  if (/^(?:python(?:\d+(?:\.\d+)*)?|py)$/u.test(base)) return "python";
+  if (base === "r" || base === "rscript") return "Rscript";
+  if (base === "node" || base === "nodejs") return "node";
+  if (base === "awk") return "awk -f";
+  if (base === "sed") return "sed -f";
+  if (base === "pwsh" || base === "powershell") return "pwsh";
+  if (/^[a-z0-9][a-z0-9._-]*$/u.test(base)) return interpreter.replace(/\.exe$/iu, "");
+  return undefined;
+}
+
+async function readFirstLine(hostPath: string): Promise<string> {
+  const handle = await open(hostPath, "r");
+  try {
+    const buffer = Buffer.alloc(512);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/u, 1)[0] ?? "";
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * run_shell runs scriptPath with /usr/bin/bash. Reject obvious non-Bash
+ * scripts after authorization and before dispatch, so a Python or R file is
+ * never handed to Bash as syntax errors (#2752).
+ */
+function quotedCommandPath(script: { environmentVariable?: string; path: string }): string {
+  const word = script.environmentVariable
+    ? `"\${${script.environmentVariable}}"/${shellQuote(script.path)}`
+    : shellQuote(script.path);
+  return word.replaceAll('"', '\\"');
+}
+
+async function nonBashScriptRejection(
+  script: { environmentVariable?: string; hostPath: string; path: string },
+  requestedPath: string,
+): Promise<ReturnType<typeof invalidToolArguments> | undefined> {
+  const reject = (reason: string, guidance: string) => invalidToolArguments(
+    `Invalid run_shell arguments: scriptPath only accepts Bash scripts executed with /usr/bin/bash, but ${reason}. `
+    + "No command was dispatched and no file was written. "
+    + `${guidance} Alternatively, pass a Bash script path via scriptPath.`,
+    { constraint: "scriptPath must be a Bash script", field: "scriptPath", received: requestedPath },
+  );
+
+  const quotedPath = quotedCommandPath(script);
+  const genericGuidance = "Run it through command with the script's own explicit interpreter instead, rather than passing it to Bash via scriptPath.";
+  const extensionKind = nonBashExtensionKind(script.hostPath);
+  if (extensionKind) {
+    return reject(
+      `"${requestedPath}" is a ${extensionKind.label} script`,
+      extensionKind.commandPrefix
+        ? `Run it through command with an explicit interpreter instead, for example command="${extensionKind.commandPrefix} ${quotedPath}".`
+        : genericGuidance,
+    );
+  }
+
+  const interpreter = shebangInterpreter(await readFirstLine(script.hostPath));
+  if (interpreter !== undefined && !BASH_SHEBANG_INTERPRETER.test(interpreter)) {
+    const suggested = interpreter ? shebangSuggestedCommand(interpreter) : undefined;
+    return reject(
+      interpreter
+        ? `"${requestedPath}" declares non-Bash interpreter "${interpreter}" in its shebang`
+        : `"${requestedPath}" has a shebang without a sh/bash interpreter`,
+      suggested
+        ? `Run it through command with an explicit interpreter instead, for example command="${suggested} ${quotedPath}".`
+        : genericGuidance,
+    );
+  }
+  return undefined;
 }
 
 const SKILL_PACKAGE_ALIASES = skillRootAliases(SANDBOX_SKILL_PACKAGES_ROOT, SKILL_PACKAGES_ENVIRONMENT_VARIABLE);
@@ -839,7 +1218,9 @@ function summarizeSpecialistsForTaskTool(
     .map((specialist) => {
       const skills = specialist.enabledSkillIds.length ? specialist.enabledSkillIds.join(", ") : "none";
       const connectors = specialist.connectorIds.length ? specialist.connectorIds.join(", ") : "none";
-      return `id: ${specialist.id}; description: ${specialist.description}; skills: ${skills}; connectors: ${connectors}`;
+      const ceiling = specialist.allowedTools === undefined ? ""
+        : `; tool ceiling: ${specialist.allowedTools.join(", ") || "none"} (cannot be widened; supply complete inputs)`;
+      return `id: ${specialist.id}; description: ${specialist.description}; skills: ${skills}; connectors: ${connectors}${ceiling}`;
     })
     .join("; ");
 }
@@ -981,14 +1362,15 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
     execute: async () => {
       const files = await scanWorkspace(workspaceRoot);
       const readOnlyFiles = readOnlyWorkspaceRoot ? await scanWorkspace(readOnlyWorkspaceRoot) : [];
-      const skillFiles = skillPackagesRoot ? await scanWorkspace(skillPackagesRoot) : [];
-      if (readOnlyWorkspaceRoot || skillPackagesRoot) {
+      const listedSkillPackagesRoot = options.restrictSkillPackageReads ? undefined : skillPackagesRoot;
+      const skillFiles = listedSkillPackagesRoot ? await scanWorkspace(listedSkillPackagesRoot) : [];
+      if (readOnlyWorkspaceRoot || listedSkillPackagesRoot) {
         const text = [
           files.length ? `Writable workspace:\n${files.map((file) => file.path).join("\n")}` : "Writable workspace is empty",
           ...(readOnlyWorkspaceRoot
             ? [readOnlyFiles.length ? `Read-only parent workspace:\n${readOnlyFiles.map((file) => file.path).join("\n")}` : "Read-only parent workspace is empty"]
             : []),
-          ...(skillPackagesRoot
+          ...(listedSkillPackagesRoot
             ? [skillFiles.length ? `Read-only Skill packages (${SKILL_PACKAGES_PORTABLE_ROOT}):\n${skillFiles.map((file) => `${SKILL_PACKAGES_PORTABLE_ROOT}/${file.path}`).join("\n")}` : "Read-only Skill packages are empty"]
             : []),
         ].join("\n\n");
@@ -1009,9 +1391,12 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
   };
 
   const readWorkspaceFile: AgentTool<typeof readFileParameters> = {
-    description: "Read a page of a text file from the current workspace. Reads start at the first line and return at most 2000 lines or 40 KB; pass offset (1-based line) and limit to page through a larger file. Binary files are not read as text: the result reports the media type and size so you can process the file with run_shell instead.",
-    execute: async (_toolCallId, params) => {
+    description: "Read a page of a text file from the current workspace. Reads start at the first line and return at most 2000 lines or 40 KB; pass offset (1-based line) and limit to page through a larger file. PDF and Office documents (DOCX, XLSX, PPTX) are read with Hyperbot's native attachment reader (the same parser as Hyperbot read_artifact) and returned as extracted text; a PDF may also attach its first-page preview for vision. PNG, JPEG, GIF, and WebP images are attached to the next model request so a vision model can inspect them. Other binary files are not read as text: the result reports the media type and size.",
+    execute: async (_toolCallId, params, signal) => {
       const requested = normalizeMountedReadPath(params.path);
+      if (requested.root === "skills" && options.restrictSkillPackageReads) {
+        throw new Error("Load Skill instructions and resources with read_skill, not read_file. Skill scripts remain runnable with run_shell and scriptPath.");
+      }
       const roots = requested.root === "parent"
         ? readOnlyWorkspaceRoot ? [readOnlyWorkspaceRoot] : []
         : requested.root === "skills"
@@ -1037,11 +1422,39 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       }
       if (!metadata.isFile()) throw new Error(`Not a readable file: ${requested.path}`);
 
+      if (imageMediaTypeForPath(path)) {
+        const marker = await registerVisionImage(path);
+        if (marker) {
+          const text = `The image ${requested.path} is attached to the next model request. Inspect that image and answer from what it shows.\n${marker}`;
+          return { bounded: true, content: [{ type: "text", text }], details: { path: requested.path, image: true, mediaType: imageMediaTypeForPath(path), size: metadata.size } };
+        }
+      }
+      if (documentKind(path)) {
+        const extracted = await extractDocumentText(path, signal);
+        if (extracted !== undefined) {
+          const body = extracted.text.trim() || "No readable text was extracted.";
+          const previewMarker = extracted.preview ? registerVisionImageBytes(extracted.preview) : undefined;
+          const text = previewMarker
+            ? `${body}\n\nThe first PDF page is attached to the next model request for visual inspection.\n${previewMarker}`
+            : body;
+          return {
+            bounded: true,
+            content: [{ type: "text", text }],
+            details: {
+              path: requested.path,
+              extracted: true,
+              mediaType: guessMediaType(requested.path),
+              size: metadata.size,
+              ...(previewMarker ? { preview: true } : {}),
+            },
+          };
+        }
+      }
       if (await detectBinaryFile(path)) {
         const details = {
           binary: true,
           mediaType: guessMediaType(requested.path),
-          note: "Binary content is never inlined into the conversation. Process this file in the sandbox with run_shell, or expose it to the user with declare_artifact.",
+          note: "Binary content is never inlined into the conversation. Expose it to the user with declare_artifact.",
           path: requested.path,
           size: metadata.size,
         };
@@ -1164,11 +1577,11 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
   }
   if (options.declareArtifact) {
     const parameters = Type.Object({
-      artifact_id: Type.Optional(Type.String({ minLength: 1 })),
+      artifact_id: Type.Optional(Type.String({ minLength: 1, description: "Existing Artifact ID returned by list_artifacts or declare_artifact, never a filename. Omit for a new output; revisions also require its actual base_version_id." })),
       // Validate this compatibility input here so malformed aliases get retry guidance,
       // rather than being rejected by the gateway before execute runs.
       artifacts: Type.Optional(Type.Unknown({ description: 'Compatibility alias for paths: [{path, name?, description?}]. Only each path is used; prefer path or paths.' })),
-      base_version_id: Type.Optional(Type.String({ minLength: 1 })),
+      base_version_id: Type.Optional(Type.String({ minLength: 1, description: "Actual version_id of the existing Artifact being revised, obtained with artifact_id from list_artifacts. Never invent a version such as 0. Omit both IDs for a new output." })),
       description: Type.Optional(Type.String({ maxLength: 2_000 })),
       force_new_version: Type.Optional(Type.Boolean({ description: "Set true only to force a new version number when the file bytes are unchanged, for example an annotation-only republish. A normal republish of identical bytes returns the existing newest version." })),
       name: Type.Optional(Type.String({ maxLength: 2_000, minLength: 1 })),
@@ -1182,7 +1595,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       })),
     });
     const declareArtifact: AgentTool<typeof parameters> = {
-      description: "Declare existing files in your writable workspace as user-visible Project artifacts. To publish an edit of an existing Artifact, supply artifact_id and base_version_id together with one path (not paths/name). A stale base fails with ARTIFACT_VERSION_CONFLICT and preserves your local file. Republishing unchanged bytes returns the existing newest version instead of adding a duplicate; set force_new_version only when an annotation-only republish really needs a new number. A path-only call whose name already belongs to an Artifact created in another Session fails with ARTIFACT_SESSION_CONFLICT instead of silently appending to that Session's chain; the message names both the resolved artifact_id and its current version_id. Either retry with that artifact_id and base_version_id to continue the chain deliberately, or pass new_artifact=true to publish this file as a separate Artifact. A new Artifact whose name differs from an existing one only by letter case or Unicode spelling fails with ARTIFACT_NAME_COLLISION, because both names are one file on a case-insensitive desktop filesystem; the message names the existing Artifact id and spelling. Use that existing spelling, or continue the existing chain with artifact_id and base_version_id. new_artifact=true does not bypass this rule. A result may also carry continuedFrom {sessionId, sessionTitle, version} when it continued another Session's chain: state that provenance in your answer instead of describing the version as a new product. Use path for one file or paths for 1-50 files; paths takes priority when both are present. A single-file name defaults to its workspace-relative path. Batch items also use their full relative paths and ignore top-level name/description. Batch failures are returned per item while successful items remain declared. Call this for every useful output, including the final output files. ORDER: if declare_claim is available and a markdown/text artifact carries [alias] citation tokens, call declare_artifact(output) AFTER its declare_claim calls — the chip references accumulated by declare_claim are drained onto this version at call time, so declaring the output before declare_claim ships a version with no references and the [alias] chips will not render. Do NOT declare files produced by other subagents that you only read as inputs — query/list the existing Artifact id and cite it instead, to avoid creating a duplicate node and a false produces edge.",
+      description: "Publish files produced in this writable workspace as Project artifacts; never redeclare uploads or other agents' input artifacts. For edits use artifact_id + base_version_id + path; stale bases return ARTIFACT_VERSION_CONFLICT without altering the file. A path-only cross-session name collision returns ARTIFACT_SESSION_CONFLICT because the two documents come from different Sessions and may not be the same work or share the same sources: publish a separate Artifact with new_artifact=true first; continue the other Session's chain with artifact_id + base_version_id only when you are deliberately revising that Artifact. ARTIFACT_NAME_COLLISION rejects names differing only by letter case or Unicode spelling, including with new_artifact=true; use the returned existing spelling (or rename the file) first, and continue with artifact_id + base_version_id only when deliberately revising that Artifact. Report continuedFrom provenance. Unchanged bytes reuse the latest version unless force_new_version=true for an intentional annotation-only republish. path publishes one file; paths publishes 1-50 and takes priority. Default names preserve workspace-relative directories; batch items ignore top-level name/description. Batch errors are per item; successful declarations persist. Publish every useful output. For citation-bearing text, call declare_claim first and declare_artifact(output) LAST so aliases attach to that version. When platform citations are enabled, missing or unresolved aliases return ARTIFACT_CITATION_REQUIRED or ARTIFACT_CITATION_UNRESOLVED before publication; fix the citation chain and retry. A failed publication preserves the file and pending references. Publication still succeeds, but report references that match neither a successfully read source nor registered evidence are returned as unverified_citations; fix them in a revision or state explicitly that they were not read.",
       execute: async (_toolCallId, params) => {
         const pathGuidance = 'Use path for one file, paths for an array of file paths, or artifacts: [{path: "relative/file"}] with a nonempty artifacts[].path.';
         let paths = params.paths;
@@ -1195,9 +1608,10 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
             return item.path;
           });
         }
-        if (!!params.artifact_id !== !!params.base_version_id) throw new Error("artifact_id and base_version_id are required together");
+        const revisionGuidance = "For a new output, omit artifact_id and base_version_id and use path (optionally name/description). For a revision, obtain the actual Artifact ID and version_id from list_artifacts; do not use filenames or invented versions such as 0.";
+        if (!!params.artifact_id !== !!params.base_version_id) throw new Error(`artifact_id and base_version_id are required together. ${revisionGuidance}`);
         if (params.new_artifact && params.artifact_id) throw new Error("new_artifact cannot be combined with artifact_id/base_version_id");
-        if (params.artifact_id && (paths !== undefined || params.name !== undefined)) throw new Error("Artifact revision requires one path and cannot rename or batch");
+        if (params.artifact_id && (paths !== undefined || params.name !== undefined)) throw new Error(`Artifact revision requires one path and cannot rename or batch. ${revisionGuidance} When revising, omit name, paths and artifacts; pass only path and the existing IDs.`);
         if (paths !== undefined) {
           if (paths.length === 0 || paths.some((path) => typeof path !== "string" || !path.trim())) throw new Error(`paths must contain at least one path and no empty paths. ${pathGuidance}`);
           if (paths.length > MAX_DECLARE_ARTIFACT_PATHS) {
@@ -1207,8 +1621,9 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
             | {
               artifact_id: string; continuedFrom?: { sessionId: string; sessionTitle: string; version: number };
               name: string; ok: true; origin: ScientificArtifact["origin"]; path: string; version: number; version_id: string;
+              unverified_citations?: string[]; citation_warning?: string;
             }
-            | { error: string; ok: false; path: string }
+            | { error: string; errorDetails?: ArtifactPublicationFailure; ok: false; path: string }
           > = [];
           for (const path of paths) {
             try {
@@ -1225,37 +1640,53 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
                 path,
                 version: result.version.version,
                 version_id: result.version.id,
+                ...(result.unverifiedCitations?.length ? {
+                  unverified_citations: result.unverifiedCitations,
+                  citation_warning: UNVERIFIED_CITATION_WARNING,
+                } : {}),
               });
             } catch (error) {
               artifacts.push({
                 error: error instanceof Error && error.message ? error.message : "Artifact declaration failed",
+                ...(error instanceof ArtifactPublicationError ? { errorDetails: error.failure } : {}),
                 ok: false,
                 path,
               });
             }
           }
           const details = { artifacts };
-          return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+          return { content: [{ type: "text", text: JSON.stringify(details) }], details,
+            ...(artifacts.every(item => !item.ok) ? { isError: true } : {}) };
         }
         if (!params.path?.trim()) throw new Error(`path or paths is required. ${pathGuidance}`);
-        const result = await options.declareArtifact!({
-          ...(params.artifact_id ? { artifactId: params.artifact_id, baseVersionId: params.base_version_id, toolCallId: _toolCallId } : {}),
-          ...(params.description ? { description: params.description } : {}),
-          ...(params.new_artifact ? { forceNewArtifact: true } : {}),
-          ...(params.force_new_version ? { forceNewVersion: true } : {}),
-          ...(params.name ? { name: params.name } : {}),
-          path: params.path,
-        });
-        return { content: [{ type: "text", text: JSON.stringify({
-          artifact_id: result.artifact.id,
-          content: result.version.content,
-          ...(result.continuedFrom ? { continuedFrom: result.continuedFrom } : {}),
-          name: result.artifact.name,
-          origin: result.artifact.origin,
-          version: result.version.version,
-          version_id: result.version.id,
-          ...(result.instruction ? { instruction: result.instruction } : {}),
-        }) }], details: result };
+        try {
+          const result = await options.declareArtifact!({
+            ...(params.artifact_id ? { artifactId: params.artifact_id, baseVersionId: params.base_version_id, toolCallId: _toolCallId } : {}),
+            ...(params.description ? { description: params.description } : {}),
+            ...(params.new_artifact ? { forceNewArtifact: true } : {}),
+            ...(params.force_new_version ? { forceNewVersion: true } : {}),
+            ...(params.name ? { name: params.name } : {}),
+            path: params.path,
+          });
+          return { content: [{ type: "text", text: JSON.stringify({
+            artifact_id: result.artifact.id,
+            content: result.version.content,
+            ...(result.continuedFrom ? { continuedFrom: result.continuedFrom } : {}),
+            name: result.artifact.name,
+            origin: result.artifact.origin,
+            version: result.version.version,
+            version_id: result.version.id,
+            ...(result.instruction ? { instruction: result.instruction } : {}),
+            ...(result.unverifiedCitations?.length ? {
+              unverified_citations: result.unverifiedCitations,
+              citation_warning: UNVERIFIED_CITATION_WARNING,
+            } : {}),
+          }) }], details: result };
+        } catch (error) {
+          if (!(error instanceof ArtifactPublicationError)) throw error;
+          const details = { ok: false, error: error.failure };
+          return { content: [{ type: "text", text: JSON.stringify(details) }], details, isError: true };
+        }
       },
       label: "Declare artifact",
       name: "declare_artifact",
@@ -1265,7 +1696,86 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
   }
 
 
-  const tools: AgentTool[] = [listFiles, readWorkspaceFile, ...provenanceTools, ...artifactTools];
+  const writeFileParameters = Type.Object({
+    content: Type.String({ description: "Full UTF-8 text content to write to the file." }),
+    path: Type.String({ minLength: 1, description: "Workspace-relative path of the file to create or overwrite." }),
+  });
+  const textReplacementParameters = Type.Object({
+    new_text: Type.String({ description: "Replacement text." }),
+    old_text: Type.String({ minLength: 1, description: "Exact existing text to replace. Must match once unless replace_all is true." }),
+    replace_all: Type.Optional(Type.Boolean({ description: "Replace every occurrence of old_text instead of requiring a unique match (default: false)." })),
+  });
+  const editFileParameters = Type.Object({
+    ...textReplacementParameters.properties,
+    path: Type.String({ minLength: 1, description: "Workspace-relative path of the existing text file to edit." }),
+    additional_edits: Type.Optional(Type.Array(textReplacementParameters, {
+      maxItems: 49,
+      description: "Further replacements in the same file, applied in order after old_text/new_text. All edits must succeed before the file is written. Batch known corrections here to avoid separate tool calls.",
+    })),
+  });
+  const writeWorkspaceFile: AgentTool<typeof writeFileParameters> = {
+    description: "Create or overwrite a UTF-8 text file in the current writable workspace, creating parent directories if needed. Use write_file instead of run_shell (cat/echo/tee) to create scripts or text files; use edit_file for targeted changes to an existing file.",
+    execute: async (_toolCallId, params) => {
+      const { fullPath, relativePath } = await resolveWritableWorkspacePath(workspaceRoot, params.path);
+      await mkdir(dirname(fullPath), { recursive: true });
+      await writeFile(fullPath, params.content, "utf8");
+      const bytes = Buffer.byteLength(params.content, "utf8");
+      return {
+        content: [{ type: "text", text: `Wrote ${relativePath} (${bytes} bytes).` }],
+        details: { bytes, path: relativePath },
+      };
+    },
+    label: "Write workspace file",
+    name: "write_file",
+    parameters: writeFileParameters,
+  };
+  const editWorkspaceFile: AgentTool<typeof editFileParameters> = {
+    description: "Edit an existing UTF-8 workspace file. Provide a unique old_text match or replace_all=true. Batch further corrections to this file in additional_edits; replacements run in order and the file is written only if all succeed. Use one call for known corrections rather than repeated edit-and-read turns.",
+    execute: async (_toolCallId, params) => {
+      const edits = [params, ...(params.additional_edits ?? [])];
+      if (edits.some((edit) => edit.old_text === edit.new_text)) {
+        return invalidToolArguments("Invalid edit_file arguments: old_text and new_text must differ.");
+      }
+      if (edits.some((edit) => edit.old_text.length === 0)) {
+        return invalidToolArguments("Invalid edit_file arguments: old_text must not be empty.");
+      }
+      const { fullPath, relativePath } = await resolveWritableWorkspacePath(workspaceRoot, params.path);
+      let existing: string;
+      try {
+        existing = await readFile(fullPath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          throw new Error(`File does not exist: ${relativePath}`);
+        }
+        throw error;
+      }
+      let updated = existing;
+      let replacements = 0;
+      for (const [index, edit] of edits.entries()) {
+        const parts = updated.split(edit.old_text);
+        const matchCount = parts.length - 1;
+        const prefix = edits.length > 1 ? `Edit ${index + 1}: ` : "";
+        if (matchCount === 0) {
+          throw new Error(`${prefix}old_text was not found in ${relativePath}. Read the file with read_file and provide exact existing text.`);
+        }
+        if (matchCount > 1 && !edit.replace_all) {
+          throw new Error(`${prefix}old_text matched ${matchCount} times in ${relativePath}. Include more surrounding context to make it unique, or pass replace_all=true.`);
+        }
+        updated = parts.join(edit.new_text);
+        replacements += matchCount;
+      }
+      await writeFile(fullPath, updated, "utf8");
+      return {
+        content: [{ type: "text", text: `Edited ${relativePath} (${replacements} replacement${replacements === 1 ? "" : "s"}).` }],
+        details: { path: relativePath, replacements },
+      };
+    },
+    label: "Edit workspace file",
+    name: "edit_file",
+    parameters: editFileParameters,
+  };
+
+  const tools: AgentTool[] = [listFiles, readWorkspaceFile, writeWorkspaceFile, editWorkspaceFile, ...provenanceTools, ...artifactTools];
   if (options.workspaceTransfers) {
     const transfers = options.workspaceTransfers;
     const parameters = Type.Object({
@@ -1552,8 +2062,14 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       strength: Type.String(),
     });
     const declareEvidence: AgentTool<typeof declareEvidenceParameters> = {
-      description: "Record a piece of Evidence extracted from a Paper, an uploaded PDF SourceFile, or a WebPage that already exists in this session's memory graph. Creates an Evidence node + an extracts edge from the source (Paper/PDF-SourceFile/WebPage → Evidence). Pass source_paper_link for a Paper already in the graph, source_file_id for an uploaded PDF (media_type=application/pdf), or source_webpage_link for a WebPage already in the graph (web_search / llm-wiki results) — exactly one. Non-PDF data files (CSV/image/etc) cannot be Evidence sources — use declare_claim's cites_source_file_aliases instead. WebPage evidence is gated on the page's content: today search returns snippets only (no full text), so source_webpage_link is usually rejected with source_webpage_no_content; prefer source_paper_link (literature Paper) or source_file_id (uploaded PDF) for now. The WebPage path lights up automatically once a page-fetch tool populates the page's content. Returns {status:'ok', evidence_id} or a structured error (source_paper_not_found / source_file_not_found / source_file_not_pdf / source_webpage_not_found / source_webpage_no_content / no_source / ambiguous_source). Use the returned evidence_id as the chip alias target in declare_claim's cites_evidence_aliases and write [evidenceN] in your report body.",
+      description: "Record Evidence from exactly one existing graph source: source_paper_link (Paper), source_file_id (uploaded PDF), or source_webpage_link (WebPage with full text). Non-PDF uploads must be cited directly through declare_claim.cites_source_file_aliases. Search snippets alone are insufficient for WebPage evidence (source_webpage_no_content). Returns evidence_id or a structured source-validation error. Use the evidence_id in declare_claim.cites_evidence_aliases.",
       execute: async (_toolCallId, params) => {
+        if (typeof params.locator !== "string" || !params.locator.trim()) {
+          const details = { status: "error", code: "invalid_tool_arguments",
+            message: "declare_evidence requires a nonempty locator identifying where the evidence was read.",
+            instruction: "Supply locator using the actual section, page or paragraph you inspected (for example Abstract). Keep the source and evidence content; do not invent a location or repeat the unchanged call." };
+          return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details, isError: true };
+        }
         const result = await options.declareEvidence!({
           content: params.content,
           ...(params.source_paper_link ? { sourcePaperLink: params.source_paper_link } : {}),
@@ -1564,7 +2080,8 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
           confidence: params.confidence,
           strength: params.strength,
         });
-        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result,
+          ...(result.status === "error" ? { isError: true } : {}) };
       },
       label: "Declare evidence",
       name: "declare_evidence",
@@ -1578,8 +2095,8 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       claim_type: Type.String(),
       confidence: Type.String(),
       locator: Type.String(),
-      cites_evidence_aliases: Type.Record(Type.String(), Type.String()),
-      cites_artifact_aliases: Type.Record(Type.String(), Type.String()),
+      cites_evidence_aliases: Type.Optional(Type.Record(Type.String(), Type.String())),
+      cites_artifact_aliases: Type.Optional(Type.Record(Type.String(), Type.String())),
       // alias → file_id for an uploaded non-PDF data file (CSV/image/etc) that
       // directly supports the claim (SourceFile -[:supports]-> Claim). A PDF
       // must NOT go here — it goes via declare_evidence → cites_evidence_
@@ -1596,15 +2113,15 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       artifact_id: Type.Optional(Type.String({ minLength: 1 })),
     });
     const declareClaim: AgentTool<typeof declareClaimParameters> = {
-      description: "Record a Claim (a cited assertion) and link it to its supporting nodes. Creates a Claim node + supports edges from the cited Evidence/Artifact/SourceFile/DbRecord (Evidence/Artifact/SourceFile/DbRecord → Claim). At least one citation target is required. A Claim is backed by Evidence/Artifact/SourceFile/DbRecord via supports — it does NOT reach a Paper directly: to cite a paper, call declare_evidence first and cite the returned evidence_id here. Uploaded non-PDF data files (CSV/image/etc) are cited directly via cites_source_file_aliases (alias format sourcefile+number, e.g. [sourcefile1]) — a PDF must NOT go this route; declare_evidence it first. Database records this session retrieved via db_search (uniprot/pdb/chembl/...) are cited directly via cites_dbrecord_aliases (alias format dbrecord+number, e.g. [dbrecord1]; value format \"<source>:<identifier>\" — e.g. \"uniprot:P38398\"). Choose aliases of the form evidence+number for Evidence (e.g. [evidence1]) or artifact+number for Artifact (e.g. [artifact1]) or sourcefile+number for uploaded data files (e.g. [sourcefile1]) or dbrecord+number for database records (e.g. [dbrecord1]) — no other format. Write each chosen alias token inline in the output body where the claim is asserted; a chip renders only when a [alias] token in the body matches this claim's chip_map. These aliases are platform provenance tags, not academic citations: when the report has a numbered reference list, also write a matching scholarly marker such as [1] next to the claim and map it to reference [1]. Errors: db_record_not_found when the source:identifier (or bare identifier) does not match a DbRecord this session retrieved — pass \"<source>:<identifier>\" (use query_graph to look up the record's source and identifier).",
+      description: "Record a cited assertion and its supporting graph nodes. Map evidenceN to evidence_id in cites_evidence_aliases, artifactN to artifact_id in cites_artifact_aliases, sourcefileN to a non-PDF upload file_id in cites_source_file_aliases, and dbrecordN to \"<source>:<identifier>\" from retrieved database records in cites_dbrecord_aliases. PDFs require declare_evidence first. Write matching [alias] tokens inline; only returned chip_map entries render. These provenance chips do not replace scholarly [1] citations and matching numbered references. db_record_not_found means the database record was not retrieved or its source/identifier mismatches; inspect query_graph.",
       execute: async (_toolCallId, params) => {
         const result = await options.declareClaim!({
           content: params.content,
           claimType: params.claim_type,
           confidence: params.confidence,
           locator: params.locator,
-          citesEvidenceAliases: params.cites_evidence_aliases,
-          citesArtifactAliases: params.cites_artifact_aliases,
+          citesEvidenceAliases: params.cites_evidence_aliases ?? {},
+          citesArtifactAliases: params.cites_artifact_aliases ?? {},
           ...(params.cites_source_file_aliases ? { citesSourceFileAliases: params.cites_source_file_aliases } : {}),
           ...(params.cites_dbrecord_aliases ? { citesDbrecordAliases: params.cites_dbrecord_aliases } : {}),
           ...(params.artifact_id ? { artifactId: params.artifact_id } : {}),
@@ -1624,6 +2141,79 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       parameters: declareClaimParameters,
     };
     tools.push(declareClaim);
+
+    // Same-source numbers: 30 numeric claims from one source cost 30
+    // declare_claim calls. The batch declares 1-50 claims in one call, reusing
+    // the exact same declareClaim callback (so alias bookkeeping, chip_map and
+    // provenance behave identically), returns one entry per claim and keeps
+    // going when a single claim fails (#2406).
+    const claimAliasFormatReminder = `Aliases must be evidence+number for evidence (e.g. [evidence1]) or artifact+number for artifacts (e.g. [artifact1]) or sourcefile+number for uploaded data files (e.g. [sourcefile1]) or dbrecord+number for database records (e.g. [dbrecord1]) — no other format. For database records, the value must be "<source>:<identifier>" (e.g. "uniprot:P38398").`;
+    const declareClaimsBatchParameters = Type.Object({
+      claims: Type.Array(declareClaimParameters, { minItems: 1, maxItems: MAX_DECLARE_CLAIMS_BATCH }),
+    });
+    const declareClaimsBatch: AgentTool<typeof declareClaimsBatchParameters> = {
+      description: `Record 1-50 cited assertions in one call; use this instead of calling declare_claim separately for many numbers that share the same evidence. Each claim entry has the same fields and semantics as declare_claim (content, claim_type, confidence, locator, cites_*_aliases, artifact_id); alias tokens are still evidence+number / artifact+number / sourcefile+number / dbrecord+number. Returns {results, succeeded, failed} with one entry per input claim (index order preserved): a failed claim carries its own code/message/instruction and does not stop the remaining claims, and the top-level instruction lists the alias tokens to write inline for every claim that succeeded.`,
+      execute: async (_toolCallId, params) => {
+        const claims = Array.isArray(params.claims) ? params.claims : [];
+        if (claims.length === 0 || claims.length > MAX_DECLARE_CLAIMS_BATCH) {
+          const details = {
+            status: "error" as const,
+            code: "invalid_tool_arguments",
+            message: `declare_claims_batch requires an array of 1 to ${MAX_DECLARE_CLAIMS_BATCH} claims; received ${claims.length}.`,
+            instruction: `Pass claims as an array of 1 to ${MAX_DECLARE_CLAIMS_BATCH} entries in one call. For more than ${MAX_DECLARE_CLAIMS_BATCH} assertions, split them into another declare_claims_batch call; for a single assertion use declare_claim. Keep the failed input and fix only the invalid call rather than resubmitting it unchanged.`,
+          };
+          return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details, isError: true };
+        }
+        type BatchClaimResult =
+          | { index: number; status: "ok"; claimId: string; chipMap: DeclareClaimOk["chipMap"] }
+          | { index: number; status: "error"; code: string; message: string; instruction?: string };
+        const results: BatchClaimResult[] = [];
+        for (const [index, claim] of claims.entries()) {
+          try {
+            const result = await options.declareClaim!({
+              content: claim.content,
+              claimType: claim.claim_type,
+              confidence: claim.confidence,
+              locator: claim.locator,
+              citesEvidenceAliases: claim.cites_evidence_aliases ?? {},
+              citesArtifactAliases: claim.cites_artifact_aliases ?? {},
+              ...(claim.cites_source_file_aliases ? { citesSourceFileAliases: claim.cites_source_file_aliases } : {}),
+              ...(claim.cites_dbrecord_aliases ? { citesDbrecordAliases: claim.cites_dbrecord_aliases } : {}),
+              ...(claim.artifact_id ? { artifactId: claim.artifact_id } : {}),
+            });
+            if (result.status === "ok") {
+              results.push({ index, status: "ok", claimId: result.claimId, chipMap: result.chipMap });
+            } else {
+              results.push({
+                index, status: "error", code: result.code, message: result.message,
+                ...(result.instruction ? { instruction: result.instruction } : {}),
+              });
+            }
+          } catch (error) {
+            results.push({
+              index, status: "error", code: "internal_error",
+              message: error instanceof Error && error.message ? error.message : "Claim declaration failed",
+            });
+          }
+        }
+        const succeeded = results.filter((entry) => entry.status === "ok").length;
+        const failed = results.length - succeeded;
+        const tokenLines = results
+          .filter((entry): entry is Extract<BatchClaimResult, { status: "ok" }> => entry.status === "ok")
+          .filter((entry) => Object.keys(entry.chipMap).length > 0)
+          .map((entry) => `claim ${entry.index}: ${Object.keys(entry.chipMap).map((alias) => `[${alias}]`).join(", ")}`);
+        const instruction = tokenLines.length
+          ? `Write these alias tokens inline in the output body now, where each claim is asserted — ${tokenLines.join("; ")}. ${claimAliasFormatReminder}`
+          : undefined;
+        const details = { results, succeeded, failed };
+        const text = JSON.stringify(instruction ? { ...details, instruction } : details);
+        return { content: [{ type: "text", text }], details, ...(succeeded === 0 ? { isError: true } : {}) };
+      },
+      label: "Declare claims batch",
+      name: "declare_claims_batch",
+      parameters: declareClaimsBatchParameters,
+    };
+    tools.push(declareClaimsBatch);
   }
   tools.push(...createSubagentTools(options));
   if (options.reviewCheckpoint) {
@@ -1716,11 +2306,33 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
     };
     tools.push(request);
   }
+  if (options.directoryAccess) {
+    const parameters = Type.Object({
+      paths: Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: 8, description: "Absolute host directory paths to mount read-only, exactly as the user named them." }),
+      purpose: Type.String({ minLength: 1, maxLength: 100, description: "Short reason for access, 1-100 characters; do not include a long analysis plan." }),
+      ...machineParameter,
+    });
+    const requestDirectory: AgentTool<typeof parameters> = {
+      name: "request_directory_access", label: "Request read-only host directory access", parameters,
+      description: "When the user names a host file or directory outside the sandbox workspace (for example an absolute path like /data/reports) and reading it inside the sandbox would fail with ENOENT, request to mount those host directories read-only. Pass the exact absolute paths the user named, and a short purpose. Pauses on an in-conversation permission card; the user approves read-only access or denies it. Approval NEVER executes code and never grants writes: files under the paths are readable, not writable. Returns a one-use directory authorization for run_shell on the same Runner, Agent and run; pass directory_authorization_id in a NEW run_shell call. Denied or consumed means the paths stay invisible to the sandbox: report the reads as blocked, do not claim their content. Persistent sessions do not accept one-use directory tokens; use an ephemeral run_shell. Do not batch this request with dependent execution.",
+      execute: async (id, params, signal) => {
+        try {
+          const value = await options.directoryAccess!.request({ paths: params.paths, purpose: params.purpose, runnerId: params.runner_id }, signal, id);
+          return { isError: value.state === "blocked", content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+        } catch (error) {
+          const recovery = directoryArgumentRecovery(error);
+          if (recovery) return recovery;
+          throw error;
+        }
+      },
+    };
+    tools.push(requestDirectory);
+  }
   if (options.directExecution) {
     const consentParameters = Type.Object({ operation_id: Type.Optional(Type.String()), runner_id: Type.Optional(runnerIdParameter), command: Type.String({ minLength: 1, maxLength: 20000 }), cwd: Type.String() });
     const consent: AgentTool<typeof consentParameters> = {
       name: "request_direct_execution", label: "Request host execution consent", parameters: consentParameters,
-      description: "Prefer sandbox execution. When the user asks to skip the sandbox or you judge it unsuitable, request separate explicit user consent on a configured, reachable local or remote Runner for an exact host shell command and workspace-relative cwd. Explain its purpose. Shows target/account and loss of isolation. Sandbox Always Allow does not apply. Matching consent is limited to this command, target, account, workspace, Agent and run, without a fixed TTL. Returns a decision only; NEVER executes. Do not batch with dependent execution. Direct shell uses PATH=/usr/bin:/bin, loads no shell startup profiles and does not inherit conda activation. For Homebrew or conda Python, include the installed absolute interpreter path in the command submitted for consent. Changing that path requires new consent. Use runner_id (default local) without requiring a prior sandbox failure. For recovery, optional operation_id pins the Runner to that failed operation; runner_id must match if supplied. Confirm its workspace and prepare inputs explicitly. Chat text alone never authorizes execution. An unreachable Runner is blocked: ask the user or network administrator to check its service and connection. SSH is not provided here.",
+      description: "Prefer sandbox execution. When the user asks to skip the sandbox or you judge it unsuitable, request separate explicit user consent on a configured, reachable local or remote Runner for an exact host shell command and workspace-relative cwd. Explain its purpose. Shows target/account and loss of isolation. Always Allow authorizes a host command like any other action. Matching consent keeps a Session-scoped grant on the command's class — the program plus its declared subcommands (for example `gh issue edit`, `kubectl get pods`), or the exact line for a program with no declared subcommand — on the same Runner, target, account, workspace and cwd, which covers later runs and child Agents of the same Session until revoked, without a fixed TTL; a flag before the subcommand is complete, a chained line or a wrapped line is matched only as itself. Returns a decision only; NEVER executes. Do not batch with dependent execution. Direct shell uses PATH=/usr/bin:/bin, loads no shell startup profiles and does not inherit conda activation. For Homebrew or conda Python, include the installed absolute interpreter path in the command submitted for consent. Changing that path requires new consent. Use runner_id (default local) without requiring a prior sandbox failure. For recovery, optional operation_id pins the Runner to that failed operation; runner_id must match if supplied. Confirm its workspace and prepare inputs explicitly. Chat text alone never authorizes execution. An unreachable Runner is blocked: ask the user or network administrator to check its service and connection. SSH is not provided here.",
       execute: async (id, params, signal) => {
         const value = await options.directExecution!.request({ operationId: params.operation_id, runnerId: params.runner_id, command: params.command, cwd: params.cwd }, signal, id);
         return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
@@ -1750,7 +2362,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
     const waitParameters = Type.Object({ operation_id: Type.String({ minLength: 1 }) });
     const wait: AgentTool<typeof waitParameters> = {
       name: "wait_for_runner", label: "Wait for Runner decision", parameters: waitParameters,
-      description: "Explicitly pause for user help with a RUNNER_UNAVAILABLE operation_id returned to this Agent. When you decide to wait for the user to handle a Runner blocker, including when the user asks you to pause for their decision, call this tool: a final text saying 'paused' or 'waiting' does NOT create a pending operation or the interactive card. Shows diagnostics and repair/recheck, switch Runner and cancel-operation choices. Displaying these choices does NOT repair the host, install anything, switch machines or execute code; do not ask for extra permission merely to display the requested waiting card, even if the user prohibited repair or switching. You may instead continue other work or explain the blocker and finish when waiting is not requested or appropriate. Returns the user's choice and a fresh check; NEVER executes or replays the failed call. After return decide your next action within the user's constraints and issue a new execution if appropriate. Do not combine with dependent execution calls in the same batch.",
+      description: "Wait for a user decision on an unresolved RUNNER_UNAVAILABLE operation_id returned to this Agent. With Session runnerRecovery=ask, pre-dispatch readiness failures already pause automatically and display the recovery card inside the execution tool; do not call this tool again for a completed recovery decision. With the default fail policy, this tool explicitly shows diagnostics and repair/recheck, authorized Runner switch and cancel-operation choices for unresolved failures. It never repairs the host, grants permissions, executes or replays code. Returns the user's choice and a fresh check. A new execution requires a NEW tool call within the user's constraints; after cancellation do not resubmit without a new user request. Do not combine with dependent execution calls in the same batch.",
       execute: async (id, params, signal) => {
         const value = await options.runnerReadiness!.wait(params.operation_id, signal, id);
         return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
@@ -1767,38 +2379,96 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
         attemptToken: Type.String({ pattern: "^[A-Za-z0-9_:.-]{1,160}$" }),
       }, { description: "Explicit NEW continuation attempt from execution_status evidence. Same token/request returns the existing attempt, including unknown; change token only for an intentional new attempt. Runner rechecks all prerequisites; ordinary permissions still apply." })),
       network_authorization_id: Type.Optional(Type.String({ description: "One-use token returned by request_sandbox_network for this Runner, Agent and run. Use it exactly once in a new execution; never reuse a consumed, failed, or older-run token." })),
-      background: Type.Optional(Type.Boolean({ description: "Return after acceptance without waiting for completion." })),
-      wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30_000, description: "Foreground wait budget (default 10000 ms), not a process timeout." })),
+      directory_authorization_id: Type.Optional(Type.String({ description: "One-use token returned by request_directory_access for this Runner, Agent and run. Use it exactly once in a new run_shell call to mount the approved host directories read-only; never reuse a consumed, failed, or older-run token, and never combine it with network_authorization_id in the same call." })),
+      ptc_sources: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), {
+        maxItems: 16,
+        minItems: 1,
+        description: [
+          "Enable governed Programmatic Tool Calling (PTC) for enabled built-in read-only MCP sources on the local Runner only. Each execution requires one pre-authorization listing the exact tools, independent of sandbox networkPolicy.",
+          `sd_tools.batch_call splits automatically. Budget: ${DEFAULT_PTC_LIMITS.maxCalls} units per execution, one per entry in supported queries arrays or one per other call.`,
+          'For literature searches, group queries within the tool schema limit before batching. Use detail="compact" for shortlists when supported. Check result.data.groups for failed queries even on success.',
+          "Check result warnings before citing records. For graph limits, retrieve the selected records separately with a graph-registered tool.",
+          'For a batch, discover tools if needed with sd_tools.list_tools() and fetch results in the same script. Example with ptc_sources=["arxiv"] and input list ids:',
+          "import sd_tools",
+          'calls = [{"sourceId": "arxiv", "toolId": "get_paper", "arguments": {"identifier": i}} for i in ids]',
+          "for item in sd_tools.batch_call(calls):",
+          '    print((item["result"]["records"], item["result"]["warnings"]) if item["ok"] else item["error"])',
+        ].join("\n"),
+      })),
+      background: Type.Optional(Type.Boolean({ description: "Return after acceptance without waiting (unless wait_ms > 0 is also given). Only use when you have independent non-shell work (e.g. subagent tasks or file reads) to run concurrently; workspace run_shell calls serialize on one write lock." })),
+      wait_ms: Type.Optional(Type.Union([Type.Integer(), Type.String({ maxLength: 32 })], {
+        description: `Wait budget (default ${DEFAULT_SHELL_FOREGROUND_WAIT_MS} ms in foreground, max ${MAX_SHELL_FOREGROUND_WAIT_MS} ms), not a process timeout. Accepts an integer or a numeric string (for example "30000") within 0..${MAX_SHELL_FOREGROUND_WAIT_MS}; anything outside that range is rejected before dispatch with the field, the received value and the 0..${MAX_SHELL_FOREGROUND_WAIT_MS} bound.`,
+      })),
       arguments: Type.Optional(Type.Array(Type.String({ maxLength: 512 }), { maxItems: 32, description: "Arguments passed to command or scriptPath, each quoted as one word." })),
       command: Type.Optional(Type.String({ maxLength: 20_000, minLength: 1 })),
-      environment_id: Type.Optional(Type.String({ minLength: 1 })),
+      environment_id: Type.Optional(Type.String({
+        description: "Optional. Omit to use an active external Session selection or global-default external environment on the local Runner, or otherwise the system Shell sandbox (a Managed Session selection on the local Runner resolves to no environment id, i.e., the system Shell sandbox). To use a specific managed or external environment, copy an exact id from environment_list; never guess an id. On the local Runner, an active external Session selection, global-default external environment, or Managed Session selection suppresses an explicit environment_id.",
+        minLength: 1,
+      })),
       cwd: Type.Optional(Type.String({ maxLength: 1_000 })),
-      scriptPath: Type.Optional(Type.String({ maxLength: 1_000, minLength: 1 })),
+      scriptPath: Type.Optional(Type.String({
+        maxLength: 1_000,
+        minLength: 1,
+        description: "Path to an existing Bash script, executed with /usr/bin/bash. Non-Bash scripts are rejected; run Python/R scripts through command with an explicit interpreter, for example command=\"python analysis.py\" or command=\"Rscript analysis.R\".",
+      })),
       ...machineParameter,
     });
     const runShell: AgentTool<typeof shellParameters> = {
-      description: "Run a command (including python -m, Python files, or Rscript) in a fresh Runner execution Shell. Choose runner_id and environment_id from the catalogs; the environment's latest state is used and mounted read-only when isolation is available. cwd is relative to this Agent's workspace. The target's check_runner capability is authoritative for platform, sandbox, Shell and utilities. Windows direct-execution Runners use managed Bash without profiles and guarantee cat, grep, head, sed, tail and wc; do not assume other host tools. Provide exactly one of command or scriptPath; scripts may also come from the read-only $SCIENCEDISCOVERY_SKILLS_DIR mount. cd/export and interpreter variables do not persist between calls. Install/update/remove dependencies with environment management tools, not Shell. Network and filesystem access follow the authorized execution policy. Before sandbox egress beyond the configured policy, call request_sandbox_network with exact hosts and a short purpose of 1-100 characters, then pass its one-use network_authorization_id to one new run_shell call. A token created for the execution an allowlist just blocked reuses that execution's shell approval only when command, cwd and Runner stay identical and that approval was not an Always Allow auto-approval, so the network card is the only new decision; a changed command or cwd, an explicit preflight token or an Always Allow-derived approval asks for shell approval again, a different Runner or a consumed/foreign token is rejected before any card, and a revoked grant asks for shell approval and is then rejected at token consumption. If authorization is rejected or consumed, discard the old token and request a new one; never replay the same token. If a script fails offline, report the blocker and explicitly request known hosts; never claim complete retrieval through silent web_search fallback. Large output is bounded; use read_tool_output for retained output."
-        + (options.shellExecutions ? " Foreground execution waits up to wait_ms (default 10000); background=true returns after acceptance. A wait deadline does not stop the command. Retain the returned Execution ID and use execution_status/logs/cancel; do not resubmit a running or unknown command." : ""),
+      description: "Run code, tests or batched MCP lookups in a fresh Runner Shell. For multiple read-only lookups on a local Runner, set ptc_sources and use sd_tools.batch_call in Python. Supply exactly one of command or scriptPath. scriptPath only accepts Bash scripts and is executed with /usr/bin/bash; run Python/R scripts through command with an explicit interpreter, for example command=\"python analysis.py\" or command=\"Rscript analysis.R\". Use list_files / read_file for inspection and write_file / edit_file for longer scripts. When passing runner_id or environment_id, copy an exact id from its catalog (omit environment_id unless a specific environment is needed); environments use the latest state and mount read-only under isolation. cwd is workspace-relative; Skill scripts may use $SCIENCEDISCOVERY_SKILLS_DIR. Shell/interpreter state does not persist. On Linux and macOS background child processes are stopped when the command ends. Same-workspace shell calls serialize on a write lock: use background: true only when running independent non-shell work concurrently (never end with & or poll with sleep/tail/sed in run_shell). Use environment tools for dependency changes. The target check_runner capability is authoritative for platform, sandbox, Shell and utilities. Windows direct-execution Runners use managed Bash without profiles and guarantee cat, grep, head, sed, tail and wc; do not assume others. Respect network/filesystem policy: request_sandbox_network authorizes exact hosts using a one-use token for one NEW execution on the same Runner. Never reuse consumed/rejected tokens or silently substitute web_search for blocked retrieval. Inspect uncertain outcomes before retrying. Output is bounded; use read_tool_output for retained output."
+        + (options.shellExecutions ? ` Foreground execution waits up to wait_ms (default ${DEFAULT_SHELL_FOREGROUND_WAIT_MS}, max ${MAX_SHELL_FOREGROUND_WAIT_MS}); background=true returns after acceptance unless wait_ms > 0. A wait deadline does not stop the command; stopping the run cancels this Agent's non-terminal executions, including background ones. Retain executionId and use execution_status(execution_id=...) / execution_logs / execution_cancel; do not resubmit a running or unknown command.` : ""),
       execute: async (toolCallId, params, signal, onProgress) => {
+        // #2468 A8: the wait bound is enforced here, not by the schema. The
+        // schema used to reject an out-of-range wait_ms before this function
+        // ran, so the model got the runtime's generic "arguments invalid"
+        // sentence instead of the field, the received value and the bound.
+        // Accepting the value here means the rejection is ours to explain.
+        let waitMs: number | undefined;
+        if (params.wait_ms !== undefined) {
+          const raw = params.wait_ms;
+          const numeric = typeof raw === "string" ? (/^-?\d+$/u.test(raw.trim()) ? Number(raw) : Number.NaN) : raw;
+          if (!Number.isInteger(numeric) || numeric < 0 || numeric > MAX_SHELL_FOREGROUND_WAIT_MS) {
+            return invalidToolArguments(
+              `Invalid run_shell arguments: wait_ms=${JSON.stringify(raw)} is outside the allowed 0..${MAX_SHELL_FOREGROUND_WAIT_MS} range. `
+              + "No command was dispatched and no file was written. "
+              + `Retry with wait_ms between 0 and ${MAX_SHELL_FOREGROUND_WAIT_MS} (for example wait_ms=${MAX_SHELL_FOREGROUND_WAIT_MS}); background=true returns after acceptance instead.`,
+              { constraint: `0..${MAX_SHELL_FOREGROUND_WAIT_MS}`, field: "wait_ms", received: raw },
+            );
+          }
+          waitMs = numeric;
+        }
         if (Boolean(params.command) === Boolean(params.scriptPath)) {
           // Same contract as missing required task fields: a call that cannot
           // run must return retryable INVALID_TOOL_ARGUMENTS, not a deep throw
           // that surfaces as an opaque TOOL_EXECUTION_FAILED card.
           return invalidToolArguments(
             "Invalid run_shell arguments: provide exactly one of command or scriptPath. "
-            + "Python and R run through run_shell (there is no run_python or run_r tool). "
-            + "Example: command=\"python -c 'print(1)'\" or scriptPath=\"analysis.py\".",
+            + "Python and R run through run_shell with command and an explicit interpreter (there is no run_python or run_r tool); "
+            + "scriptPath only accepts Bash scripts executed with /usr/bin/bash. "
+            + "Example: command=\"python -c 'print(1)'\", command=\"python analysis.py\", or scriptPath=\"scripts/run.sh\".",
+            { constraint: "exactly one of command or scriptPath", field: "command/scriptPath" },
           );
         }
-        let code = sandboxWorkspacePaths(workspaceRoot,
-          [params.command?.trim() ?? "", ...(params.command ? params.arguments ?? [] : []).map(shellQuote)].join(" ").trim());
+        const command = [params.command?.trim() ?? "", ...(params.command ? params.arguments ?? [] : []).map(shellQuote)].join(" ").trim();
+        // Only a dispatch that names the workspace by its host path depends on
+        // the target's sandbox: a relative path is spelled the same everywhere,
+        // so the common call never asks the Runner.
+        const namesWorkspace = Boolean(params.scriptPath) || command.includes(resolve(workspaceRoot));
+        // No answer keeps the mounted-path spelling. That includes a stopped
+        // run, which the dispatch below reports through its own abort handling.
+        const sandboxKind = namesWorkspace && options.sandboxKindFor
+          ? await options.sandboxKindFor(params.runner_id, signal).catch(() => undefined)
+          : undefined;
+        let code = sandboxWorkspacePaths(workspaceRoot, command, sandboxKind);
         if (params.scriptPath) {
           const script = await resolveSandboxScriptPath(
             workspaceRoot,
             options.readOnlyWorkspaceRoot,
             skillPackagesRoot,
             params.scriptPath,
+            sandboxKind,
           );
+          const rejection = await nonBashScriptRejection(script, params.scriptPath);
+          if (rejection) return rejection;
           const scriptWord = script.environmentVariable
             ? `"\${${script.environmentVariable}}"/${shellQuote(script.path)}`
             : shellQuote(script.path);
@@ -1807,14 +2477,20 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
         const cwd = workspaceRelativeCwd(workspaceRoot, params.cwd);
         if (options.shellExecutions) {
           let execution = await options.shellExecutions.start(code, {
+            background: params.background ?? false,
             ...(params.recovery_metadata_path ? { recoveryMetadataPath: params.recovery_metadata_path } : {}),
             ...(params.recovery_context ? { recoveryContext: params.recovery_context as import("@sciencediscovery/schema").RecoveryContext } : {}),
-            environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}),
+            environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}), ...(params.directory_authorization_id !== undefined ? { directoryAuthorizationId: params.directory_authorization_id } : {}), ...(params.ptc_sources?.length ? { ptcSources: params.ptc_sources } : {}),
           }, signal, toolCallId, params.runner_id);
-          if (!params.background) {
-            const waitMs = Math.max(0, params.wait_ms ?? 10_000);
-            const deadline = Date.now() + waitMs;
-            let remainingMs = waitMs;
+          const explicitWaitMs = waitMs !== undefined ? Math.max(0, waitMs) : undefined;
+          // `background: true` returns on acceptance, except when the caller also
+          // gave a non-zero `wait_ms`: then it waits that budget. This is `main`'s
+          // current contract (the parameter description and the tool description
+          // both say so), and the A8 rejection path does not change it.
+          if (!params.background || (explicitWaitMs !== undefined && explicitWaitMs > 0)) {
+            const waitBudgetMs = explicitWaitMs ?? DEFAULT_SHELL_FOREGROUND_WAIT_MS;
+            const deadline = Date.now() + waitBudgetMs;
+            let remainingMs = waitBudgetMs;
             let cursor = 0;
             do {
               signal?.throwIfAborted();
@@ -1837,24 +2513,25 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
           }
           const modelView = shellExecutionModelView(execution);
           return {
-            isError: ["failed", "cancelled", "unknown"].includes(execution.state) || Boolean(execution.result?.networkDeniedHosts?.length),
+            // A command's own non-zero exit is a result, not a tool failure: the
+            // exit code is already in the payload and the view explains it. Only
+            // an execution that produced no result — or one whose process state
+            // is unknown — is reported as an error (#2058).
+            isError: shellExecutionIsError(execution.state, execution.outcome ?? executionOutcome(execution.state, execution.result)),
             content: [{ type: "text", text: shellExecutionModelText(modelView) }],
             details: shellExecutionAuditView(execution, modelView),
           };
         }
         if (params.background || params.wait_ms !== undefined || params.recovery_context || params.recovery_metadata_path) throw new Error("Managed Shell Execution is unavailable on this runtime");
         const result = await options.executeShell!(code, "ephemeral", signal, toolCallId, params.runner_id, {
-          environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}),
+          environmentId: params.environment_id, cwd, ...(params.network_authorization_id !== undefined ? { networkAuthorizationId: params.network_authorization_id } : {}), ...(params.directory_authorization_id !== undefined ? { directoryAuthorizationId: params.directory_authorization_id } : {}), ...(params.ptc_sources?.length ? { ptcSources: params.ptc_sources } : {}),
         });
-        const modelView = shellExecutionModelView({
-          id: result.executionId,
-          result,
-          state: result.exitCode === 0 && !result.networkDeniedHosts?.length ? "completed" : "failed",
-        });
+        // The command ran and returned; its exit code is the command's verdict.
+        const modelView = shellExecutionModelView({ id: result.executionId, result, state: "completed" });
         return {
-          isError: result.exitCode !== 0 || Boolean(result.networkDeniedHosts?.length),
+          isError: shellExecutionIsError("completed", executionOutcome("completed", result)),
           content: [{ type: "text", text: shellExecutionModelText(modelView) }],
-          details: modelView,
+          details: withoutNetworkAuthorization(modelView),
         };
       },
       label: "Run shell",
@@ -1895,24 +2572,130 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
       execute: async (_id, params) => { const value = options.timers!.cancel(params.timer_id); return { content: [{ type: "text", text: JSON.stringify(value) }], details: value }; } };
     tools.push(create, list, cancel);
   }
+  if (options.schedules) {
+    const timezoneParameter = {
+      timezone: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "Explicit IANA timezone such as Asia/Shanghai or UTC. Required for cron; optional for rrule only when DTSTART carries TZID or Z." })),
+    };
+    const timingParameters = {
+      rrule: Type.Optional(Type.String({ minLength: 1, maxLength: 4000, description: "RFC 5545 subset: one DTSTART line plus one RRULE line, for example \"DTSTART;TZID=Asia/Shanghai:20260101T090000\\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE\". Supported FREQ: DAILY, WEEKLY, MONTHLY, YEARLY; INTERVAL, COUNT, UNTIL, BYMONTH, BYMONTHDAY, BYDAY, BYHOUR, BYMINUTE." })),
+      cron: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: "Five-field numeric cron expression: minute hour day-of-month month day-of-week. Requires timezone." })),
+      every_seconds: Type.Optional(Type.Integer({ minimum: 60, description: "Recurring interval in seconds; minimum 60." })),
+      after_seconds: Type.Optional(Type.Integer({ minimum: 60, description: "One-shot delay in seconds; minimum 60." })),
+      ...timezoneParameter,
+    };
+    const scheduleCreateParameters = Type.Object({
+      title: Type.String({ minLength: 1, maxLength: 120, description: "Short task name shown to the user." }),
+      prompt: Type.String({ minLength: 1, maxLength: 8000, description: "Instruction delivered to the target Session on every run." }),
+      target: Type.Union([Type.Literal("this_session"), Type.Literal("new_once"), Type.Literal("new")], { description: "this_session reuses the current Session; new_once creates a Session on the first run and reuses it; new creates a fresh Session for every run." }),
+      ...timingParameters,
+    });
+    const scheduleCreate: AgentTool<typeof scheduleCreateParameters> = {
+      name: "schedule_create", label: "Create scheduled task", parameters: scheduleCreateParameters,
+      description: "Create a Host scheduled task that delivers its prompt as a normal model turn when due. Provide exactly one explicit timing field: rrule, cron (+ timezone), every_seconds, or after_seconds. Requires explicit user permission: call only after the user clearly asked for a scheduled/recurring task and confirm the frequency, content, first run and target; the permission card lets the user approve or refuse. Use for recurring checks of external conditions that have no completion event. Do not use it to wait for a background execution or task: completion notices already wake you when it finishes.",
+      execute: async (_id, params, signal) => {
+        signal?.throwIfAborted();
+        const value = await options.schedules!.create({
+          title: params.title, prompt: params.prompt, target: params.target, timing: scheduleTimingFromParams(params),
+        }, signal);
+        return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+      },
+    };
+    const scheduleListParameters = Type.Object({
+      active: Type.Optional(Type.Boolean({ description: "true lists active tasks only; false lists paused and ended tasks." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+      offset: Type.Optional(Type.Integer({ minimum: 0 })),
+    });
+    const scheduleList: AgentTool<typeof scheduleListParameters> = {
+      name: "schedule_list", label: "List scheduled tasks", parameters: scheduleListParameters,
+      description: "List this Agent's scheduled tasks with state, timing, target, nextAt and lastDelivery. Use active, limit and offset to page.",
+      execute: async (_id, params) => {
+        const value = options.schedules!.list({ ...(params.active !== undefined ? { active: params.active } : {}), ...(params.limit !== undefined ? { limit: params.limit } : {}), ...(params.offset !== undefined ? { offset: params.offset } : {}) });
+        return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+      },
+    };
+    const scheduleViewParameters = Type.Object({ id: Type.String({ minLength: 1 }) });
+    const scheduleView: AgentTool<typeof scheduleViewParameters> = {
+      name: "schedule_view", label: "View scheduled task", parameters: scheduleViewParameters,
+      description: "Read one scheduled task and its recent delivery history (success/failure, target Session, run id, error).",
+      execute: async (_id, params) => {
+        const value = options.schedules!.view(params.id);
+        return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+      },
+    };
+    const scheduleEditParameters = Type.Object({
+      id: Type.String({ minLength: 1 }),
+      action: Type.Union([Type.Literal("update"), Type.Literal("pause"), Type.Literal("resume"), Type.Literal("delete")], { description: "update changes fields; pause stops future runs; resume computes the next future occurrence; delete removes the task and its history." }),
+      title: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+      prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
+      target: Type.Optional(Type.Union([Type.Literal("this_session"), Type.Literal("new_once"), Type.Literal("new")])),
+      ...timingParameters,
+      active: Type.Optional(Type.Boolean({ description: "For action=update: false pauses, true resumes." })),
+      expectedUpdatedAt: Type.Optional(Type.String({ minLength: 1, description: "Optional updatedAt from schedule_view/schedule_list; rejects with a conflict when the task changed." })),
+    });
+    const scheduleEdit: AgentTool<typeof scheduleEditParameters> = {
+      name: "schedule_edit", label: "Edit scheduled task", parameters: scheduleEditParameters,
+      description: "Update, pause, resume or delete one of this Agent's scheduled tasks. Updating the definition or resuming requires explicit user permission; the owner may pause or delete a running task without a new permission card. An optional expectedUpdatedAt rejects the edit when the task changed since it was read.",
+      execute: async (_id, params, signal) => {
+        signal?.throwIfAborted();
+        const action = params.action;
+        if (action === "delete") {
+          const value = await options.schedules!.edit({
+            id: params.id, action, ...(params.expectedUpdatedAt ? { expectedUpdatedAt: params.expectedUpdatedAt } : {}),
+          }, signal);
+          return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+        }
+        if (action === "pause") {
+          const value = await options.schedules!.edit({
+            id: params.id, action, ...(params.expectedUpdatedAt ? { expectedUpdatedAt: params.expectedUpdatedAt } : {}),
+          }, signal);
+          return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+        }
+        if (action === "resume") {
+          const value = await options.schedules!.edit({ id: params.id, action, active: true, ...(params.expectedUpdatedAt ? { expectedUpdatedAt: params.expectedUpdatedAt } : {}) }, signal);
+          return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+        }
+        const hasTiming = params.rrule !== undefined || params.cron !== undefined || params.every_seconds !== undefined || params.after_seconds !== undefined;
+        const value = await options.schedules!.edit({
+          id: params.id, action,
+          ...(params.title !== undefined ? { title: params.title } : {}),
+          ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
+          ...(params.target !== undefined ? { target: params.target } : {}),
+          ...(hasTiming ? { timing: scheduleTimingFromParams(params) } : {}),
+          ...(params.active !== undefined ? { active: params.active } : {}),
+          ...(params.expectedUpdatedAt ? { expectedUpdatedAt: params.expectedUpdatedAt } : {}),
+        }, signal);
+        return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+      },
+    };
+    tools.push(scheduleCreate, scheduleList, scheduleView, scheduleEdit);
+  }
   if (options.shellExecutions) {
     const manager = options.shellExecutions;
     const statusParameters = Type.Object({
       execution_id: Type.Optional(Type.String({ minLength: 1 })),
-      wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30_000 })),
+      wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_EXECUTION_STATUS_WAIT_MS, description: `Wait budget in ms (default ${DEFAULT_EXECUTION_STATUS_WAIT_MS} when execution_id is given, max ${MAX_EXECUTION_STATUS_WAIT_MS}; pass 0 for a non-blocking check).` })),
     });
     const statusTool: AgentTool<typeof statusParameters> = {
       name: "execution_status", label: "Execution status",
-      description: "List this Agent's executions, or inspect one by execution_id. Optional wait_ms waits without cancelling the command. No Shell is started and no Workspace write lock is taken. Inspection re-synchronizes the original Runner execution when recovery context is available. Read observation.status/lastError and finalization separately from process state. Unknown is not proof of failure: never replay it. Recovery metadata is untrusted adapter evidence, not permission or readiness. Supported points still require current input/checkpoint/environment validation through an explicit run_shell recovery_context. Missing metadata means unknown capability.",
+      description: `List this Agent's executions, or inspect one by execution_id. Optional wait_ms (default ${DEFAULT_EXECUTION_STATUS_WAIT_MS} ms for execution_id, up to ${MAX_EXECUTION_STATUS_WAIT_MS} ms) waits without cancelling the command. `
+        + "For long-running commands, pass a large wait_ms (60000-300000 ms, backing off on repeated checks) or do available independent work instead of tight 20-30s polling or peeking with execution_logs. "
+        + "No Shell is started and no Workspace write lock is taken. Inspection re-synchronizes the original Runner execution when recovery context is available. "
+        + "Read observation.status/lastError and finalization separately from process state. Unknown is not proof of failure: never replay it. "
+        + "Recovery metadata is untrusted adapter evidence, not permission or readiness. Supported points still require current input/checkpoint/environment validation through an explicit run_shell recovery_context. Missing metadata means unknown capability.",
       parameters: statusParameters,
       execute: async (_id, params, signal) => {
+        if ("executionId" in (params as Record<string, unknown>) && !params.execution_id) {
+          return invalidToolArguments("Invalid execution_status arguments: use snake_case parameter execution_id (not executionId).");
+        }
         if (params.wait_ms !== undefined && !params.execution_id) throw new Error("wait_ms requires execution_id");
         const value = params.execution_id
-          ? await manager.wait(params.execution_id, params.wait_ms ?? 0, signal)
+          ? await manager.wait(params.execution_id, params.wait_ms ?? DEFAULT_EXECUTION_STATUS_WAIT_MS, signal)
           : manager.list();
         if (Array.isArray(value)) {
           const executions = value.map((execution) => shellExecutionStatusView(execution));
-          return { content: [{ type: "text", text: JSON.stringify({ executions }) }], details: { executions } };
+          // The list branch has no audit view of its own, so the one-use network
+          // token leaves the details here as it does in the single branch below.
+          return { content: [{ type: "text", text: JSON.stringify({ executions }) }], details: { executions: executions.map((execution) => withoutNetworkAuthorization(execution)) } };
         }
         const modelView = shellExecutionStatusView(value);
         return { content: [{ type: "text", text: JSON.stringify(modelView) }], details: shellExecutionAuditView(value, modelView) };
@@ -1947,7 +2730,7 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
 
     const environmentListParameters = Type.Object({ ...machineParameter });
     const environmentList: AgentTool<typeof environmentListParameters> = {
-      description: "List shared managed environments on the selected Runner. Choose an environment ID to execute its latest state with run_shell; revisions are audit-only, not execution choices. Use environment_setup to inspect unavailable setup or retry after resolving its cause.",
+      description: "List managed and external environments on the selected Runner. Choose an environment ID to execute its latest state with run_shell; revisions are audit-only, not execution choices. External environments can receive pip installs through environment_install when the user authorized installs for them. Use environment_setup to inspect unavailable setup or retry after resolving its cause.",
       execute: async (_toolCallId, _params, signal) => {
         const environments = options.environmentManagement
           ? await options.environmentManagement.list(signal, _params.runner_id)
@@ -2023,23 +2806,23 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
           description: "Conda channels only; every channel must be allowed by system policy. Omit for pip.",
           maxItems: 16,
         })),
-        environmentId: Type.String({ minLength: 1 }),
+        environmentId: Type.String({ minLength: 1, description: "Task environment ID from environment_create, or an external environment ID from environment_list. External IDs accept manager=pip only, and only when the user authorized installs for that environment." }),
         indexUrl: Type.Optional(Type.String({
           description: "HTTPS pip index URL for this installation (equivalent to pip --index-url). Valid only with manager=pip and overrides the global pip source.",
           maxLength: 2_048,
           minLength: 1,
         })),
         manager: Type.Optional(Type.Union([Type.Literal("conda"), Type.Literal("pip")], {
-          description: "Defaults to conda. pip is available only for Python environments.",
+          description: "Defaults to conda. pip is available only for Python environments; external environments require pip.",
         })),
         packages: Type.Array(Type.String({ maxLength: 512, minLength: 1 }), {
-          description: "Conda specs (for example numpy=2.0), pip PyPI specs (for example mindspore==2.7.0), or with manager=pip a current-workspace relative .whl path.",
+          description: "Conda specs (for example numpy=2.0), unpinned or minimum-bounded pip PyPI specs (for example scanpy or anndata>=0.11; omit exact == pins unless specifically required so pip matches the base Python/NumPy/SciPy), or with manager=pip a current-workspace relative .whl path.",
           maxItems: 128,
           minItems: 1,
         }),
       });
       const installEnvironment: AgentTool<typeof installParameters> = {
-        description: "Install packages on the selected Runner: conda specs or, in Python environments, pip PyPI specs/current-workspace relative .whl files. Remote wheels must first be explicitly pushed to that Runner's workspace. For pip, indexUrl overrides the global pip source. Wheels are retained by SHA-256 for revision audit. Success creates an immutable revision; base environments are read-only.",
+        description: "Install packages on the selected Runner: conda specs or, in Python environments, pip PyPI specs/current-workspace relative .whl files. Leave versions unpinned unless specifically required so the solver resolves versions compatible with the base environment (Python 3.12, NumPy 2, SciPy 1.14+), and check returned packages for resolved versions. Remote wheels must first be explicitly pushed to that Runner's workspace. For pip, indexUrl overrides the global pip source. Wheels are retained by SHA-256 for revision audit. Success creates an immutable revision; base environments are read-only. External environments accept pip PyPI specs only, and only after the user authorized installs for that environment; otherwise they are read-only reuse.",
         execute: async (_toolCallId, params, signal) => {
           const revision = await options.environmentManagement!.install(params.environmentId, {
             ...(params.channels ? { channels: params.channels } : {}),
@@ -2121,13 +2904,17 @@ export function createWorkspaceTools(workspaceRoot: string, options: WorkspaceTo
     tools.push(extractPdf);
   }
   tools.push(...(options.extraTools ?? []));
-  return filterTools(tools, options.toolPolicy);
+  const allowedTools = filterTools(tools, options.toolPolicy);
+  const projectArtifactReadTool = options.projectArtifactReadTool;
+  return projectArtifactReadTool
+    ? allowedTools.map(tool => tool.name === "read_artifact" ? { ...tool, name: projectArtifactReadTool } : tool)
+    : allowedTools;
 }
 
 /** The same domain handlers are used by the legacy facade and plugin host. */
-export function createSkillTools(options: Pick<WorkspaceToolOptions, "skills" | "createSkill" | "toolPolicy" | "proposeSkillLibraryUpdate" | "publishSkillLibraryUpdate">): AgentTool[] {
+export function createSkillTools(options: Pick<WorkspaceToolOptions, "skills" | "createSkill" | "toolPolicy" | "proposeSkillLibraryUpdate" | "publishSkillLibraryUpdate" | "loadedSkillIds">): AgentTool[] {
   const tools: AgentTool[] = [];
-  const loadedSkillIds = new Set<string>();
+  const loadedSkillIds = options.loadedSkillIds ?? new Set<string>();
   if (options.proposeSkillLibraryUpdate) {
     const sourceRefParameters = Type.Object({
       id: Type.String({ minLength: 1 }),
@@ -2376,7 +3163,9 @@ export function createMcpTools(options: Pick<WorkspaceToolOptions, "mcpTools" | 
   for (const mcpTool of options.mcpTools ?? []) {
     tools.push({
       deferred: true,
-      description: mcpTool.description,
+      description: mcpTool.ptcEligible
+        ? `${mcpTool.description} For one lookup call directly. For multiple IDs, queries or pages, use one local run_shell with ptc_sources and sd_tools.batch_call when available. Avoid parallel direct calls.`
+        : mcpTool.description,
       execute: async (toolCallId, params, signal, onProgress) => {
         const result = await mcpTool.execute(toolCallId, params as JsonValue, signal, onProgress);
         const projection = mcpModelResultView(result, mcpTool.sourceId, mcpTool.toolId);
@@ -2388,7 +3177,7 @@ export function createMcpTools(options: Pick<WorkspaceToolOptions, "mcpTools" | 
         };
       },
       label: mcpTool.displayName,
-      mcp: { sourceId: mcpTool.sourceId, toolId: mcpTool.toolId },
+      mcp: { sourceId: mcpTool.sourceId, toolId: mcpTool.toolId, ...(mcpTool.ptcEligible ? { ptcEligible: true } : {}) },
       name: mcpTool.name,
       parameters: mcpTool.inputSchema as TSchema,
       ...(mcpTool.parallelSafe ? { isConcurrencySafe: () => true } : {}),
@@ -2415,8 +3204,52 @@ const taskArgumentMessage = (missing: readonly string[]): string =>
   + "\"description\" is only a short label and never substitutes for it. "
   + "Re-issue this call with a complete prompt.";
 
+/** Host-owned routing hints keep recovery on the validated task references. */
+function analysisTaskHandoff(task: Subagent) {
+  const phase = task.input.analysisPhase;
+  if (!phase && !task.input.planReviewTaskId) return undefined;
+  const base = { task_id: task.id, phase: phase ?? "evaluate",
+    ...(task.input.planTaskId ? { planTaskId: task.input.planTaskId } : {}),
+    ...(task.input.planReviewTaskId ? { planReviewTaskId: task.input.planReviewTaskId } : {}) };
+  if (task.status !== "completed") return { ...base,
+    next_step: "Inspect retained files and repair this interrupted task; do not rebuild successful work." };
+  if (phase === "review-plan") {
+    const result = task.structuredResult;
+    const approved = task.resultValidation?.status === "passed" && task.input.planTaskId && result && typeof result === "object"
+      && "verdict" in result && result.verdict === "ACCEPT" && "checks" in result && result.checks
+      && typeof result.checks === "object" && Object.values(result.checks).length === 7
+      && Object.entries(result.checks).every(([key, check]) => check === "PASS"
+        && ["measure", "exposure", "population", "time_horizon", "units", "useful_statistics", "independence"].includes(key));
+    return { ...base, ...(approved ? { implementation_arguments: { analysisPhase: "implement", planReviewTaskId: task.id,
+      planTaskId: task.input.planTaskId } } : {}),
+      next_step: approved ? "Implement using these exact arguments. Do not repeat review of this unchanged plan."
+        : "Apply concrete scientific corrections to the plan, then review the corrected proposal; do not re-review unchanged inputs." };
+  }
+  const evaluation = task.structuredResult;
+  const disposition = !phase && task.resultValidation?.status === "passed" && evaluation && typeof evaluation === "object"
+    && "disposition" in evaluation ? evaluation.disposition : undefined;
+  const receipts = task.handoff?.sourceSnapshots;
+  // The sealed implementation is delivered first. Additional evidence receipts
+  // belong to the approved plan and must not be reintroduced as repair inputs.
+  const implementation = disposition && receipts?.[0]?.checkpointId ? receipts.slice(0, 1) : receipts;
+  if (!phase) return { ...base, ...(disposition ? { disposition } : {}),
+    implementation_sources: implementation?.map(source => ({ subagentId: source.subagentId, paths: source.paths,
+      snapshotFromTaskId: task.id })) ?? [],
+    next_step: disposition === "ACCEPT" ? "Pass the accepted evaluation snapshot to the writer. Omit duplicate analysis sources."
+      : disposition === "REPLAN" ? "Revise the scientific plan and obtain a new independent review."
+      : disposition === "BLOCKED" ? "Report the missing prerequisite. Do not repeat this evaluation."
+      : disposition === "REPAIR" ? "Reuse planReviewTaskId and repair only the listed findings. The host restores the package. Evaluate the repaired version."
+      : "If evaluation reports defects, repair the existing implementation package using its pinned data, code and summary, then evaluate the repaired outputs. Return to planning only if scientific grouping or evidence changes. Otherwise hand the evaluated package to the report writer." };
+  if (phase === "implement" && task.handoff?.analysisBundle) {
+    return { ...base, snapshot_id: task.handoff.analysisBundle.digest,
+      next_step: "Dispatch the evaluator without duplicate file arguments. The host supplies the complete checkpoint for independent review." };
+  }
+  return { ...base, next_step: phase === "plan" ? "Obtain one independent review of this exact plan."
+    : "Evaluate the actual implementation outputs; plan approval does not replace full result evaluation." };
+}
+
 /** Default delegation preserves the established request/result and budget semantics. */
-export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSubagent" | "specialists" | "toolPolicy" | "listArtifacts" | "saveSubagentResult">): AgentTool[] {
+export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSubagent" | "specialists" | "toolPolicy" | "listArtifacts" | "listSubagentArtifacts" | "saveSubagentResult" | "projectArtifactReadTool" | "analysisPreflightEnabled" | "workflowProfiles">): AgentTool[] {
   const tools: AgentTool[] = [];
   if (options.runSubagent) {
     const specialistSummary = summarizeSpecialistsForTaskTool(options.specialists);
@@ -2425,80 +3258,152 @@ export function createSubagentTools(options: Pick<WorkspaceToolOptions, "runSuba
       ? Type.Union(
         specialistLiterals as [typeof specialistLiterals[number], ...typeof specialistLiterals],
         {
-          description: `Optional user specialist to apply to this subagent. Choose the id whose description best matches the requested delegated work. Available specialists: ${specialistSummary}`,
+          description: `Explicit specialist configuration (instructions, skills, connectors and runtime); omit to inherit the session specialist. Available specialists: ${specialistSummary}`,
         },
       )
       : Type.String({
-        description: "Optional user specialist id to apply to this subagent.",
+        description: "Explicit specialist id; omit to inherit the session specialist.",
         minLength: 1,
       });
     const briefParameters = Type.Object({
       collaborationRules: Type.Array(Type.String({ maxLength: 1_000, minLength: 1 }), { maxItems: 12, minItems: 1 }),
       constraints: Type.Array(Type.String({ maxLength: 1_000, minLength: 1 }), { maxItems: 20, minItems: 1 }),
       goal: Type.String({ maxLength: 2_000, minLength: 1 }),
-      outputJsonSchema: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+      inputRequirements: Type.Optional(Type.Array(Type.String({ maxLength: 2_000, minLength: 1 }), {
+        minItems: 1, maxItems: 50,
+        description: "Required child-local input files, as bare relative paths. Every file must be delivered through inputPaths/inputSources; missing or skipped files reject the handoff before the child starts. List original result tables for quantitative reports, not only parent summaries.",
+      })),
+      outputJsonSchema: Type.Optional(Type.Record(Type.String(), Type.Unknown(), {
+        minProperties: 1,
+        description: "Schema for the final JSON object only. Omit for prose/artifact results; an empty placeholder {} is rejected before execution.",
+      })),
       outputRequirements: Type.Array(Type.String({ maxLength: 1_000, minLength: 1 }), { maxItems: 20, minItems: 1 }),
-      version: Type.Optional(Type.Integer({ maximum: 1000, minimum: 1 })),
+    }, {
+      description: "Optional structured acceptance contract; takes precedence over conflicting prompt details. List required files as bare relative paths with directories (e.g. output/report.md); these are checked for non-empty content. outputJsonSchema validates the final JSON object.",
     });
+    const analysisParameters = {
+      analysisPhase: Type.Optional(Type.Union([Type.Literal("plan"), Type.Literal("review-plan"), Type.Literal("implement")], {
+        description: "For workflows with analysis_preflight: plan returns a read-only grouping proposal; review-plan independently reviews planTaskId; implement requires planReviewTaskId. Planning phases do not count as completed analysis.",
+      })),
+      planTaskId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Completed grouping-plan task to review." })),
+      planReviewTaskId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Accepted independent plan review; implementation reuses its pinned evidence inputs." })),
+    };
     const taskParameters = Type.Object({
+      ...(options.workflowProfiles?.length ? { workflow: Type.Optional(Type.Object({
+        skillId: Type.String({ minLength: 1, maxLength: 128 }),
+        profiles: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 8, uniqueItems: true }),
+      }, { description: `Declare requested workflow stages with the first dispatch; immutable for this request. Available profiles: ${JSON.stringify(options.workflowProfiles)}. Omit for ordinary tasks. Include the same declaration on each task in an initial parallel batch.` })) } : {}),
+      ...(options.analysisPreflightEnabled ? analysisParameters : {}),
       brief: Type.Optional(briefParameters),
-      description: Type.String({ maxLength: 80, minLength: 1 }),
+      description: Type.String({ description: "Short UI label, not task instructions.", maxLength: 80, minLength: 1 }),
       inputPaths: Type.Optional(Type.Array(Type.String({
-        description: "Parent workspace file to deliver to the subagent. Include every file the prompt asks the subagent to read; relative paths and /workspace/... paths are accepted.",
+        description: "Parent workspace file to copy into the independent child workspace; include every input file named in prompt or brief. Relative and /workspace/... paths accepted.",
         maxLength: 2_000,
         minLength: 1,
       }), { maxItems: 50 })),
+      inputSources: Type.Optional(Type.Array(Type.Object({
+        subagentId: Type.String({ minLength: 1, maxLength: 128 }),
+        paths: Type.Array(Type.String({ minLength: 1, maxLength: 2_000,
+          description: "File path or directory prefix ending in /. For pipeline repairs include scripts/, configuration, original inputs and verified outputs together. Directories expand from the selected snapshot, subject to handoff limits; they never include later revisions." }), { minItems: 1, maxItems: 50 }),
+        snapshotFromTaskId: Type.Optional(Type.String({ minLength: 1, maxLength: 128,
+          description: "Reuse the exact source files delivered to this finished evaluator/task, even if the source workspace changed. Paths must be a subset of that delivery. This pins inputs; it does not certify approval." })),
+        checkpointId: Type.Optional(Type.String({ minLength: 1, maxLength: 128,
+          description: "Recover a retained checkpoint returned by subagent_files, even if current files were overwritten. Cannot combine with snapshotFromTaskId. Checkpoint preservation does not certify analysis correctness." })),
+      }, { not: { required: ["checkpointId", "snapshotFromTaskId"] } }), { maxItems: 8, description: "Files from finished tasks in this Session. Each source is copied from one committed workspace snapshot. Reuse retained scripts/results after an interruption; for reports select the accepted revision's data, code and generated summary together. Parent files require explicit inputPaths when inputSources is non-empty. Copied files are unverified until checked." })),
       max_turns: Type.Optional(Type.Integer({
         default: DEFAULT_SUBAGENT_MAX_TURNS,
-        description: "Optional model-turn budget for this subagent. Set a smaller value for focused work or increase it for unusually deep delegated work.",
+        description: "Model-turn budget; independent of the wall-clock timeout.",
         maximum: MAX_SUBAGENT_MAX_TURNS,
         minimum: 1,
       })),
       prompt: Type.String({
-        description: "Required self-contained instructions; description is only a short label and never substitutes for prompt. For long deliverables, request an Artifact plus a concise handoff with its ID/version and coverage, not a full copy of the file in the final reply.",
+        description: "Required self-contained task instructions; description never substitutes for prompt. Group related lookups in one task. Provide the inputs and desired fields. Leave routing to the specialist. Use brief for acceptance criteria.",
         maxLength: 20_000, minLength: 1,
       }),
       specialistId: Type.Optional(specialistIdSchema),
-      subagent_type: Type.Optional(Type.String({ maxLength: 80, minLength: 1 })),
+      subagent_type: Type.Optional(Type.String({
+        description: "Legacy preset or skill label. Use specialistId to select a specialist. "
+          + "Omit this label or use general or general-purpose to apply smaller explicit max_turns and timeout_seconds. "
+          + "Other labels retain at least the preset defaults and may match a scoped skill. An unknown label creates no role.",
+        maxLength: 80, minLength: 1,
+      })),
       timeout_seconds: Type.Optional(Type.Integer({
         default: DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
-        description: "Optional hard wall-clock runtime budget in seconds for this subagent, including model and tool waits.",
+        description: "Hard wall-clock limit in seconds, including model and tool waits.",
         maximum: MAX_SUBAGENT_TIMEOUT_SECONDS,
         minimum: 1,
       })),
       tools: Type.Optional(Type.Union([
         Type.Null(),
         Type.Array(Type.String({ minLength: 1 }), { maxItems: 32 }),
-      ])),
+      ], { description: "Tool allowlist: omitted uses the preset; null adds no caller restriction; [] allows no tools. Session permissions, specialist scope and nesting restrictions still apply." })),
     });
+    const projectArtifactReadTool = options.projectArtifactReadTool ?? "read_artifact";
     const task: AgentTool<typeof taskParameters> = {
       description: [
-        "Run one focused task in a subagent. Always include both description (a short label) and prompt (the required self-contained instructions); description never substitutes for prompt. The subagent has an independent workspace: set inputPaths to every parent workspace file it must read, including files named in prompt. Call this tool multiple times in the same turn when independent tasks should run concurrently. For unusually deep tasks, pass max_turns and timeout_seconds explicitly. Prefer passing brief for Brief v1: goal, constraints, outputRequirements, collaborationRules, optional outputJsonSchema, and version. List each required file in outputRequirements as a bare relative path that includes its directory, for example output/cl3/predictions.npy; the Reviewer treats those paths as the task's deliverables and checks that each one exists and is not empty, while prose requirements are not treated as files. When outputJsonSchema is present, instruct the subagent to finish with JSON matching that schema.",
-        "Subagents have isolated workspaces: their file paths are NOT local files in your workspace. Ask them to declare deliverables with declare_artifact and return a concise handoff with the artifact ID/version, key findings and gaps. Do not also request the complete report or source package in the subagent's final reply unless the end user explicitly needs it inline; read the returned artifact with read_artifact using artifact_id and version, or use workspace_transfer when you need a local copy. An undeclared file mentioned in prose is not an artifact reference.",
-        specialistSummary ? `Choose specialistId by semantic match against specialist descriptions. Set specialistId so the specialist's instructions, skills, and connectors are applied. Available specialists: ${specialistSummary}` : "",
-      ].filter(Boolean).join(" "),
+        "Run one focused subagent task and wait for its terminal result. Supply description and prompt. If the user requests an available specialist, delegate to that specialistId before doing the work, even for a short answer. Independent calls may run concurrently; nested delegation is disabled by default.",
+        `The child workspace is isolated: deliver parent inputs via inputPaths. For long deliverables, request declare_artifact plus a concise handoff with artifact ID/version, findings and gaps. Read returned artifacts with ${projectArtifactReadTool} or copy them with workspace_transfer; child paths are not parent-local files, and an undeclared path is not an artifact reference. Request full inline output only when the user needs it.`,
+        "Use inputSources to hand retained files from finished tasks to a successor without rebuilding completed work. After an interruption, discover subagent_files to inspect saved paths and checkpoints before rebuilding; use checkpointId for a retained version. For revised analyses, deliver the accepted task's matching data, code and generated summary together; do not mix them with an earlier parent summary.",
+      ].join(" "),
       execute: async (toolCallId, params, signal) => {
         // A call without its instructions never starts a subagent. It is
         // answered here, before the delegation, so the model is told what to
         // add instead of the run carrying a subagent that failed to start.
         const missing = missingRequiredArguments(params as Record<string, unknown>, TASK_REQUIRED_ARGUMENTS);
         if (missing.length) return invalidToolArguments(taskArgumentMessage(missing));
+        const analysis: Pick<SubagentInput, "analysisPhase" | "planTaskId" | "planReviewTaskId"> = {};
+        let workflow: SubagentInput["workflow"];
+        if (params.workflow !== undefined) {
+          const value = params.workflow;
+          if (!options.workflowProfiles?.length || !value || typeof value !== "object" || !("skillId" in value) || !("profiles" in value)
+            || typeof value.skillId !== "string" || !Array.isArray(value.profiles) || !value.profiles.length || value.profiles.length > 8
+            || value.profiles.some(id => typeof id !== "string")) return invalidToolArguments("Invalid workflow stage declaration.");
+          workflow = { skillId: value.skillId, profiles: value.profiles };
+        }
+        if (!options.analysisPreflightEnabled && (params.analysisPhase !== undefined || params.planTaskId !== undefined || params.planReviewTaskId !== undefined)) {
+          return invalidToolArguments("Analysis preflight arguments require an explicitly selected preflight workflow.");
+        }
+        const phase = params.analysisPhase;
+        if (phase === "plan" || phase === "review-plan" || phase === "implement") analysis.analysisPhase = phase;
+        else if (phase !== undefined) return invalidToolArguments("Invalid analysisPhase.");
+        for (const name of ["planTaskId", "planReviewTaskId"] as const) {
+          const id = params[name];
+          if (id === undefined) continue;
+          if (typeof id !== "string" || !id.trim() || id.length > 128) return invalidToolArguments(`Invalid ${name}.`);
+          analysis[name] = id.trim();
+        }
         const subagent = await options.runSubagent!({
+          ...(workflow ? { workflow } : {}),
+          ...analysis,
           ...(params.brief ? { brief: params.brief } : {}),
           description: params.description,
           ...(params.inputPaths ? { inputPaths: params.inputPaths } : {}),
+          ...(params.inputSources ? { inputSources: params.inputSources } : {}),
           ...(params.max_turns === undefined ? {} : { maxTurns: params.max_turns }),
           prompt: params.prompt,
           ...(params.specialistId ? { specialistId: params.specialistId } : {}),
           ...(params.subagent_type ? { subagentType: params.subagent_type } : {}),
           ...(params.timeout_seconds === undefined ? {} : { timeoutSeconds: params.timeout_seconds }),
-          ...(params.tools === undefined ? {} : { tools: params.tools }),
+          ...(params.tools === undefined ? {} : {
+            tools: params.tools?.map(name => name === projectArtifactReadTool ? "read_artifact" : name) ?? null,
+          }),
         }, signal);
-        const artifacts = (await options.listArtifacts?.() ?? [])
-          .filter((artifact) => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
-          .map((artifact) => ({ artifact_id: artifact.id, name: artifact.name, version: artifact.currentVersion }));
+        const artifacts = options.listSubagentArtifacts
+          ? (await options.listSubagentArtifacts(subagent.id))
+            .map((artifact) => ({ artifact_id: artifact.artifactId, name: artifact.name, version: artifact.version }))
+          : (await options.listArtifacts?.() ?? [])
+            .filter((artifact) => !artifact.deletedAt && artifact.originMeta?.subagentId === subagent.id)
+            .map((artifact) => ({ artifact_id: artifact.id, name: artifact.name, version: artifact.currentVersion }));
+        const analysisHandoff = options.analysisPreflightEnabled ? analysisTaskHandoff(subagent) : undefined;
         const summary = { ...await summarizeSubagentResult(subagent, options.saveSubagentResult), artifacts,
-          artifact_read_hint: "Use read_artifact with artifact_id and version. Child workspace paths are not parent-local paths." };
+          ...(analysisHandoff ? { analysis_handoff: analysisHandoff } : {}),
+          ...(subagent.handoff?.workspaceId ? { workspace_id: subagent.handoff.workspaceId } : {}),
+          ...(subagent.handoff?.sourceSnapshots?.length ? { input_snapshots: subagent.handoff.sourceSnapshots.map(source => ({
+            subagent_id: source.subagentId, snapshot_id: source.snapshot.digest, paths: source.paths,
+            ...(source.checkpointId ? { checkpoint_id: source.checkpointId } : {}),
+            ...(source.snapshotFromTaskId ? { snapshot_from_task_id: source.snapshotFromTaskId } : {}),
+          })) } : {}),
+          artifact_read_hint: `Use ${projectArtifactReadTool} with artifact_id and version. Child workspace paths are not parent-local paths.` };
         return { content: [{ type: "text", text: JSON.stringify(summary) }], details: { subagent, summary } };
       },
       isConcurrencySafe: () => true,

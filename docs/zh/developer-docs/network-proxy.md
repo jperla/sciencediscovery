@@ -18,7 +18,7 @@ ScienceDiscovery 提供实例级代理注册表和统一代理策略。本页解
 - `none`：明确直连，并忽略进程代理环境变量。
 - `proxy:<id>`：选择注册表中的一条代理。
 
-全局默认值只能是 `none` 或 `proxy:<id>`，避免形成递归继承。仍被全局默认、模型、Web 或 MCP 引用的代理记录不能删除，必须先修改引用方。
+全局默认值只能是 `none` 或 `proxy:<id>`，避免形成递归继承。仍被全局默认、模型或 MCP 引用的代理记录不能删除，必须先修改引用方。
 
 ## 出站接入机制
 
@@ -43,7 +43,7 @@ Node `fetch` 调用可用 `proxyDispatcher(resolved, targetUrl)` 获得按目标
 
 ## 迁移、安全与限制
 
-- 旧 Web `environment/custom/direct` 设置在首次加载时迁移为统一策略；旧 custom URL 会重新加密到 registry，迁移后删除旧密文记录。
+- 旧 `environment/custom/direct` 设置在首次加载时迁移为统一策略；旧 custom URL 会重新加密到 registry，迁移后删除旧密文记录。
 - custom URL 使用与模型 token 相同的 AES-256-GCM 密钥文件保护；catalog 与数据库密文字段不保存明文。备份或迁移数据目录时必须连同密钥文件一起保护。
 - custom URL 可通过受认证的 settings API 编辑；environment 摘要会隐藏凭据。运行日志、审计数据和诊断错误不得暴露代理凭据；请保护登录 token 与浏览器会话。
 - `system` 使用一个代理地址。Windows 读取当前用户的手动设置，优先选用 HTTPS 条目，再选 HTTP、通用地址或 SOCKS 条目。Windows 的自动检测和代理脚本不受支持，仅配置 PAC 脚本时会报错。GNOME 的自动模式和无法读取的桌面设置也会报错。解析结果和错误均缓存约 60 秒。
@@ -52,4 +52,4 @@ Node `fetch` 调用可用 `proxyDispatcher(resolved, targetUrl)` 获得按目标
 - 托管环境初始化、创建和装包按操作接收全局代理策略。Runner 使用异步局部上下文，将策略传给 micromamba 下载与装包子进程，不修改进程级环境变量。environment 模式在 Runner 所在机器解析；远程 Runner 会拒绝指向控制机回环地址的自定义代理。固定版本、校验和、缓存及原有重试机制保留。
 - `packages/network` 提供安装脚本与服务共享的路由和下载实现。回环目标直连；Adapter 按需创建读取环境代理的外部 HTTP 客户端，内部回环 HTTP/WebSocket 显式直连。Python HTTP/WebSocket 的 SOCKS 依赖已声明并锁定。
 - `POST /api/proxy/test` 使用草稿策略检测下载源，不保存配置。这是用户主动诊断，不是启动门禁，也不代表所有 Provider 均可达。不提供自动故障切换、流量看板或 Project/Session 级 registry 覆盖。
-- 设置在底部保存前仅为草稿。多区块保存采用顺序 API 请求，并非跨区块事务；后续失败不会回滚此前成功的写入。沙箱联网授权与代理路由仍然独立。
+- 每项设置在操作时即提交，没有底部保存按钮。多次修改使用各自的 API 请求，并非跨区块事务；后续失败不会回滚此前成功的写入。沙箱联网授权与代理路由仍然独立。
